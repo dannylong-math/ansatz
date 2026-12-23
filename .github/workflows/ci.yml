@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Builds and caches the pinned Enzyme once, before the jobs that share it.
+  toolchain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+
+  test:
+    name: ${{ matrix.preset }}
+    needs: toolchain
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug, release, asan, tsan]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} --no-tests=error
+
+  homebrew:
+    name: ${{ matrix.preset }} (Homebrew)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug, release]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          source: homebrew
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} --no-tests=error
+
+  analyze:
+    needs: toolchain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+      - run: cmake --preset analyze
+      - name: Build, and fail on any finding
+        shell: bash
+        run: |
+          cmake --build --preset analyze 2>&1 | tee analyze.log
+          # The preset only prints what the compiler, clang-tidy and cppcheck find.
+          if grep -qE '(warning|error|performance|portability): |cppcheck reported' analyze.log; then
+            echo "::error::Static analysis has findings, see the log above"
+            exit 1
+          fi
+
+  coverage:
+    needs: toolchain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+      - run: cmake --preset coverage
+      - run: cmake --build --preset coverage
+      - run: ctest --preset coverage --no-tests=error
+      - run: cmake --build --preset coverage-report
+      - name: Export for Codecov
+        working-directory: build/coverage
+        run: |
+          "$(dirname "$CXX")/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
+            -ignore-filename-regex='.*/(tests|_deps)/.*' @cpp-checks-objects.txt > coverage.lcov
+          test -s coverage.lcov
+      - uses: codecov/codecov-action@v7
+        with:
+          files: build/coverage/coverage.lcov
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false

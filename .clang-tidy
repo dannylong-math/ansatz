@@ -1,0 +1,16 @@
+# Checks that find bugs, not style: the defaults of cmake/cpp-checks.cmake, which only
+# apply without this file. It exists so that tests/.clang-tidy can build on it.
+Checks: >-
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  concurrency-*,
+  performance-*,
+  clang-diagnostic-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-narrowing-conversions,
+  -bugprone-exception-escape,
+  -performance-enum-size,
+  -performance-avoid-endl,
+  -concurrency-mt-unsafe

@@ -1,0 +1,5 @@
+# ut registers suites in static variables, and runner.hpp takes ut's events by value.
+InheritParentConfig: true
+Checks: >-
+  -bugprone-throwing-static-initialization,
+  -performance-unnecessary-value-param

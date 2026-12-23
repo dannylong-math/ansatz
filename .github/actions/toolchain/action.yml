@@ -1,0 +1,71 @@
+name: Set up Clang and Enzyme
+description: Sets CXX and Enzyme_DIR, which CMake reads from the environment.
+
+inputs:
+  source:
+    description: >-
+      "pinned" for the versions below, or "homebrew" for the newest ones Homebrew has.
+    default: pinned
+
+runs:
+  using: composite
+  steps:
+    # The versions known to work. Keep the README in step with them.
+    - name: Choose versions
+      if: inputs.source == 'pinned'
+      shell: bash
+      run: |
+        echo "LLVM_MAJOR=22" >> "$GITHUB_ENV"
+        echo "ENZYME_VERSION=v0.0.320" >> "$GITHUB_ENV"
+
+    - name: Install Clang
+      if: inputs.source == 'pinned'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build cppcheck \
+          "clang-$LLVM_MAJOR" "clang-tidy-$LLVM_MAJOR" "libclang-rt-$LLVM_MAJOR-dev" \
+          "llvm-$LLVM_MAJOR-dev" "libclang-$LLVM_MAJOR-dev"
+        echo "CXX=/usr/lib/llvm-$LLVM_MAJOR/bin/clang++" >> "$GITHUB_ENV"
+        echo "Enzyme_DIR=$HOME/enzyme/lib/cmake/Enzyme" >> "$GITHUB_ENV"
+        # A plugin only fits the exact LLVM it was built for, so this is part of the cache key.
+        echo "LLVM_PACKAGE=$(dpkg-query -W -f '${Version}' "llvm-$LLVM_MAJOR-dev" | tr -c 'A-Za-z0-9.' '-')" >> "$GITHUB_ENV"
+
+    - name: Restore Enzyme
+      if: inputs.source == 'pinned'
+      id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/enzyme
+        key: enzyme-${{ env.ENZYME_VERSION }}-llvm-${{ env.LLVM_PACKAGE }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Build Enzyme
+      if: inputs.source == 'pinned' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git clone --depth 1 --branch "$ENZYME_VERSION" https://github.com/EnzymeAD/Enzyme.git "$RUNNER_TEMP/enzyme"
+        cmake -S "$RUNNER_TEMP/enzyme/enzyme" -B "$RUNNER_TEMP/enzyme-build" -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DLLVM_DIR="/usr/lib/llvm-$LLVM_MAJOR/lib/cmake/llvm" \
+          -DCMAKE_INSTALL_PREFIX="$HOME/enzyme"
+        cmake --build "$RUNNER_TEMP/enzyme-build"
+        cmake --install "$RUNNER_TEMP/enzyme-build"
+
+    - name: Set up Homebrew
+      if: inputs.source == 'homebrew'
+      uses: Homebrew/actions/setup-homebrew@main
+
+    - name: Install Clang and Enzyme from Homebrew
+      if: inputs.source == 'homebrew'
+      shell: bash
+      run: |
+        brew install llvm enzyme ninja
+        echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+        echo "Enzyme_DIR=$(brew --prefix enzyme)/lib/cmake/Enzyme" >> "$GITHUB_ENV"
+
+    - name: Show versions
+      shell: bash
+      run: |
+        "$CXX" --version
+        ls "$Enzyme_DIR/../.."
+        cmake --version
