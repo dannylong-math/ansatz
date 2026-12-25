@@ -43,6 +43,17 @@ target_compile_definitions(ansatz_core INTERFACE
   ANSATZ_GLOBAL_INDEX_BITS=${ANSATZ_GLOBAL_INDEX_BITS}
   ANSATZ_LOCAL_INDEX_BITS=${ANSATZ_LOCAL_INDEX_BITS})
 
+# Communication between processes, for <ansatz/core/mpi.hpp>. Nothing else needs MPI.
+option(ANSATZ_MPI "Provide ansatz::core_mpi, which needs MPI 3.0 or newer" OFF)
+if(ANSATZ_MPI)
+  set(MPI_CXX_SKIP_MPICXX ON) # the C++ interface, which MPI 3.0 removed
+  # GLOBAL, for projects that add ansatz as a subdirectory.
+  find_package(MPI 3.0 REQUIRED COMPONENTS CXX GLOBAL)
+  add_library(ansatz_core_mpi INTERFACE)
+  add_library(ansatz::core_mpi ALIAS ansatz_core_mpi)
+  target_link_libraries(ansatz_core_mpi INTERFACE ansatz::core MPI::MPI_CXX)
+endif()
+
 # Loops that run through alpaka, for <ansatz/core/alpaka.hpp>. Nothing else needs alpaka.
 #
 # Targets that link to it need the property CXX_SCAN_FOR_MODULES OFF. CMake otherwise scans C++20

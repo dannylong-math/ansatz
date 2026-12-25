@@ -1,5 +1,5 @@
-name: Set up Clang and Enzyme
-description: Sets CXX and Enzyme_DIR, which CMake reads from the environment.
+name: Set up Clang, Enzyme and MPI
+description: Sets CXX and Enzyme_DIR, which CMake reads from the environment. MPI only comes with "pinned".
 
 inputs:
   source:
@@ -18,14 +18,15 @@ runs:
         echo "LLVM_MAJOR=22" >> "$GITHUB_ENV"
         echo "ENZYME_VERSION=v0.0.320" >> "$GITHUB_ENV"
 
-    - name: Install Clang
+    - name: Install Clang and MPI
       if: inputs.source == 'pinned'
       shell: bash
       run: |
         sudo apt-get update
         sudo apt-get install -y ninja-build cppcheck \
           "clang-$LLVM_MAJOR" "clang-tidy-$LLVM_MAJOR" "libclang-rt-$LLVM_MAJOR-dev" \
-          "llvm-$LLVM_MAJOR-dev" "libclang-$LLVM_MAJOR-dev"
+          "llvm-$LLVM_MAJOR-dev" "libclang-$LLVM_MAJOR-dev" \
+          openmpi-bin libopenmpi-dev
         echo "CXX=/usr/lib/llvm-$LLVM_MAJOR/bin/clang++" >> "$GITHUB_ENV"
         echo "Enzyme_DIR=$HOME/enzyme/lib/cmake/Enzyme" >> "$GITHUB_ENV"
         # A plugin only fits the exact LLVM it was built for, so this is part of the cache key.

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { defineConfig } from "varde";
 
@@ -9,11 +10,15 @@ const includes = readdirSync(root, { withFileTypes: true })
   .map((entry) => `../${entry.name}/include`);
 includes.push("../include");
 
+// core/mpi.hpp includes <mpi.h>. The compiler wrapper of any MPI library tells where it is.
+const mpi = execFileSync("mpicxx", ["-show"], { encoding: "utf8" });
+const mpiIncludes = [...mpi.matchAll(/-I\s*(\S+)/g)].map((match) => match[1]);
+
 export default defineConfig({
   headers: includes.map((folder) => `${folder}/ansatz/**/*.hpp`),
   namespaces: ["ansatz"],
   compile: {
-    includes: [...includes, ".varde/alpaka/include"], // for core/alpaka.hpp, from setup.sh
+    includes: [...includes, ...mpiIncludes, ".varde/alpaka/include"], // the last from setup.sh, for core/alpaka.hpp
     // CMake sets these, see core/CMakeLists.txt. The site shows the default sizes.
     defines: [
       "ANSATZ_GLOBAL_INDEX_BITS=64",

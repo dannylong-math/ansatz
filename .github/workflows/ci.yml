@@ -35,6 +35,7 @@ jobs:
       - run: cmake --build --preset ${{ matrix.preset }}
       - run: ctest --preset ${{ matrix.preset }} --no-tests=error
 
+  # Has neither MPI nor alpaka, so this also checks that ansatz builds without them.
   homebrew:
     name: ${{ matrix.preset }} (Homebrew)
     runs-on: ubuntu-latest
@@ -105,10 +106,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
-      - name: Install Clang
+      - name: Install Clang and the headers of MPI
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-22 libclang1-22
+          sudo apt-get install -y clang-22 libclang1-22 libopenmpi-dev
       - run: website/setup.sh
       - run: npm run lint
         working-directory: website
