@@ -1,4 +1,5 @@
 #include <boost/ut.hpp>
+#include <ansatz/core/if_any.hpp>
 #include <ansatz/derivative.hpp>
 
 #include <cmath>
@@ -31,6 +32,18 @@ const suite<"derivative"> derivative_suite = [] {
     const auto f = [](double x) { return x < 0.0 ? -x : 2.0 * x; };
     expect(approx(ansatz::derivative(f, -1.0), -1.0, tolerance));
     expect(approx(ansatz::derivative(f, 1.0), 2.0, tolerance));
+  };
+
+  // In builds with assertions, if_any changes global counters, which Enzyme has to ignore.
+  tag("fn:ansatz::derivative") / tag("fn:ansatz::core::if_any") /
+      "differentiates a function with if_any"_test = [] {
+    const auto f = [](double x) {
+      double result = x;
+      ansatz::core::if_any(x > 1, [&] { result = x * x; });
+      return result;
+    };
+    expect(approx(ansatz::derivative(f, 0.5), 1.0, tolerance));
+    expect(approx(ansatz::derivative(f, 3.0), 6.0, tolerance));
   };
 };
 }  // namespace
