@@ -9,10 +9,12 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace {
 using namespace boost::ut;
+using namespace std::string_view_literals;
 namespace core = ansatz::core;
 
 static_assert(core::Communication<core::comm::Single>);
@@ -26,6 +28,16 @@ struct Recorded {
   [[nodiscard]] static int size() noexcept { return 1; }
   [[noreturn]] static void end_run() noexcept {
     std::fputs("ended by the communication\n", stderr);
+    end_child(3);
+  }
+};
+
+// Rank 2 of 4, without the other ranks.
+struct OneOfFour {
+  [[nodiscard]] static int rank() noexcept { return 2; }
+  [[nodiscard]] static int size() noexcept { return 4; }
+  [[noreturn]] static void end_run() noexcept {
+    std::fputs("ended all four\n", stderr);
     end_child(3);
   }
 };
@@ -93,6 +105,48 @@ const suite<"context"> context_suite = [] {
     });
     expect(died);
     expect(output.ends_with("out of memory\nended by the communication\n")) << output;
+  };
+
+  tag("fn:ansatz::core::Context") / "names the rank of an error if there are several"_test = [] {
+    const auto fatal = run_as_main([] {
+      const core::Context context{core::backend::Serial(), OneOfFour()};
+      core::fatal("out of memory");
+    });
+    expect(fatal.output.starts_with("fatal error on rank 2: "sv)) << fatal.output;
+    expect(fatal.output.ends_with(": out of memory\nended all four\n"sv)) << fatal.output;
+
+    const auto other = run_as_main([] {
+      const core::Context context{core::backend::Serial(), OneOfFour()};
+      throw std::runtime_error("disk full");
+    });
+    expect(that % other.output == "fatal error on rank 2: disk full\nended all four\n"sv);
+  };
+
+  tag("fn:ansatz::core::Context") / tag("fn:ansatz::core::FatalError::rank") /
+      "tells a fatal error its rank"_test = [] {
+    const auto [died, output] = run_in_child([] {
+      const core::Context context{core::backend::Serial(), OneOfFour()};
+      std::fprintf(stderr, "%d", core::FatalError("out of memory").rank());
+    });
+    expect(not died);
+    expect(that % output == "2"sv);
+  };
+
+  // A program may use a context of its own process beside that of the run.
+  tag("fn:ansatz::core::Context") / "ends all ranks, whichever context came last"_test = [] {
+    const auto single_last = run_as_main([] {
+      const core::Context run{core::backend::Serial(), OneOfFour()};
+      const core::Context own;
+      throw std::runtime_error("disk full");
+    });
+    expect(that % single_last.output == "fatal error on rank 2: disk full\nended all four\n"sv);
+
+    const auto single_first = run_as_main([] {
+      const core::Context own;
+      const core::Context run{core::backend::Serial(), OneOfFour()};
+      throw std::runtime_error("disk full");
+    });
+    expect(that % single_first.output == "fatal error on rank 2: disk full\nended all four\n"sv);
   };
 
   tag("fn:ansatz::core::Context") / "ends the program if the communication does not"_test = [] {
