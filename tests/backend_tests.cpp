@@ -1,6 +1,8 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/backend.hpp>
 
+#include <unistd.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +73,20 @@ const suite<"backend"> backend_suite = [] {
                "not enough memory for " + std::to_string(count) + " numbers of 8 bytes");
       }
     }
+  };
+
+  tag("fn:ansatz::core::backend::Serial::available_memory") / "is known on Linux"_test = [] {
+    const auto available = Serial::available_memory();
+#ifdef __linux__
+    // An independent source, as a wrong unit would be off by a factor of 1024.
+    const auto installed =
+        static_cast<std::size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    expect(available.has_value()) << fatal;
+    expect(that % *available < installed);
+    expect(that % *available > installed / 512);
+#else
+    expect(not available.has_value());
+#endif
   };
 
   tag("fn:ansatz::core::backend::Serial::copy") / "copies the given count of numbers"_test = [] {

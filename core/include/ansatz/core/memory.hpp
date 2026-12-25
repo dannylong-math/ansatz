@@ -6,7 +6,8 @@
 /// core::MemoryRegistry registry(context);
 /// const core::Layout layout = registry.create_layout({.owned = cells, .components = 5});
 /// core::Array density = layout.create_array<double>(core::Lifetime::persistent);
-/// registry.allocate(); // now density.values() can be used
+/// registry.connect(solver);                              // the solver creates its arrays
+/// const core::MemoryReport report = registry.allocate(); // now density.values() can be used
 /// ```
 #pragma once
 
@@ -16,6 +17,7 @@
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
+#include <ansatz/core/memory_report.hpp>
 
 #include <cassert>
 #include <concepts>
@@ -25,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -50,7 +53,29 @@ struct Shape {
 template <Backend B, Communication C>
 class MemoryRegistry;
 
+/// An object that needs arrays, such as a solver.
+///
+/// It gets its layout in its constructor, and creates its arrays in `create_storage(registry)`,
+/// which `MemoryRegistry::connect` calls once it is configured.
+///
+/// @tparam Client Type of the object.
+/// @tparam Registry Type of the `MemoryRegistry`.
+template <class Client, class Registry>
+concept MemoryClient = requires(Client& client, Registry& registry) {
+  { client.create_storage(registry) } -> std::same_as<void>;
+};
+
 namespace detail {
+
+// The name of a type as in the code, with its namespaces.
+template <class T>
+[[nodiscard]] constexpr std::string_view type_name() noexcept {
+  constexpr std::string_view before = "T = ";
+  std::string_view name = __PRETTY_FUNCTION__; // "... type_name() [T = the name]"
+  name.remove_prefix(name.find(before) + before.size());
+  name.remove_suffix(1);
+  return name;
+}
 
 // What all copies of a layout share.
 template <Backend B, Communication C>
@@ -80,14 +105,13 @@ template <Backend B, Communication C>
 class ArrayRecord {
 public:
   ArrayRecord(std::shared_ptr<const LayoutState<B, C>> layout, Lifetime lifetime)
-      : layout_(std::move(layout)), lifetime_(lifetime) {
-    layout_->registry->add(*this);
-  }
+      : layout_(std::move(layout)), client_(layout_->registry->add(*this)), lifetime_(lifetime) {}
   ArrayRecord(const ArrayRecord&) = delete;
   ArrayRecord& operator=(const ArrayRecord&) = delete;
   virtual ~ArrayRecord() { layout_->registry->remove(*this); }
 
   [[nodiscard]] const Shape& shape() const noexcept { return layout_->shape; }
+  [[nodiscard]] std::size_t client() const noexcept { return client_; }
   [[nodiscard]] Lifetime lifetime() const noexcept { return lifetime_; }
   [[nodiscard]] virtual std::size_t bytes() const = 0;
   [[nodiscard]] virtual bool is_allocated() const noexcept = 0;
@@ -95,6 +119,7 @@ public:
 
 private:
   std::shared_ptr<const LayoutState<B, C>> layout_;
+  std::size_t client_; // its place in MemoryRegistry::clients_
   Lifetime lifetime_;
 };
 
@@ -264,7 +289,9 @@ private:
 /// Knows every array that is as large as a field, and allocates them all at one place.
 ///
 /// Arrays are created first, and get their memory together in `allocate()`. A run that needs
-/// too much memory therefore ends there, and not hours later.
+/// too much memory therefore ends there, and not hours later, normally with an error that says
+/// so. Limits of a batch system or a container are the exception: they are not known here, and
+/// the system ends a run that exceeds them without a message.
 ///
 /// It has to live longer than the layouts and arrays that come from it, which is the case if
 /// it is created before them.
@@ -305,6 +332,21 @@ public:
     return Layout<B, C>(std::make_shared<detail::LayoutState<B, C>>(this, shape));
   }
 
+  /// Lets an object create its arrays, which the report then lists under its name.
+  ///
+  /// Call it once the object is configured, as the settings decide how many arrays it needs.
+  /// An object can connect others that it contains; they are listed on their own.
+  ///
+  /// @param client The object.
+  /// @param name Its name in the report. Leave it out to use the name of its type.
+  /// @pre The object was not connected before. Connect each object once.
+  template <MemoryClient<MemoryRegistry> Client>
+  void connect(Client& client, std::string name = std::string(detail::type_name<Client>())) {
+    clients_.push_back(std::move(name));
+    const ClientScope scope(*this, clients_.size() - 1);
+    client.create_storage(*this);
+  }
+
   /// Allocates all arrays created so far, and sets them to 0.
   ///
   /// From then on, a new array gets its memory at once.
@@ -312,14 +354,38 @@ public:
   /// Each rank writes the first values to its own part, which places it near the core that the
   /// rank runs on. All ranks call this together.
   ///
+  /// If the arrays exceed a memory limit that a batch system or a container sets for the run,
+  /// the system ends it here without a message. Only what the computer has is checked.
+  ///
+  /// @return What the memory is used for, to be written to a log.
   /// @throws FatalError if there is not enough memory, or if a `LocalIndex` cannot count the
-  ///   values of one array. The latter is noticed before anything is allocated.
-  void allocate() {
-    for (const Record* record : records_) detail::count_values(record->shape());
+  ///   values of one array. If the backend can tell how much memory is available, both are
+  ///   noticed before anything is allocated.
+  MemoryReport allocate() {
+    require_available_memory();
     for (Record* record : records_) {
       if (!record->is_allocated()) record->allocate(context_->backend());
     }
     is_allocated_ = true;
+    return report();
+  }
+
+  /// What the arrays that exist now need, whether they are allocated or not.
+  ///
+  /// @return The memory on this rank for each client.
+  /// @throws FatalError if a `LocalIndex` cannot count the values of one array.
+  // TODO: add the totals of all ranks, once the communication has sums.
+  [[nodiscard]] MemoryReport report() const {
+    MemoryReport report;
+    for (const std::string& name : clients_) report.clients.push_back({.client = name});
+    for (const Record* record : records_) {
+      ClientMemory& client = report.clients[record->client()];
+      ++client.arrays;
+      (record->lifetime() == Lifetime::persistent ? client.persistent : client.scratch) +=
+          record->bytes();
+    }
+    if (report.clients.front().arrays == 0) report.clients.erase(report.clients.begin());
+    return report;
   }
 
 private:
@@ -329,10 +395,34 @@ private:
   friend Record;
   friend class Layout<B, C>;
 
+  /// Makes new arrays belong to a client, and at its end to the one before.
+  class ClientScope {
+  public:
+    /// Starts to count for a client.
+    ///
+    /// @param registry Where the arrays are created.
+    /// @param client The place of the client in `clients_`.
+    ClientScope(MemoryRegistry& registry, std::size_t client) noexcept
+        : registry_(registry), previous_(std::exchange(registry.current_client_, client)) {}
+    ClientScope(const ClientScope&) = delete;
+    ClientScope& operator=(const ClientScope&) = delete;
+
+    /// Goes back to the client before.
+    ~ClientScope() { registry_.current_client_ = previous_; }
+
+  private:
+    MemoryRegistry& registry_; ///< Where the arrays are created.
+    std::size_t previous_;     ///< The client before.
+  };
+
   /// Registers an array.
   ///
   /// @param record The array.
-  void add(Record& record) { records_.push_back(&record); }
+  /// @return The place in `clients_` of the client that it belongs to.
+  std::size_t add(Record& record) {
+    records_.push_back(&record);
+    return current_client_;
+  }
 
   /// Forgets an array, and keeps the order of the others.
   ///
@@ -344,9 +434,35 @@ private:
     if (is_allocated_) allocate();
   }
 
-  const Context<B, C>* context_; ///< Provides the memory.
-  std::vector<Record*> records_; ///< All arrays, in the order of their creation.
-  bool is_allocated_ = false;    ///< Whether `allocate()` was called.
+  /// Ends the run if the arrays without memory need more than there is.
+  ///
+  /// The operating system promises more memory than it has, and would otherwise end the program
+  /// without a message when the arrays are first written.
+  ///
+  /// @throws FatalError if they do.
+  // TODO: compare the sum over the ranks of a node, once the communication can tell it.
+  void require_available_memory() const {
+    std::size_t needed = 0;
+    for (const Record* record : records_) {
+      if (!record->is_allocated() &&
+          __builtin_add_overflow(needed, record->bytes(), &needed)) {
+        fatal("not enough memory: the arrays need more bytes than a program can address");
+      }
+    }
+    if constexpr (requires { context_->backend().available_memory(); }) {
+      const std::optional<std::size_t> available = context_->backend().available_memory();
+      if (available && needed > *available) {
+        fatal("not enough memory: " + std::to_string(needed) + " bytes needed, " +
+              std::to_string(*available) + " available. All arrays: " + to_string(report()));
+      }
+    }
+  }
+
+  const Context<B, C>* context_;                    ///< Provides the memory.
+  std::vector<Record*> records_;                    ///< All arrays, in the order of creation.
+  std::vector<std::string> clients_{"(no client)"}; ///< Names, in the order of connecting.
+  std::size_t current_client_ = 0;                  ///< Owner of new arrays, as in `clients_`.
+  bool is_allocated_ = false;                       ///< Whether `allocate()` was called.
 };
 
 } // namespace ansatz::core

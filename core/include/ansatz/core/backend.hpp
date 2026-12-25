@@ -13,11 +13,14 @@
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -41,6 +44,9 @@ namespace ansatz::core {
 /// `reduce` returns a value, so it waits for itself and for everything started before it. Until
 /// then, or until `wait()`, the caller keeps the arrays in use valid, and does not touch them
 /// outside of the backend.
+///
+/// A backend may also have `available_memory()`, which returns how many bytes can still be
+/// allocated as a `std::optional<std::size_t>`, empty if that is not known.
 ///
 /// Functions given to a backend are called as `const`, and must not throw. A backend that
 /// returns early keeps its own copy of them.
@@ -103,6 +109,23 @@ public:
             std::to_string(sizeof(T)) + " bytes");
     }
     return std::unique_ptr<T[], Free<T>>(static_cast<T*>(memory));
+  }
+
+  /// How much memory the computer can still provide without swapping.
+  ///
+  /// Limits for a single process or container are not taken into account.
+  ///
+  /// @return The number of bytes, or nothing if the operating system is not Linux.
+  // TODO: respect the memory limit of the cgroup, which batch systems and containers set. It is
+  // the smallest memory.max - memory.current over the cgroup of the process and its parents,
+  // where inactive_file from memory.stat counts as free.
+  [[nodiscard]] static std::optional<std::size_t> available_memory() {
+    std::ifstream info("/proc/meminfo"); // has lines like "MemAvailable:   16384 kB"
+    for (std::string line; std::getline(info, line);) {
+      constexpr std::string_view name = "MemAvailable:";
+      if (line.starts_with(name)) return std::stoull(line.substr(name.size())) * 1024;
+    }
+    return std::nullopt;
   }
 
   /// Copies numbers from one array to another.

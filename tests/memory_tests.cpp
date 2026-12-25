@@ -7,9 +7,11 @@
 #include "recording_backend.hpp"
 
 #include <cstddef>
+#include <format>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -34,6 +36,43 @@ std::vector<T> copy_of(std::span<const T> values) {
 template <class T>
 T take(T& object) {
   return std::move(object);
+}
+
+// Needs `count` scratch arrays and one persistent array.
+struct Solver {
+  core::Layout<RecordingBackend> layout;
+  int count;
+  std::vector<core::Array<double, RecordingBackend>> arrays{};
+
+  void create_storage(core::MemoryRegistry<RecordingBackend>& /*registry*/) {
+    arrays.push_back(layout.create_array<double>(Lifetime::persistent));
+    for (int i = 0; i < count; ++i) {
+      arrays.push_back(layout.create_array<double>(Lifetime::scratch));
+    }
+  }
+};
+
+// Contains another client, and needs an array of its own after that.
+struct Outer {
+  Solver inner;
+  std::vector<core::Array<double, RecordingBackend>> arrays{};
+
+  void create_storage(core::MemoryRegistry<RecordingBackend>& registry) {
+    registry.connect(inner, "inner");
+    arrays.push_back(inner.layout.create_array<double>(Lifetime::scratch));
+  }
+};
+
+static_assert(core::MemoryClient<Solver, core::MemoryRegistry<RecordingBackend>>);
+static_assert(not core::MemoryClient<int, core::MemoryRegistry<RecordingBackend>>);
+
+void expect_not_enough_memory(core::MemoryRegistry<RecordingBackend>& registry) {
+  try {
+    registry.allocate();
+    expect(false) << "nothing was thrown";
+  } catch (const core::FatalError& error) {
+    expect(error.message().starts_with("not enough memory: ")) << error.what();
+  }
 }
 
 const suite<"memory"> memory_suite = [] {
@@ -211,6 +250,112 @@ const suite<"memory"> memory_suite = [] {
       const auto array = layout.create_array<double>(Lifetime::scratch);
       registry.reset();
     });
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "reports the memory of each client"_test = [] {
+    const core::Context context{RecordingBackend()};
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 7, .ghost = 1});  // 64 bytes
+    Outer outer{.inner = {.layout = layout, .count = 2}};
+    registry.connect(outer, "outer");
+    const auto solution = layout.create_array<float>(Lifetime::persistent);
+
+    const core::MemoryReport report = registry.allocate();
+    std::vector<std::string> clients;
+    clients.reserve(report.clients.size());
+    for (const auto& [client, arrays, persistent, scratch] : report.clients) {
+      clients.push_back(std::format("{}: {} arrays, {} + {}", client, arrays, persistent, scratch));
+    }
+    expect(that % clients == std::vector<std::string>{"(no client): 1 arrays, 32 + 0",
+                                                      "outer: 1 arrays, 0 + 64",
+                                                      "inner: 3 arrays, 64 + 128"});
+    expect(that % report.bytes() == 288U);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::connect") / "names a client after its type"_test = [] {
+    const core::Context context{RecordingBackend()};
+    core::MemoryRegistry registry(context);
+    Solver solver{.layout = registry.create_layout({.owned = 1}), .count = 0};
+    registry.connect(solver);
+    const auto clients = registry.report().clients;
+    expect(that % clients.size() == 1U) << fatal;
+    expect(clients[0].client.ends_with("Solver")) << clients[0].client;
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::connect") / "allocates at once after allocate"_test = [] {
+    const core::Context context{RecordingBackend()};
+    core::MemoryRegistry registry(context);
+    registry.allocate();
+    Solver solver{.layout = registry.create_layout({.owned = 1}), .count = 1};
+    registry.connect(solver, "late");
+    expect(that % solver.arrays.back().values()[0] == 0.0);
+    expect(that % registry.report().bytes() == 16U);
+  };
+
+  tag("fn:ansatz::core::to_string") / "describes the memory with a line per client"_test = [] {
+    constexpr std::size_t mebibyte = 1024UL * 1024UL;
+    const core::MemoryReport report{{{"solver", 3, mebibyte, 2 * mebibyte}, {"stepper", 1, mebibyte / 2, 0}}};
+    expect(that % to_string(report) == std::string{"3.5 MiB in total\n"
+                                                   "  solver: 1.0 MiB persistent, 2.0 MiB scratch, arrays: 3\n"
+                                                   "  stepper: 0.5 MiB persistent, 0.0 MiB scratch, arrays: 1"});
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "needs no more than what is available"_test = [] {
+    const core::Context context{RecordingBackend()};
+    auto& log = *context.backend().log;
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1});
+    const auto a = layout.create_array<double>(Lifetime::scratch);
+    const auto b = layout.create_array<double>(Lifetime::scratch);
+    log.available = 15;
+    try {
+      registry.allocate();
+      expect(false) << "nothing was thrown";
+    } catch (const core::FatalError& error) {
+      expect(error.message().starts_with("not enough memory: 16 bytes needed, 15 available."))
+          << error.what();
+    }
+    expect(that % log.allocated.size() == 0U);
+    log.available = 16;
+    registry.allocate();
+    log.available = 8;  // what is allocated already does not count again
+    const auto late = layout.create_array<double>(Lifetime::scratch);
+    expect(that % log.allocated.size() == 3U);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "more than this computer has is an error"_test = [] {
+    const core::Context context{RecordingBackend()};
+    auto& log = *context.backend().log;
+    log.available = core::backend::Serial::available_memory();
+    if (not log.available.has_value()) {
+      expect(true) << "not known on this system";
+      return;
+    }
+    log.limit = 0;  // so that nothing is allocated, even if the check fails to notice
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1 << 30});
+    std::vector<core::Array<double, RecordingBackend>> arrays;  // 64 TiB
+    arrays.reserve(8192);
+    for (int i = 0; i < 8192; ++i) {
+      arrays.push_back(layout.create_array<double>(Lifetime::scratch));
+    }
+    expect_not_enough_memory(registry);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "notices sizes that no integer can hold"_test = [] {
+    // With 64-bit local indices, the bytes of one array in the first case and those of
+    // both in the second do not fit. With 32 bits it is merely more than what is available.
+    constexpr LocalIndex max = std::numeric_limits<LocalIndex>::max();
+    for (const LocalIndex owned : {max / 4 + 1, max / 8 + 1}) {
+      const core::Context context{RecordingBackend()};
+      context.backend().log->available = 1000;
+      context.backend().log->limit = 0;
+      core::MemoryRegistry registry(context);
+      const core::Layout layout = registry.create_layout({.owned = owned});
+      const auto a = layout.create_array<double>(Lifetime::scratch);
+      const auto b = layout.create_array<double>(Lifetime::scratch);
+      expect_not_enough_memory(registry);
+    }
   };
 
   tag("fn:ansatz::core::Layout") / "only a copy is the same layout"_test = [] {
