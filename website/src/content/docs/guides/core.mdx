@@ -1,0 +1,20 @@
+---
+title: core
+description: Types that every other namespace builds on.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::core` holds what every other namespace builds on.
+
+## Two kinds of index
+
+In a run with several ranks, each cell or unknown has two numbers: a `ansatz::core::GlobalIndex`,
+which is unique across all ranks, and a `ansatz::core::LocalIndex`, which a rank uses for what it
+holds itself. Local indices are smaller, so most index data stays compact. An index map
+translates one to the other:
+
+<CppSnippet file="guides/core_tests.cpp" tag="index-types" />
+
+Both types are signed, so differences can be negative. Their sizes are
+[settings of the build](https://github.com/dannylong-math/ansatz#settings).

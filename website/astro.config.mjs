@@ -11,6 +11,8 @@ export default defineConfig({
     starlight({
       title: "ansatz",
       social: [{ icon: "github", label: "GitHub", href: "https://github.com/dannylong-math/ansatz" }],
+      // varde adds the API reference below this.
+      sidebar: [{ label: "Guides", items: [{ autogenerate: { directory: "guides" } }] }],
       plugins: [cppDocs(options)],
     }),
   ],
