@@ -51,3 +51,25 @@ foreach(source IN LISTS test_sources)
   # The exit code of runner.hpp when UT_TAGS leaves no test in the file.
   set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
+
+# The settings for the index sizes, each checked in a fresh build of index_sizes/.
+function(add_index_sizes_test name)
+  add_test(NAME index_sizes_${name}
+    COMMAND "${CMAKE_COMMAND}"
+      -D "BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/index_sizes_${name}"
+      -D "GENERATOR=${CMAKE_GENERATOR}"
+      -D "OPTIONS=-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER};-DEnzyme_DIR=${Enzyme_DIR};${ARGN}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/index_sizes/build.cmake")
+endfunction()
+
+add_index_sizes_test(default -DEXPECTED_GLOBAL_BITS=64 -DEXPECTED_LOCAL_BITS=32)
+add_index_sizes_test(both_32 -DANSATZ_GLOBAL_INDEX_BITS=32
+                     -DEXPECTED_GLOBAL_BITS=32 -DEXPECTED_LOCAL_BITS=32)
+add_index_sizes_test(both_64 -DANSATZ_LOCAL_INDEX_BITS=64
+                     -DEXPECTED_GLOBAL_BITS=64 -DEXPECTED_LOCAL_BITS=64)
+add_index_sizes_test(global_smaller -DANSATZ_GLOBAL_INDEX_BITS=32 -DANSATZ_LOCAL_INDEX_BITS=64)
+set_tests_properties(index_sizes_global_smaller PROPERTIES
+  PASS_REGULAR_EXPRESSION "ANSATZ_GLOBAL_INDEX_BITS \\(32\\) is smaller")
+add_index_sizes_test(unsupported -DANSATZ_LOCAL_INDEX_BITS=16)
+set_tests_properties(index_sizes_unsupported PROPERTIES
+  PASS_REGULAR_EXPRESSION "ANSATZ_LOCAL_INDEX_BITS is '16'")
