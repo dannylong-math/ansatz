@@ -128,6 +128,7 @@ result_compile_test(transform_to_ok TRANSFORM_TO_OK "${use_and_then}")
 result_compile_test(transform_to_code TRANSFORM_TO_CODE "${use_and_then}")
 result_compile_test(recover_with_value RECOVER_WITH_VALUE
                     "static assertion failed[^\n]*given to or_else")
+ansatz_test(simd_tests.cpp LIBRARIES ansatz::core)
 
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
