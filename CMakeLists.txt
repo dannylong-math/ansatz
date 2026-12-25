@@ -38,19 +38,10 @@ endif()
 add_subdirectory(core)
 add_subdirectory(linalg)
 
-# Everything together, and the Enzyme plugin.
+# Everything together, with derivatives.
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
-target_include_directories(ansatz INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_compile_features(ansatz INTERFACE cxx_std_23)
-target_link_libraries(ansatz INTERFACE ansatz::core ansatz::linalg ClangEnzymeFlags) # loads the plugin in every consumer
-
-# What the checks need to work with Enzyme. The presets asan, coverage and analyze set
-# CPP_CHECKS; it is empty in a normal build.
-if(CPP_CHECKS STREQUAL "analyze")
-  # clang-tidy takes Enzyme for a plugin of its static analyzer, and warns that it is not.
-  target_compile_options(ansatz INTERFACE -Wno-analyzer-incompatible-plugin)
-endif()
+target_link_libraries(ansatz INTERFACE ansatz::core ansatz::derivatives ansatz::linalg)
 
 if(PROJECT_IS_TOP_LEVEL)
   enable_testing()

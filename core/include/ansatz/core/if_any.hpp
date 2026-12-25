@@ -3,6 +3,7 @@
 #pragma once
 
 #include <ansatz/core/annotations.hpp>
+#include <ansatz/core/enzyme.hpp>
 #include <ansatz/core/simd.hpp>
 
 #include <atomic>

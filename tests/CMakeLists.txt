@@ -11,8 +11,9 @@
 #
 # Enzyme relies on the optimizer and can crash the compiler without it, so such a file is
 # only built if ANSATZ_DERIVATIVE_TESTS is on, as in the presets release and checked. It
-# also gets the CTest label "derivatives". Tests of the same code that need no derivatives
-# go in a file of their own, so that they run in every preset.
+# also gets the CTest label "derivatives" and links to ansatz::derivatives. Tests of the
+# same code that need no derivatives go in a file of their own, so that they run in every
+# preset.
 #
 # A file whose tests run on several MPI ranks lists how many:
 #
@@ -132,6 +133,7 @@ function(ansatz_test source)
   # The exit code of runner.hpp when UT_TAGS leaves no test in the file.
   set_tests_properties(${tests} PROPERTIES SKIP_RETURN_CODE 77)
   if(arg_DERIVATIVES)
+    target_link_libraries(${name} PRIVATE ansatz::derivatives)
     set_property(TEST ${tests} APPEND PROPERTY LABELS derivatives)
   endif()
 endfunction()
@@ -150,7 +152,7 @@ endif()
 ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(communication_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
-ansatz_test(derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::ansatz)
+ansatz_test(derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)

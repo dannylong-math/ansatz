@@ -8,7 +8,6 @@ const root = new URL("../", import.meta.url);
 const includes = readdirSync(root, { withFileTypes: true })
   .filter((entry) => entry.isDirectory() && existsSync(new URL(`${entry.name}/include/ansatz`, root)))
   .map((entry) => `../${entry.name}/include`);
-includes.push("../include");
 
 // core/mpi.hpp includes <mpi.h>. The compiler wrapper of any MPI library tells where it is.
 const mpi = execFileSync("mpicxx", ["-show"], { encoding: "utf8" });
