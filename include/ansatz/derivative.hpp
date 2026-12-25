@@ -24,9 +24,15 @@ double call(const void* f, double x) {
 
 } // namespace detail
 
-/// The derivative of `f` at `x`, for a lambda or other function object that takes and
-/// returns a double. Wrap a plain function in a lambda: Enzyme has to know at compile time
-/// which function to differentiate, and a function pointer does not tell.
+/// The derivative of `f` at `x`.
+///
+/// Wrap a plain function in a lambda: Enzyme has to know at compile time which function to
+/// differentiate, and a function pointer does not tell.
+///
+/// @tparam F Type of a lambda or other function object that takes and returns a double.
+/// @param f The function. What it captures is held constant.
+/// @param x Where to take the derivative.
+/// @return The value \f$f'(x)\f$.
 template<class F>
   requires std::is_class_v<F> && std::is_invocable_r_v<double, const F&, double>
 double derivative(const F& f, double x) {

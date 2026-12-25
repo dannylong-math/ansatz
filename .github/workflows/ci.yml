@@ -91,3 +91,27 @@ jobs:
           disable_search: true
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  # Checks the documentation comments and builds the site. Nothing is published.
+  website:
+    runs-on: ubuntu-latest
+    env:
+      ASTRO_TELEMETRY_DISABLED: 1
+      VARDE_LIBCLANG: /usr/lib/llvm-22
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-22 libclang1-22
+      - run: website/setup.sh
+      - run: npm run lint
+        working-directory: website
+      - run: npm run build
+        working-directory: website
