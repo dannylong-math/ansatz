@@ -1,0 +1,43 @@
+---
+title: linalg
+description: Vectors that are distributed over the ranks of a run.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::linalg` holds vectors that are as large as the solution.
+
+## All memory from one place
+
+Vectors are created first and get their memory later, all at once. You can see what the memory
+is used for, and a run that needs more than the computer has ends right there with an error.
+
+Memory limits of a batch system or a container are not known to the library. A run that exceeds
+such a limit also ends there, but the system stops it without a message. Compare the printed
+total of a smaller run with your limit.
+
+A `ansatz::core::MemoryRegistry` knows every vector. A `ansatz::linalg::Layout` says how many
+entries a rank holds and how many components each has, and creates the vectors:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="allocate" />
+
+This prints:
+
+```text
+15.3 MiB in total
+  (no client): 3.8 MiB persistent, 0.0 MiB scratch, arrays: 1
+  stepper: 0.0 MiB persistent, 11.4 MiB scratch, arrays: 3
+```
+
+- A *persistent* vector carries information, like the solution. The contents of a *scratch*
+  vector only matter for a while.
+- A vector created after `allocate()` gets its memory at once.
+- A vector cannot be copied into a new one by accident. Create one with the layout, and assign
+  to it: `v = u`. Moving a vector allocates nothing.
+
+An object that needs vectors of its own has a function `create_storage`, which the registry calls
+when the object is connected:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="client" />
+
+Create the registry before everything that uses it, so that it ends last.
