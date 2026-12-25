@@ -77,6 +77,12 @@ endfunction()
 ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(guides/linalg_tests.cpp LIBRARIES ansatz::linalg)
 
+if(ANSATZ_ALPAKA)
+  ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka)
+else()
+  message(STATUS "Leaving out alpaka_tests.cpp, as ANSATZ_ALPAKA is off")
+  set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests alpaka_tests.cpp)
+endif()
 ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::ansatz)
@@ -147,14 +153,27 @@ if(undeclared)
   message(FATAL_ERROR "Declare these with ansatz_test in tests/CMakeLists.txt: ${undeclared}")
 endif()
 
-# The settings for the index sizes, each checked in a fresh build of index_sizes/.
-function(add_index_sizes_test name)
-  add_test(NAME index_sizes_${name}
+# add_project_test(<name> <directory> [<option>...]) builds the project in a directory, which uses
+# ansatz as another project would, as a test.
+function(add_project_test name directory)
+  add_test(NAME ${name}
     COMMAND "${CMAKE_COMMAND}"
-      -D "BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/index_sizes_${name}"
+      -D "SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/${directory}"
+      -D "BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/${name}"
       -D "GENERATOR=${CMAKE_GENERATOR}"
       -D "OPTIONS=-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER};-DEnzyme_DIR=${Enzyme_DIR};${ARGN}"
-      -P "${CMAKE_CURRENT_SOURCE_DIR}/index_sizes/build.cmake")
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/build_project.cmake")
+endfunction()
+
+if(ANSATZ_ALPAKA)
+  FetchContent_GetProperties(alpaka SOURCE_DIR alpaka_source)
+  add_project_test(alpaka_consumer alpaka_consumer
+                   -DANSATZ_ALPAKA=ON "-DFETCHCONTENT_SOURCE_DIR_ALPAKA=${alpaka_source}")
+endif()
+
+# The settings for the index sizes, each checked in a fresh build of index_sizes/.
+function(add_index_sizes_test name)
+  add_project_test(index_sizes_${name} index_sizes ${ARGN})
 endfunction()
 
 add_index_sizes_test(default -DEXPECTED_GLOBAL_BITS=64 -DEXPECTED_LOCAL_BITS=32)

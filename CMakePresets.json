@@ -23,11 +23,12 @@
     {
       "name": "checked",
       "inherits": "base",
-      "displayName": "Optimized with assertions on, with the derivative tests",
+      "displayName": "Optimized with assertions on, with the derivative tests and alpaka",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g",
-        "ANSATZ_DERIVATIVE_TESTS": "ON"
+        "ANSATZ_DERIVATIVE_TESTS": "ON",
+        "ANSATZ_ALPAKA": "ON"
       }
     },
     {
@@ -35,7 +36,7 @@
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CPP_CHECKS": "${presetName}" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CPP_CHECKS": "${presetName}", "ANSATZ_ALPAKA": "ON" }
     },
     { "name": "asan", "inherits": "cpp-checks", "displayName": "AddressSanitizer and UndefinedBehaviorSanitizer" },
     { "name": "tsan", "inherits": "cpp-checks", "displayName": "ThreadSanitizer" },

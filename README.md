@@ -24,14 +24,27 @@ To use ansatz in a CMake project, add it with `add_subdirectory` or `FetchConten
 link to `ansatz::ansatz`. That also loads the Enzyme plugin. Configure your project with
 the same two variables set.
 
+alpaka 3 is optional too. To run loops through it, set `ANSATZ_ALPAKA`, and link to
+`ansatz::core_alpaka` as well. CMake's search for C++20 modules fails on alpaka's headers, so
+switch it off for each target that links to it:
+
+```cmake
+target_link_libraries(app PRIVATE ansatz::core_alpaka)
+set_target_properties(app PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+```
+
+`ANSATZ_ALPAKA` downloads the headers of alpaka 3.0.0. To use others, for example without a
+network, set `FETCHCONTENT_SOURCE_DIR_ALPAKA` to the source code of alpaka or to the folder where
+it is installed.
+
 ## Presets
 
-| Preset | Build | Derivative tests |
-| --- | --- | --- |
-| `debug` | `-O0`, assertions on | no |
-| `release` | optimized, assertions off | yes |
-| `checked` | `-O2`, assertions on | yes |
-| `asan`, `tsan`, `coverage`, `analyze` | `-O0` or `-O1` with one kind of check | no |
+| Preset | Build | Derivative tests | alpaka |
+| --- | --- | --- | --- |
+| `debug` | `-O0`, assertions on | no | no |
+| `release` | optimized, assertions off | yes | no |
+| `checked` | `-O2`, assertions on | yes | yes |
+| `asan`, `tsan`, `coverage`, `analyze` | `-O0` or `-O1` with one kind of check | no | yes |
 
 Enzyme relies on the optimizer and can crash the compiler without it. Tests that use it are
 therefore not even built in the other presets.
@@ -44,6 +57,7 @@ Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_IND
 | --- | --- | --- |
 | `ANSATZ_GLOBAL_INDEX_BITS` | 64 | Size of an index that is unique across all ranks, 32 or 64 |
 | `ANSATZ_LOCAL_INDEX_BITS` | 32 | Size of an index within a rank or node, 32 or 64. Not larger than the global one |
+| `ANSATZ_ALPAKA` | `OFF` | Provide `ansatz::core_alpaka`, which downloads alpaka |
 
 ## Documentation
 
