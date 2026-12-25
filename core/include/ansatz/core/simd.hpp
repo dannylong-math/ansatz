@@ -1,13 +1,14 @@
 /// @file
 /// Several numbers that are calculated with at once.
 ///
-/// The same kernel source works for `double`, `float` and `Simd` when it follows three rules:
+/// The same kernel source works for `double`, `float` and `Simd` when it follows four rules:
 ///
 /// | Rule | Instead of | Write |
 /// | --- | --- | --- |
 /// | No branch on a value | `if (T > T_mid) a = low; else a = high;` | `a = core::select(T > T_mid, low, high);` |
 /// | Ask about all lanes explicitly | `if (rho < 0)` | `if (core::any_of(rho < 0))` |
 /// | Math functions from `core` | `std::exp(x)` | `core::exp(x)` |
+/// | Name a branch that is worth keeping | `if (core::any_of(m)) { ... }` | `core::if_any(m, [&] { ... });` |
 ///
 /// The names are those of `std::simd` in C++26 where it has them.
 #pragma once

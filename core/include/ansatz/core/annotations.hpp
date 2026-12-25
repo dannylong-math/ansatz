@@ -8,3 +8,7 @@
 /// it is empty.
 // TODO: expand to the attributes that a device compiler needs, once kernels run on GPUs.
 #define ANSATZ_FUNCTION
+
+/// Marks a function without any influence on results, such as a counter, so that differentiating
+/// its callers leaves it alone.
+#define ANSATZ_NOT_DIFFERENTIATED __attribute__((annotate("enzyme_inactive")))
