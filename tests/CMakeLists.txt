@@ -77,6 +77,7 @@ endfunction()
 ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
 
 ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::ansatz)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)
