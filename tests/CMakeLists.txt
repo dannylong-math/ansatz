@@ -78,6 +78,7 @@ ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
 
 ansatz_test(derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::ansatz)
 ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
