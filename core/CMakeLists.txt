@@ -33,6 +33,12 @@ target_compile_features(ansatz_core INTERFACE cxx_std_23)
 # Clang reports it as unused-value when the class is [[nodiscard]], and as unused-result, which
 # is part of unused-value, when the function is.
 target_compile_options(ansatz_core INTERFACE -Werror=unused-value)
+# In builds with assertions, Result notices a missing check only if the compiler moves a
+# returned result instead of building it in the caller, see result.hpp. This changes the code
+# of whoever uses it, so other projects decide for themselves.
+if(PROJECT_IS_TOP_LEVEL)
+  target_compile_options(ansatz_core INTERFACE $<$<NOT:$<CONFIG:Release>>:-fno-elide-constructors>)
+endif()
 target_compile_definitions(ansatz_core INTERFACE
   ANSATZ_GLOBAL_INDEX_BITS=${ANSATZ_GLOBAL_INDEX_BITS}
   ANSATZ_LOCAL_INDEX_BITS=${ANSATZ_LOCAL_INDEX_BITS})
