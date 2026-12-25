@@ -81,10 +81,9 @@ jobs:
       - name: Export for Codecov
         working-directory: build/coverage
         run: |
-          # Empty as long as the only library code that runs is in derivative tests, which
-          # this preset leaves out.
           "$(dirname "$CXX")/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
             -ignore-filename-regex='.*/(tests|_deps)/.*' @cpp-checks-objects.txt > coverage.lcov
+          test -s coverage.lcov
       - uses: codecov/codecov-action@v7
         with:
           files: build/coverage/coverage.lcov
