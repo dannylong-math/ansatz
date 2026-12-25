@@ -77,6 +77,7 @@ endfunction()
 ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
 
 ansatz_test(derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::ansatz)
+ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
