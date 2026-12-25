@@ -37,6 +37,28 @@ specific_volume(const ansatz::core::Context<>& context, const std::vector<double
 }
 //! [for-each]
 
+//! [schedule]
+#include <ansatz/core/schedule.hpp>
+
+struct SolverStatistics {
+  int step = 0;
+  double residual = 1;
+};
+
+// Halves the residual in each step, and records it whenever the schedule says so.
+template <ansatz::core::Schedule<SolverStatistics> S>
+std::vector<double> run(int steps, S schedule) {
+  std::vector<double> recorded;
+  SolverStatistics statistics;
+  while (statistics.step < steps) {
+    statistics.residual /= 2;
+    ++statistics.step;
+    if (schedule.is_due(statistics)) recorded.push_back(statistics.residual);
+  }
+  return recorded;
+}
+//! [schedule]
+
 namespace {
 using namespace boost::ut;
 using namespace std::string_view_literals;
@@ -58,6 +80,10 @@ const suite<"core guide"> core_guide_suite = [] {
     const auto bad = specific_volume(context, {1.0, 2.0, -4.0}, volume);
     expect(not bad) << fatal;
     expect(that % bad.error().message == "invalid_state at index 2"sv);
+  };
+
+  tag("fn:ansatz::core::EverySteps") / "a solver records every second residual"_test = [] {
+    expect(that % run(5, ansatz::core::EverySteps(2)) == std::vector{0.25, 0.0625});
   };
 };
 }  // namespace
