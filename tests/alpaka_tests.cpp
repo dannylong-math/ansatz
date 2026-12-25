@@ -67,6 +67,32 @@ Outcome run(LocalIndex period) {
   return outcome;
 }
 
+// Many cells add to each of five places, with numbers that are rounded.
+template <class B>
+std::vector<std::uint64_t> run_rounding_pass() {
+  const core::Context context{B()};
+  constexpr LocalIndex cells = 203;
+  Numbers<double> in{std::vector<double>(cells)};
+  for (std::size_t i = 0; i < in.numbers.size(); ++i) {
+    in.numbers[i] = std::sin(static_cast<double>(i)) / 3;
+  }
+  Numbers<double> out{std::vector<double>(5, 0.1)};
+  const auto result = core::run_pass(
+      context, core::CellBatches<4>({.begin = 0, .end = cells}),
+      [](const auto& /*batch*/, const auto& reads, auto& local) {
+        const auto& [u] = reads;
+        local = {u[0] / 7, u[0] * u[0]};
+        return EvaluationError::none;
+      },
+      std::tuple{core::gather_from(in, PerCell())},
+      core::scatter_into<core::Combine::add>(out, Ring{5}));
+  expect(static_cast<bool>(result));
+  std::vector<std::uint64_t> bits;
+  bits.reserve(out.numbers.size());
+  for (const double number : out.numbers) { bits.push_back(std::bit_cast<std::uint64_t>(number)); }
+  return bits;
+}
+
 const suite<"alpaka"> alpaka_suite = [] {
   add_backend_tests<Serial>("ansatz::core::backend::Serial");
   add_backend_tests<Alpaka<>>("ansatz::core::backend::Alpaka");
@@ -89,6 +115,14 @@ const suite<"alpaka"> alpaka_suite = [] {
     }
     // Another order changes the sum, so the comparison above could fail.
     expect(that % run<Backward>(0).sum != run<Serial>(0).sum);
+  } | std::tuple<Alpaka<>, Early>{};
+
+  tag("fn:ansatz::core::run_pass") /
+      "gives the same bits as on the serial backend"_test = []<class B>() {
+    const auto want = run_rounding_pass<Serial>();
+    expect(that % run_rounding_pass<B>() == want);
+    // Another order changes the sums, so the comparison above could fail.
+    expect(run_rounding_pass<Backward>() != want);
   } | std::tuple<Alpaka<>, Early>{};
 
   tag("fn:ansatz::core::backend::Alpaka::for_each") / "runs on the calling thread"_test = [] {
