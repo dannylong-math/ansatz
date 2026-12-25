@@ -13,9 +13,15 @@ export default defineConfig({
   headers: includes.map((folder) => `${folder}/ansatz/**/*.hpp`),
   namespaces: ["ansatz"],
   compile: {
-    includes,
+    includes: [...includes, ".varde/alpaka/include"], // for core/alpaka.hpp, from setup.sh
     // CMake sets these, see core/CMakeLists.txt. The site shows the default sizes.
-    defines: ["ANSATZ_GLOBAL_INDEX_BITS=64", "ANSATZ_LOCAL_INDEX_BITS=32"],
+    defines: [
+      "ANSATZ_GLOBAL_INDEX_BITS=64",
+      "ANSATZ_LOCAL_INDEX_BITS=32",
+      "ALPAKA_DISABLE_HWLOC",
+      "ALPAKA_DISABLE_TBB",
+      "ALPAKA_DISABLE_STD_SIMD",
+    ],
   },
   examples: ["../tests"], // guides show parts of tests/guides/, so that their code is compiled and run
   repo: "https://github.com/dannylong-math/ansatz",
