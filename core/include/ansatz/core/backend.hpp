@@ -31,7 +31,8 @@ namespace ansatz::core {
 /// All primitives can be called on a `const` backend:
 ///
 /// - `allocate<T>(count)` returns an object that owns uninitialized memory for `count` numbers.
-///   Its `get()` is a pointer to the first. It throws `FatalError` if there is not enough memory.
+///   Its `get()` is a pointer to the first, at a multiple of 64 bytes. It throws `FatalError` if
+///   there is not enough memory.
 /// - `copy(from, count, to)` copies numbers between two arrays that do not overlap.
 /// - `for_each(range, body)` calls `body(i)` once for each index, in any order.
 /// - `reduce(range, identity, combine, transform)` calls `transform(i)` once for each index, in

@@ -35,6 +35,23 @@ is the same in every run.
 An error that nobody can recover from is thrown with `ansatz::core::fatal`. Once a context exists,
 an exception that nobody catches is printed and ends the run.
 
+## Passes over cells
+
+`ansatz::core::run_pass` runs a kernel for every cell of a grid, a batch of cells at once. For each
+batch, it collects the values of the cells from the fields that the kernel reads, and combines the
+results of neighboring cells in the field that it writes: their sum or their maximum. A map says
+where the values of a cell are.
+
+<CppSnippet file="guides/core_tests.cpp" tag="run-pass" />
+
+A kernel that needs memory for intermediate results states it as its type `Scratch`. An
+`ansatz::core::KernelScratch` lets the memory registry allocate it once, and it appears in the
+report. Other kernels leave out both.
+
+If the number of cells is no multiple of the lanes, the last batch repeats a cell in the lanes that
+are left, and drops their results. If a kernel fails, the message names the batch and its cells,
+such as `invalid_state in batch 1 (cells 4, 5, 6, 7)`.
+
 ## Many processes
 
 With MPI, a program runs as many processes, called ranks, and each holds a part of the data. A

@@ -73,6 +73,20 @@ struct CopyPositive {
   }
 };
 
+// Squares its input in two steps, with the first kept in scratch memory.
+struct Square {
+  struct Scratch {
+    std::array<ansatz::core::Simd<double, 4>, 3> copies;
+  };
+  ansatz::core::EvaluationError operator()(const auto& /*batch*/, const auto& in, Scratch& scratch,
+                                           auto& out) const {
+    const auto& [u] = in;
+    scratch.copies[2] = u[0];
+    out[0] = scratch.copies[2] * scratch.copies[2];
+    return ansatz::core::EvaluationError::none;
+  }
+};
+
 template <class... Backends>
 void add_pass_tests() {
   using namespace boost::ut;
@@ -266,5 +280,20 @@ void add_pass_tests() {
                                        std::tuple{core::gather_from(in, PerCell())},
                                        core::scatter_into<Combine::add>(out, PerCell()));
     expect(static_cast<bool>(result));
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::KernelScratch") /
+      "gives the kernel its scratch memory"_test = []<class B>() {
+    const core::Context context{B()};
+    core::MemoryRegistry registry(context);
+    core::KernelScratch<Square, B> scratch(registry);
+    registry.allocate();
+    const Numbers<double> in{{1, 2, 3, 4, 5, 6}};
+    Numbers<double> out{std::vector<double>(6)};
+    const auto result = core::run_pass(context, CellBatches<4>({.begin = 0, .end = 6}), Square(),
+                                       scratch, std::tuple{core::gather_from(in, PerCell())},
+                                       core::scatter_into<Combine::add>(out, PerCell()));
+    expect(static_cast<bool>(result));
+    expect(that % out.numbers == std::vector<double>{1, 4, 9, 16, 25, 36});
   } | std::tuple<Backends...>{};
 }
