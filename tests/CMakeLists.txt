@@ -138,6 +138,7 @@ endfunction()
 
 # The code examples of the guides on the website.
 ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(guides/core_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(guides/linalg_tests.cpp LIBRARIES ansatz::linalg)
 
 if(ANSATZ_ALPAKA)
@@ -208,6 +209,35 @@ result_compile_test(transform_to_ok TRANSFORM_TO_OK "${use_and_then}")
 result_compile_test(transform_to_code TRANSFORM_TO_CODE "${use_and_then}")
 result_compile_test(recover_with_value RECOVER_WITH_VALUE
                     "static assertion failed[^\n]*given to or_else")
+
+# How a run ends if one rank has a problem while the others wait for it. A rank that is still
+# waiting runs into the timeout.
+set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests mpi_run_end.cpp)
+if(ANSATZ_MPI)
+  add_executable(mpi_run_end mpi_run_end.cpp)
+  target_link_libraries(mpi_run_end PRIVATE ansatz::core_mpi)
+
+  function(add_run_end_test problem expected)
+    set(command "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 4 ${MPIEXEC_PREFLAGS}
+        $<TARGET_FILE:mpi_run_end> ${MPIEXEC_POSTFLAGS} ${problem})
+    add_test(NAME mpi_run_end_${problem}
+      COMMAND "${CMAKE_COMMAND}" -D "COMMAND=${command}" -D "EXPECTED=${expected}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/mpi_run_end.cmake")
+    set_mpi_properties(mpi_run_end_${problem} 4)
+  endfunction()
+
+  set(out_of_memory "fatal error on rank 1: [^\n]*mpi_run_end.cpp:[0-9]+: out of memory\n")
+  add_run_end_test(fatal "${out_of_memory}")
+  add_run_end_test(single_first "${out_of_memory}") # a context of one process beside that of the run
+  add_run_end_test(single_last "${out_of_memory}")
+  add_run_end_test(caught "caught: [^\n]*out of memory\n") # by main, which then returns 1
+  add_run_end_test(caught_in_context "caught: [^\n]*out of memory\n") # by main, which then calls end_run
+  add_run_end_test(shorter_message "fatal error on rank 0: [^\n]*rank 1 sent 8 bytes instead of 16\n")
+  add_run_end_test(longer_message "[Tt]runcate") # a message of the MPI library
+  add_run_end_test(errors_return "[Tt]runcate") # also if the application handles its own errors
+  add_run_end_test(after_the_end "fatal error on rank [0-3]: [^\n]*disk full\n")
+  add_run_end_test(second_start "MPI has ended and cannot start again")
+endif()
 
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

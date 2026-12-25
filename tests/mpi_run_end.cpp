@@ -1,0 +1,92 @@
+// Programs in which rank 1 has a problem while the others wait for it. mpi_run_end.cmake checks
+// that all of them end. The first argument chooses the problem.
+#include <ansatz/core/backend.hpp>
+#include <ansatz/core/context.hpp>
+#include <ansatz/core/error.hpp>
+#include <ansatz/core/mpi.hpp>
+
+#include <array>
+#include <cstddef>
+#include <cstdio>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace {
+namespace core = ansatz::core;
+using core::comm::Neighbor;
+using MpiContext = core::Context<core::backend::Serial, core::comm::Mpi>;
+
+void after_the_end() {
+  { const MpiContext context{core::backend::Serial(), core::comm::Mpi()}; }
+  core::fatal("disk full");
+}
+
+void out_of_memory_on_rank_1(const core::comm::Mpi& communication) {
+  if (communication.rank() == 1) core::fatal("out of memory");
+  std::array numbers{1.0};
+  communication.sum(numbers);
+}
+
+// Every rank expects two numbers from rank 1, which sends "count" to rank 0 and none to the others.
+void exchange_with_rank_0(const core::comm::Mpi& communication, std::size_t count) {
+  std::array<double, 3> sent{};
+  std::array<double, 2> received{};
+  const bool sends = communication.rank() == 1;
+  const std::array neighbors{
+      Neighbor<double>{.rank = sends ? 0 : 1,
+                       .send = std::span(sent).first(sends ? count : 0),
+                       .receive = std::span(received).first(sends ? 0 : 2)},
+  };
+  communication.start_exchange(neighbors).wait();
+  std::array numbers{1.0};
+  communication.sum(numbers);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::string_view problem = argc > 1 ? argv[1] : "";
+  if (problem == "after_the_end") after_the_end();
+  if (problem == "second_start") {
+    { const core::comm::Mpi first; }
+    const MpiContext context{core::backend::Serial(), core::comm::Mpi()};
+  }
+  if (problem == "caught") {
+    try {
+      const core::comm::Mpi communication;
+      out_of_memory_on_rank_1(communication);
+    } catch (const core::FatalError& error) {
+      std::fprintf(stderr, "caught: %s\n", error.what());
+      return 1;
+    }
+    return 0;
+  }
+
+  // An application that starts MPI, and wants to handle its errors itself.
+  if (problem == "errors_return") {
+    MPI_Init(nullptr, nullptr);
+    MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN);
+  }
+
+  std::optional<core::Context<>> own;
+  if (problem == "single_first") own.emplace();
+  const MpiContext context{core::backend::Serial(), core::comm::Mpi()};
+  if (problem == "single_last") own.emplace();
+  const auto& communication = context.communication();
+  if (problem == "caught_in_context") {
+    // Without end_run(), the end of the context would wait for the other ranks.
+    try {
+      out_of_memory_on_rank_1(communication);
+    } catch (const core::FatalError& error) {
+      std::fprintf(stderr, "caught: %s\n", error.what());
+      core::comm::Mpi::end_run();
+    }
+  } else if (problem == "shorter_message") {
+    exchange_with_rank_0(communication, 1);
+  } else if (problem == "longer_message" or problem == "errors_return") {
+    exchange_with_rank_0(communication, 3);
+  } else {
+    out_of_memory_on_rank_1(communication);
+  }
+  return 0;
+}

@@ -34,3 +34,26 @@ is the same in every run.
 
 An error that nobody can recover from is thrown with `ansatz::core::fatal`. Once a context exists,
 an exception that nobody catches is printed and ends the run.
+
+## Many processes
+
+With MPI, a program runs as many processes, called ranks, and each holds a part of the data. A
+context with `ansatz::core::comm::Mpi`, from `<ansatz/core/mpi.hpp>`, connects them:
+
+<CppSnippet file="guides/core_mpi_tests.cpp" tag="mpi-context" />
+
+Code that takes the type of the context as a template parameter works the same with one process
+and with many. All results that are needed at the same time travel in one message, and so can the
+number of ranks on which something failed:
+
+<CppSnippet file="guides/core_mpi_tests.cpp" tag="sum" />
+
+An exception that nobody catches on one rank ends all of them, and the message names the rank.
+Do not catch such an error while the context exists: the other ranks may be waiting for this one,
+and destroying the context waits for them, so the run would hang. A handler that has to be there
+ends the run itself, with `ansatz::core::comm::Mpi::end_run`.
+
+See `ansatz::core::Communication` for the exchange of messages between ranks.
+
+MPI is a [setting of the build](https://github.com/dannylong-math/ansatz#settings), and this is
+the only header that needs it.
