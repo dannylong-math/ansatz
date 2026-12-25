@@ -18,6 +18,8 @@ struct RecordingBackend {
     std::size_t limit = std::numeric_limits<std::size_t>::max();       // of one array in bytes
     int loops = 0;                                                     // how many were started
     int finished_loops = 0;                                            // how many were waited for
+    int copies = 0;                                                    // how many were started
+    int finished_copies = 0;                                           // how many were waited for
     std::optional<std::size_t> available;                              // in bytes, if known
   };
   std::shared_ptr<Log> log = std::make_shared<Log>();
@@ -36,6 +38,7 @@ struct RecordingBackend {
   }
   template <class T>
   void copy(const T* from, std::size_t count, T* to) const {
+    ++log->copies;
     serial.copy(from, count, to);
   }
   template <class Body>
@@ -48,5 +51,8 @@ struct RecordingBackend {
                          const Transform& transform) const {
     return serial.reduce(range, identity, combine, transform);
   }
-  void wait() const { log->finished_loops = log->loops; }
+  void wait() const {
+    log->finished_loops = log->loops;
+    log->finished_copies = log->copies;
+  }
 };

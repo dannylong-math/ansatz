@@ -4,10 +4,17 @@
 
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
+#include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/vector_operators.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cassert>
+#include <cmath>
+#include <concepts>
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <utility>
 
@@ -59,14 +66,32 @@ public:
 /// `Layout::create_vector` creates one. There is no copy constructor, so that no large memory
 /// is used without a plan. Moving a vector hands over its memory and allocates nothing.
 ///
+/// Algebra reads like mathematics. Each statement runs one loop over the values that this rank
+/// owns, and allocates nothing:
+///
+/// ```cpp
+/// y = a * x + b * z;
+/// y += a * x;
+/// const double length = y.norm();
+/// ```
+///
+/// It satisfies `ansatz::core::DistributedVector`, which lists all functions and operators. All
+/// vectors in a statement have the same layout, and the one on the left may also be on the right.
+/// Ghost values are neither used nor changed.
+///
+/// `dot` and the norms exist only in a run with a single process so far.
+///
 /// @tparam T Type of the numbers.
 /// @tparam B Type of the backend.
 /// @tparam C Type of the communication.
 template <core::RealNumber T, core::Backend B, core::Communication C>
-class Vector {
+class Vector : public core::VectorOperators<Vector<T, B, C>> {
 public:
   using value_type = T;             ///< Type of the numbers.
   using layout_type = Layout<B, C>; ///< Type of the layout.
+
+  /// Computes a sum of vectors, as in `y = a * x + b * z`.
+  using core::VectorOperators<Vector>::operator=;
 
   /// Not possible. Create a vector with the layout, and assign to it.
   Vector(const Vector&) = delete;
@@ -84,13 +109,7 @@ public:
   /// @return This vector.
   /// @pre Both vectors have the same layout and have memory, and neither was moved from.
   Vector& operator=(const Vector& other) {
-    // Comes first, as it reports a vector that was moved from or has no memory.
-    const std::span<const T> from = other.owned_values();
-    const std::span<T> to = owned_values();
-    assert(layout_ == other.layout_ && "a vector was copied to one with another layout");
-    if (this != &other) {
-      layout_.context().backend().copy(from.data(), from.size(), to.data());
-    }
+    copy(other);
     return *this;
   }
 
@@ -139,6 +158,172 @@ public:
 
   /// @}
 
+  /// @name Algebra
+  /// The named functions behind the operators, and reductions.
+  /// @{
+
+  /// Sets all values that this rank owns to 0.
+  void zero() {
+    T* const y = owned_values().data();
+    for_each_owned([y](core::LocalIndex i) { y[i] = 0; });
+  }
+
+  /// Copies the values of the entries that this rank owns, like `y = x`.
+  ///
+  /// @param x The vector to copy.
+  /// @pre Both vectors have the same layout and have memory, and neither was moved from.
+  void copy(const Vector& x) {
+    // Comes first, as it reports a vector that was moved from or has no memory.
+    const T* const from = x.owned_values().data();
+    const std::span<T> to = owned_values();
+    check_layout(x);
+    if (this == &x) return;
+    const B& backend = layout_.context().backend();
+    backend.copy(from, to.size(), to.data());
+    backend.wait();
+  }
+
+  /// Multiplies all values by a number, like `y *= a`.
+  ///
+  /// @param a The number.
+  // TODO(blas): scal.
+  void scale(T a) {
+    T* const y = owned_values().data();
+    for_each_owned([y, a](core::LocalIndex i) { y[i] *= a; });
+  }
+
+  /// Adds a multiple of a vector, like `y += a * x`.
+  ///
+  /// @param a What `x` is multiplied by.
+  /// @param x The vector to add. It may be this one.
+  /// @pre Both vectors have the same layout.
+  // TODO(blas): axpy.
+  void add_scaled(T a, const Vector& x) {
+    T* const y = owned_values().data();
+    const T* const values = x.owned_values().data();
+    check_layout(x);
+    for_each_owned([y, a, values](core::LocalIndex i) { y[i] += a * values[i]; });
+  }
+
+  /// Computes a sum of vectors in one loop, like `y = a * x + b * z`.
+  ///
+  /// It is fastest with up to 8 terms, or if their number is known at compile time, as it is for
+  /// the operators.
+  ///
+  /// @tparam N Number of terms, or `std::dynamic_extent`.
+  /// @param coefficients What each vector is multiplied by. Without any, the result is 0.
+  /// @param vectors The vectors to add. This one may be among them.
+  /// @pre There are as many vectors as coefficients, and all have the same layout.
+  template <std::size_t N>
+  void set_linear_combination(std::span<const T, N> coefficients,
+                              std::span<const Vector* const, N> vectors) {
+    assert(coefficients.size() == vectors.size() && "each vector needs one coefficient");
+    T* const y = owned_values().data();
+    for (const Vector* vector : vectors) check_layout(*vector);
+    if (vectors.empty()) {
+      zero();
+    } else if constexpr (N == std::dynamic_extent) {
+      const bool done = [&]<std::size_t... K>(std::index_sequence<K...>) {
+        return ((vectors.size() == K + 1 &&
+                 (set_linear_combination(coefficients.template first<K + 1>(),
+                                         vectors.template first<K + 1>()),
+                  true)) ||
+                ...);
+      }(std::make_index_sequence<8>());
+      if (done) return;
+      // TODO(benchmarks): this looks up the memory of each vector for every index, which is slow.
+      // TODO: a GPU cannot run it, as the loop captures spans of pointers to objects on the host.
+      for_each_owned([y, coefficients, vectors](core::LocalIndex i) {
+        T sum = coefficients[0] * vectors[0]->owned_values().data()[i];
+        for (std::size_t k = 1; k < vectors.size(); ++k) {
+          sum += coefficients[k] * vectors[k]->owned_values().data()[i];
+        }
+        y[i] = sum;
+      });
+    } else {
+      // TODO(benchmarks): the compiler uses SIMD only if this vector is not one of the terms, as it
+      // cannot tell that sharing memory is harmless here.
+      std::array<T, N> c;
+      std::array<const T*, N> v;
+      for (std::size_t k = 0; k < N; ++k) {
+        c[k] = coefficients[k];
+        v[k] = vectors[k]->owned_values().data();
+      }
+      for_each_owned([y, c, v](core::LocalIndex i) {
+        T sum = c[0] * v[0][i];
+        for (std::size_t k = 1; k < N; ++k) sum += c[k] * v[k][i];
+        y[i] = sum;
+      });
+    }
+  }
+
+  /// The sum of the products of the values.
+  ///
+  /// Like the norms, it adds up in `double` also for vectors of `float`.
+  ///
+  /// @param x The other vector. It may be this one.
+  /// @return The dot product.
+  /// @pre Both vectors have the same layout.
+  // TODO: over all ranks, here and in the norms. Until then they do not exist in other runs.
+  // TODO(blas): dot.
+  [[nodiscard]] T dot(const Vector& x) const
+    requires std::same_as<C, core::comm::Single>
+  {
+    return static_cast<T>(sum_of_products(x));
+  }
+
+  /// The 2-norm.
+  ///
+  /// @return The square root of the sum of the squares.
+  // TODO(blas): nrm2.
+  [[nodiscard]] T norm() const
+    requires std::same_as<C, core::comm::Single>
+  {
+    return static_cast<T>(std::sqrt(sum_of_products(*this)));
+  }
+
+  /// The weighted root mean square norm: that of the values times their weights.
+  ///
+  /// With the weights 1 / (tolerance of the value), a norm below 1 means that an error is within
+  /// its tolerance on average.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The norm, or 0 for a vector without values.
+  /// @pre Both vectors have the same layout.
+  [[nodiscard]] T wrms_norm(const Vector& weights) const
+    requires std::same_as<C, core::comm::Single>
+  {
+    check_layout(weights);
+    const T* const x = owned_values().data();
+    const T* const w = weights.owned_values().data();
+    const double sum = reduce_owned(std::plus<>(), [x, w](core::LocalIndex i) {
+      const double scaled = static_cast<double>(x[i]) * static_cast<double>(w[i]);
+      return scaled * scaled;
+    });
+    const std::size_t count = std::max<std::size_t>(owned_size(), 1);
+    return static_cast<T>(std::sqrt(sum / static_cast<double>(count)));
+  }
+
+  /// The largest absolute value after multiplication with the weights.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The norm, or 0 for a vector without values. NaN if one of the products is.
+  /// @pre Both vectors have the same layout.
+  [[nodiscard]] T weighted_max_norm(const Vector& weights) const
+    requires std::same_as<C, core::comm::Single>
+  {
+    check_layout(weights);
+    const T* const x = owned_values().data();
+    const T* const w = weights.owned_values().data();
+    // A comparison with NaN is false, so std::max would lose one.
+    const auto larger = [](double a, double b) { return b > a || std::isnan(b) ? b : a; };
+    return static_cast<T>(reduce_owned(larger, [x, w](core::LocalIndex i) {
+      return static_cast<double>(std::abs(x[i] * w[i]));
+    }));
+  }
+
+  /// @}
+
 private:
   friend class Layout<B, C>;
 
@@ -155,6 +340,54 @@ private:
   [[nodiscard]] std::size_t owned_size() const {
     const core::Shape& shape = layout_.shape();
     return static_cast<std::size_t>(shape.owned) * static_cast<std::size_t>(shape.components);
+  }
+
+  /// Checks that a vector can be combined with this one.
+  ///
+  /// @param x The other vector.
+  void check_layout([[maybe_unused]] const Vector& x) const {
+    assert(layout_ == x.layout_ && "vectors with different layouts were combined");
+  }
+
+  /// The local indices of the values that this rank owns.
+  ///
+  /// @return The range, starting at 0.
+  [[nodiscard]] core::IndexRange owned_range() const {
+    return {.begin = 0, .end = static_cast<core::LocalIndex>(owned_size())};
+  }
+
+  /// Runs a loop over the values that this rank owns, and waits for it.
+  ///
+  /// @param body Called with each local index.
+  // TODO: without waiting, once a backend gains from it. Reading values() then has to wait.
+  template <class Body>
+  void for_each_owned(const Body& body) {
+    const B& backend = layout_.context().backend();
+    backend.for_each(owned_range(), body);
+    backend.wait();
+  }
+
+  /// Combines one number for each value that this rank owns.
+  ///
+  /// @param combine Makes one number out of two.
+  /// @param transform Called with each local index. Returns the number for it.
+  /// @return All numbers combined, or 0 if there are none.
+  template <class Combine, class Transform>
+  [[nodiscard]] double reduce_owned(const Combine& combine, const Transform& transform) const {
+    return layout_.context().backend().reduce(owned_range(), 0.0, combine, transform);
+  }
+
+  /// The dot product on this rank.
+  ///
+  /// @param other The other vector.
+  /// @return The sum of the products of the values that this rank owns.
+  [[nodiscard]] double sum_of_products(const Vector& other) const {
+    check_layout(other);
+    const T* const x = owned_values().data();
+    const T* const y = other.owned_values().data();
+    return reduce_owned(std::plus<>(), [x, y](core::LocalIndex i) {
+      return static_cast<double>(x[i]) * static_cast<double>(y[i]);
+    });
   }
 
   layout_type layout_;         ///< Determines the size.
