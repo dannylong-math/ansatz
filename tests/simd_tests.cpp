@@ -2,7 +2,9 @@
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/simd.hpp>
 
+#include <cmath>
 #include <concepts>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -33,6 +35,9 @@ std::string text(SimdMask<double, 4> mask) {
 template <class Condition>
 concept can_branch_on = requires(Condition condition) { condition ? 1 : 0; };
 
+template <class... Args>
+concept can_select = requires(Args... args) { core::select(args...); };
+
 template <class Left, class Right>
 concept can_multiply = requires(Left left, Right right) { left * right; };
 
@@ -46,6 +51,14 @@ struct Polynomial {
     sum *= -y;
     sum /= x * x + 1;
     return +sum;
+  }
+};
+
+struct Piecewise {
+  template <class Real>
+  ANSATZ_FUNCTION Real operator()(Real x, Real y) const {
+    const auto inside = (x > 0 && y <= 1) || !(x >= -1);
+    return core::select(inside, x * y, core::select(x == y, Real(3), y - x));
   }
 };
 
@@ -91,6 +104,17 @@ const suite<"simd"> simd_suite = [] {
     expect(can_multiply<float, Simd<double>>);
   };
 
+  tag("fn:ansatz::core::Simd") / tag("fn:ansatz::core::SimdMask") /
+      "numbers and answers do not mix"_test = [] {
+    expect(not std::convertible_to<bool, Four>);
+    expect(not std::constructible_from<Four, bool>);
+    expect(not std::constructible_from<Four, SimdMask<double, 4>>);
+    expect(not std::constructible_from<SimdMask<double, 4>, int>);
+    expect(not std::constructible_from<SimdMask<double, 4>, double>);
+    expect(not std::convertible_to<bool, SimdMask<double, 4>>);
+    expect(std::constructible_from<SimdMask<double, 4>, bool>);
+  };
+
   tag("fn:ansatz::core::Simd") / "calculates in each lane"_test = [] {
     const Four x = 12 / one_to_four - 1;
     expect(that % x[0] == 11.0);
@@ -114,6 +138,39 @@ const suite<"simd"> simd_suite = [] {
     expect(that % text(x != 2) == "1011"sv);
   };
 
+  tag("fn:ansatz::core::Simd") / "compares NaN like plain numbers"_test = []<class V>() {
+    using T = typename V::value_type;
+    constexpr T nan = std::numeric_limits<T>::quiet_NaN();
+    struct Case {
+      T a;
+      T b;
+    };
+    for (const auto& [a, b] : {Case{nan, 1}, Case{1, nan}, Case{nan, nan}}) {
+      // The other lanes compare equal numbers, so that lanes differ.
+      for (int special = 0; special < V::size; ++special) {
+        const V x([&](int lane) { return lane == special ? a : T(1); });
+        const V y([&](int lane) { return lane == special ? b : T(1); });
+        for (int lane = 0; lane < V::size; ++lane) {
+          const T p = x[lane];
+          const T q = y[lane];
+          expect(that % (x == y)[lane] == (p == q)) << a << b << "lane=" << lane;
+          expect(that % (x != y)[lane] == (p != q)) << a << b << "lane=" << lane;
+          expect(that % (x < y)[lane] == (p < q)) << a << b << "lane=" << lane;
+          expect(that % (x <= y)[lane] == (p <= q)) << a << b << "lane=" << lane;
+          expect(that % (x > y)[lane] == (p > q)) << a << b << "lane=" << lane;
+          expect(that % (x >= y)[lane] == (p >= q)) << a << b << "lane=" << lane;
+        }
+      }
+    }
+  } | all_simd_types{};
+
+  tag("fn:ansatz::core::Simd") / "minus changes the sign of zero"_test = []<class V>() {
+    const V x = -V(0);
+    for (int lane = 0; lane < V::size; ++lane) {
+      expect(std::signbit(x[lane])) << "lane=" << lane;
+    }
+  } | all_simd_types{};
+
   tag("fn:ansatz::core::SimdMask") / "combines answers in each lane"_test = [] {
     const Four& x = one_to_four;
     expect(that % text(!(x < 2)) == "0111"sv);
@@ -134,11 +191,69 @@ const suite<"simd"> simd_suite = [] {
     expect(can_branch_on<decltype(typename V::value_type{} < typename V::value_type{})>);
   } | all_simd_types{};
 
+  tag("fn:ansatz::core::select") / "takes each lane from one of two values"_test = [] {
+    const Four x = core::select(one_to_four > 2, one_to_four, -1);
+    expect(that % x[0] == -1.0);
+    expect(that % x[1] == -1.0);
+    expect(that % x[2] == 3.0);
+    expect(that % x[3] == 4.0);
+  };
+
+  tag("fn:ansatz::core::select") / "chooses between plain numbers"_test = [] {
+    const double x = 2.5;
+    expect(that % core::select(x > 0, x, 0) == 2.5);
+    expect(that % core::select(x < 0, x, 0) == 0.0);
+  };
+
+  // With Simd they would become floating-point numbers, so dividing the result would differ.
+  tag("fn:ansatz::core::select") / "rejects two integers for plain numbers"_test = [] {
+    expect(not can_select<bool, int, int>);
+    expect(can_select<bool, double, int>);
+    expect(can_select<bool, int, double>);
+    expect(can_select<SimdMask<double, 4>, int, int>);
+  };
+
+  tag("fn:ansatz::core::select") / "agrees with plain numbers"_test = []<class V>() {
+    for (int offset = 0; offset < 17; ++offset) {
+      expect_lanes_agree<V>(Piecewise{}, sample<V>(), sample<V>(offset));
+    }
+  } | all_simd_types{};
+
+  tag("fn:ansatz::core::any_of") / tag("fn:ansatz::core::all_of") /
+      "look at every lane"_test = []<class V>() {
+    const V x([](int lane) { return typename V::value_type(lane); });
+    expect(core::all_of(x >= 0));
+    expect(not core::any_of(x < 0));
+    for (int lane = 0; lane < V::size; ++lane) {
+      expect(core::any_of(x == lane)) << "lane=" << lane;
+      expect(not core::all_of(x != lane)) << "lane=" << lane;
+    }
+  } | all_simd_types{};
+
+  tag("fn:ansatz::core::any_of") / tag("fn:ansatz::core::all_of") /
+      "accept the comparison of plain numbers"_test = [] {
+    expect(core::any_of(1.0 < 2.0));
+    expect(core::all_of(1.0 < 2.0));
+    expect(not core::any_of(2.0 < 1.0));
+    expect(not core::all_of(2.0 < 1.0));
+  };
+
+  tag("fn:ansatz::core::reduce") / "adds the lanes"_test = [] {
+    expect(that % core::reduce(one_to_four) == 10.0);
+    expect(that % core::reduce(2.5) == 2.5);
+  };
+
+  tag("fn:ansatz::core::reduce") / "adds every lane, for each width"_test = []<class V>() {
+    using T = typename V::value_type;
+    const V powers([](int lane) { return T(1 << lane); });
+    expect(that % core::reduce(powers) == T((1 << V::size) - 1));
+  } | all_simd_types{};
+
   tag("fn:ansatz::core::Simd") / "works in constant expressions"_test = [] {
     constexpr Four x([](int lane) { return lane + 1.0; });
-    constexpr double last = (2 * x)[3];
-    expect(that % last == 8.0);
-    static_assert((x > 3)[3] && !(x > 3)[2]);
+    constexpr double sum = core::reduce(2 * x);
+    expect(that % sum == 20.0);
+    static_assert(core::any_of(x > 3) && !core::all_of(x > 3));
   };
 };
 
