@@ -3,9 +3,12 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 
+#include "child_process.hpp"
 #include "recording_backend.hpp"
 
 #include <cstddef>
+#include <limits>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -15,6 +18,7 @@ namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
 using core::Lifetime;
+using core::LocalIndex;
 
 static_assert(not std::is_copy_constructible_v<core::Array<double>>);
 static_assert(not std::is_copy_assignable_v<core::Array<double>>);
@@ -25,6 +29,11 @@ static_assert(not std::is_constructible_v<core::MemoryRegistry<>, core::Context<
 template <class T>
 std::vector<T> copy_of(std::span<const T> values) {
   return {values.begin(), values.end()};
+}
+
+template <class T>
+T take(T& object) {
+  return std::move(object);
 }
 
 const suite<"memory"> memory_suite = [] {
@@ -98,6 +107,110 @@ const suite<"memory"> memory_suite = [] {
     const auto fits = small.create_array<double>(Lifetime::scratch);
     const auto too_large = large.create_array<double>(Lifetime::scratch);
     expect(throws<core::FatalError>([&] { registry.allocate(); }));
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "can be called again after a failure"_test = [] {
+    const core::Context context{RecordingBackend()};
+    auto& log = *context.backend().log;
+    log.limit = 100;
+    core::MemoryRegistry registry(context);
+    const core::Layout small = registry.create_layout({.owned = 1});
+    const core::Layout large = registry.create_layout({.owned = 13});
+    auto first = small.create_array<double>(Lifetime::persistent);
+    const auto second = large.create_array<double>(Lifetime::scratch);
+    expect(throws<core::FatalError>([&] { registry.allocate(); }));
+    first.values()[0] = 5.0;
+    const auto between = small.create_array<double>(Lifetime::scratch);
+    expect(that % log.allocated == std::vector<std::size_t>{8});
+    log.limit = 104;
+    registry.allocate();
+    expect(that % log.allocated == std::vector<std::size_t>{8, 104, 8});
+    expect(that % first.values()[0] == 5.0);
+    expect(that % copy_of(second.values()) == std::vector<double>(13, 0.0));
+    expect(that % between.values()[0] == 0.0);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "waits until the values are zero"_test = [] {
+    const core::Context context{RecordingBackend()};
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1});
+    const auto array = layout.create_array<double>(Lifetime::scratch);
+    registry.allocate();
+    expect(that % context.backend().log->loops == 1);
+    expect(that % context.backend().log->finished_loops == 1);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "checks that a vector fits the local index"_test = [] {
+    constexpr LocalIndex max = std::numeric_limits<LocalIndex>::max();
+    for (const core::Shape shape : {core::Shape{.owned = max, .ghost = 1},
+                                    core::Shape{.owned = max / 2 + 1, .components = 2}}) {
+      const core::Context context{RecordingBackend()};
+      core::MemoryRegistry registry(context);
+      const core::Layout good = registry.create_layout({.owned = 1});
+      const core::Layout bad = registry.create_layout(shape);
+      const auto first = good.create_array<double>(Lifetime::scratch);
+      const auto second = bad.create_array<double>(Lifetime::scratch);
+      try {
+        registry.allocate();
+        expect(false) << "nothing was thrown";
+      } catch (const core::FatalError& error) {
+        expect(error.message().contains("does not fit a local index")) << error.what();
+      }
+      expect(that % context.backend().log->allocated.size() == 0U);
+    }
+  };
+
+  tag("fn:ansatz::core::Array::values") / "use before the allocation is caught"_test = [] {
+    expect_asserts("before MemoryRegistry::allocate()", [] {
+      const core::Context context;
+      core::MemoryRegistry registry(context);
+      const core::Layout layout = registry.create_layout({.owned = 2});
+      auto array = layout.create_array<double>(Lifetime::scratch);
+      array.values()[0] = 1.0;
+    });
+  };
+
+  tag("fn:ansatz::core::Array::values") / "use after a move is caught"_test = [] {
+    expect_asserts("after it was moved from", [] {
+      const core::Context context;
+      core::MemoryRegistry registry(context);
+      const core::Layout layout = registry.create_layout({.owned = 2});
+      auto array = layout.create_array<double>(Lifetime::scratch);
+      registry.allocate();
+      const auto taken = take(array);
+      array.values()[0] = 1.0;
+    });
+  };
+
+  tag("fn:ansatz::core::Layout::shape") / "use after a move is caught"_test = [] {
+    expect_asserts("a layout was used after it was moved from", [] {
+      const core::Context context;
+      core::MemoryRegistry registry(context);
+      core::Layout layout = registry.create_layout({.owned = 2});
+      const auto taken = take(layout);
+      expect(that % layout.shape().owned == 2);
+    });
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::create_layout") / "an impossible shape is caught"_test = [] {
+    for (const core::Shape shape : {core::Shape{.owned = -1}, core::Shape{.owned = 1, .ghost = -1},
+                                    core::Shape{.owned = 1, .components = 0}}) {
+      expect_asserts("shape.components >= 1", [shape] {
+        const core::Context context;
+        core::MemoryRegistry registry(context);
+        const core::Layout layout = registry.create_layout(shape);
+      });
+    }
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry") / "ending before its arrays is caught"_test = [] {
+    expect_asserts("ended before an array", [] {
+      const core::Context context;
+      std::optional<core::MemoryRegistry<>> registry(std::in_place, context);
+      const core::Layout layout = registry->create_layout({.owned = 2});
+      const auto array = layout.create_array<double>(Lifetime::scratch);
+      registry.reset();
+    });
   };
 
   tag("fn:ansatz::core::Layout") / "only a copy is the same layout"_test = [] {

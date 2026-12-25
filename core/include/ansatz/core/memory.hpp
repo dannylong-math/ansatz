@@ -14,6 +14,7 @@
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/context.hpp>
+#include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 
 #include <cassert>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -57,8 +59,19 @@ struct LayoutState {
   Shape shape;
 };
 
-[[nodiscard]] inline LocalIndex count_values(const Shape& shape) {
-  return (shape.owned + shape.ghost) * shape.components;
+// TODO: once ranks on a node share memory, an index can reach the values of all of them, so
+// the sum over the node has to fit.
+inline LocalIndex count_values(const Shape& shape) {
+  LocalIndex entries = 0;
+  LocalIndex values = 0;
+  if (__builtin_add_overflow(shape.owned, shape.ghost, &entries) ||
+      __builtin_mul_overflow(entries, shape.components, &values)) {
+    fatal("a vector with " + std::to_string(shape.owned) + " owned and " +
+          std::to_string(shape.ghost) + " ghost entries of " + std::to_string(shape.components) +
+          " components does not fit a local index of " + std::to_string(ANSATZ_LOCAL_INDEX_BITS) +
+          " bits, see the setting ANSATZ_LOCAL_INDEX_BITS");
+  }
+  return values;
 }
 
 // What the registry knows about an array, whatever its number type. It is registered as long
@@ -92,7 +105,11 @@ public:
   using ArrayRecord<B, C>::ArrayRecord;
 
   [[nodiscard]] std::size_t bytes() const override {
-    return static_cast<std::size_t>(count_values(this->shape())) * sizeof(T);
+    std::size_t bytes = 0;
+    if (__builtin_mul_overflow(count_values(this->shape()), sizeof(T), &bytes)) {
+      fatal("not enough memory: an array needs more bytes than a program can address");
+    }
+    return bytes;
   }
   [[nodiscard]] bool is_allocated() const noexcept override { return memory_.has_value(); }
 
@@ -107,6 +124,7 @@ public:
 
   // Null as long as there is no memory.
   [[nodiscard]] T* data() const {
+    assert(is_allocated() && "an array was used before MemoryRegistry::allocate()");
     return memory_ ? memory_->get() : nullptr;
   }
 
@@ -161,6 +179,7 @@ private:
   /// @return The record of this array.
   /// @pre The array was not moved from.
   [[nodiscard]] const Record& record() const {
+    assert(record_ != nullptr && "an array was used after it was moved from");
     return *record_;
   }
 
@@ -203,7 +222,8 @@ public:
   /// @tparam T Type of the numbers.
   /// @param lifetime Whether its contents survive a change of the layout's size.
   /// @return The array.
-  /// @throws FatalError if it is allocated at once and there is not enough memory.
+  /// @throws FatalError if it is allocated at once and there is not enough memory, or if a
+  ///   `LocalIndex` cannot count its values.
   template <RealNumber T>
   [[nodiscard]] Array<T, B, C> create_array(Lifetime lifetime) const {
     auto record = std::make_unique<detail::TypedArrayRecord<T, B, C>>(state_, lifetime);
@@ -265,6 +285,11 @@ public:
   MemoryRegistry(const MemoryRegistry&) = delete;
   MemoryRegistry& operator=(const MemoryRegistry&) = delete;
 
+  /// Checks in builds with assertions that no array is left.
+  ~MemoryRegistry() {
+    assert(records_.empty() && "a MemoryRegistry ended before an array that it had allocated");
+  }
+
   /// Where the memory is and loops run.
   ///
   /// @return The context, as given to the constructor.
@@ -287,8 +312,10 @@ public:
   /// Each rank writes the first values to its own part, which places it near the core that the
   /// rank runs on. All ranks call this together.
   ///
-  /// @throws FatalError if there is not enough memory.
+  /// @throws FatalError if there is not enough memory, or if a `LocalIndex` cannot count the
+  ///   values of one array. The latter is noticed before anything is allocated.
   void allocate() {
+    for (const Record* record : records_) detail::count_values(record->shape());
     for (Record* record : records_) {
       if (!record->is_allocated()) record->allocate(context_->backend());
     }

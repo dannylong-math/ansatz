@@ -82,3 +82,17 @@ void expect_accepted(Body body, std::source_location caller = std::source_locati
   const auto [died, output] = run_in_child(body);
   boost::ut::expect(not died, caller) << output;
 }
+
+// Expects that an assertion with this message ends the program. Without assertions the code is
+// not run, as its behavior is undefined.
+template <class Body>
+void expect_asserts(const std::string& message, Body body,
+                    std::source_location caller = std::source_location::current()) {
+  if (not has_assertions) {
+    boost::ut::expect(true, caller);  // a test without any expectation counts as failed
+    return;
+  }
+  const auto [died, output] = run_in_child(body);
+  boost::ut::expect(died, caller);
+  boost::ut::expect(output.contains(message), caller) << output;
+}
