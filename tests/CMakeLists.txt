@@ -112,11 +112,19 @@ endfunction()
 result_compile_test(compiles)
 result_compile_test(drop_value DROP_VALUE "ignoring return value")
 result_compile_test(drop_status DROP_STATUS "ignoring return value")
+result_compile_test(drop_chained DROP_CHAINED "ignoring return value")
 result_compile_test(drop_failure DROP_FAILURE "ignoring return value")
 result_compile_test(drop_code DROP_CODE "ignoring return value")
 result_compile_test(value_without_result VALUE_WITHOUT_RESULT "no viable conversion")
 result_compile_test(result_in_result RESULT_IN_RESULT "static assertion failed[^\n]*a Result cannot be a Result")
 result_compile_test(plain_enum PLAIN_ENUM "no matching function")
+set(use_and_then "static assertion failed[^\n]*use and_then")
+result_compile_test(transform_to_result TRANSFORM_TO_RESULT "${use_and_then}")
+result_compile_test(transform_to_failure TRANSFORM_TO_FAILURE "${use_and_then}")
+result_compile_test(transform_to_ok TRANSFORM_TO_OK "${use_and_then}")
+result_compile_test(transform_to_code TRANSFORM_TO_CODE "${use_and_then}")
+result_compile_test(recover_with_value RECOVER_WITH_VALUE
+                    "static assertion failed[^\n]*given to or_else")
 
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

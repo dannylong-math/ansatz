@@ -19,6 +19,9 @@ core::Result<void, EvaluationError> use() {
 #ifdef DROP_STATUS
   update();
 #endif
+#ifdef DROP_CHAINED
+  update().and_then(update);
+#endif
 #ifdef DROP_FAILURE
   core::recoverable(EvaluationError::other, "forgot to return it");
 #endif
@@ -30,6 +33,21 @@ core::Result<void, EvaluationError> use() {
 #endif
 #ifdef RESULT_IN_RESULT
   core::Result<core::Result<int, EvaluationError>, EvaluationError>(evaluate()).ignore();
+#endif
+#ifdef TRANSFORM_TO_RESULT
+  evaluate().transform([](int) { return update(); }).ignore();
+#endif
+#ifdef TRANSFORM_TO_FAILURE
+  update().transform([] { return core::recoverable(EvaluationError::other, ""); }).ignore();
+#endif
+#ifdef TRANSFORM_TO_OK
+  evaluate().transform([](int) { return core::ok(); }).ignore();
+#endif
+#ifdef TRANSFORM_TO_CODE
+  update().transform(kernel).ignore();
+#endif
+#ifdef RECOVER_WITH_VALUE
+  evaluate().or_else([](const auto&) { return 7; }).ignore();
 #endif
 #ifdef PLAIN_ENUM
   enum Plain { failed };

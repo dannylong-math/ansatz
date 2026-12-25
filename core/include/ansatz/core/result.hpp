@@ -8,7 +8,7 @@
 ///   if (u.density < 0)
 ///     return core::recoverable(EvaluationError::invalid_state, "negative density");
 ///   if (auto result = update_temperature(u); !result) return result;
-///   return compute_fluxes(u, out);
+///   return compute_fluxes(u, out).and_then([&] { return add_sources(u, out); });
 /// }
 /// ```
 #pragma once
@@ -18,6 +18,8 @@
 #include <cassert>
 #include <concepts>
 #include <expected>
+#include <functional>
+#include <source_location>
 #include <type_traits>
 #include <utility>
 
@@ -56,7 +58,7 @@ public:
 
   static_assert(!detail::is_outcome<std::remove_cv_t<T>>,
                 "The value of a Result cannot be a Result, a Failure or ok(), as its failure would "
-                "look like a success.");
+                "look like a success. To call a function that can fail, use and_then.");
 
   /// A success with a value. Implicit, so that a function can return the value itself.
   ///
@@ -107,7 +109,91 @@ public:
   /// Discards the result on purpose, whether it is a success or a failure.
   void ignore() const noexcept {}
 
+  /// Continues after a success with another function that can fail.
+  ///
+  /// @param self This result.
+  /// @param next Called with the value, if there is one. Returns a result with the same type of
+  ///   error code; use `transform_error` first if it differs.
+  /// @return The result of `next`, or this failure.
+  template <class Self, class F>
+  auto and_then(this Self&& self, F&& next) {
+    const auto call = [&]() {
+      if constexpr (std::is_void_v<T>) {
+        return std::invoke(std::forward<F>(next));
+      } else {
+        return std::invoke(std::forward<F>(next), *std::forward<Self>(self).expected_);
+      }
+    };
+    using Next = decltype(call());
+    static_assert(std::same_as<typename Next::error_type, error_type>,
+                  "and_then keeps the type of the error code; translate it with transform_error");
+    if (!self) return Next(std::forward<Self>(self).error());
+    return call();
+  }
+
+  /// Tries to recover from a failure.
+  ///
+  /// @param self This result.
+  /// @param recover Called with the failure. Returns a result of the same type as this one, or a
+  ///   failure.
+  /// @return This success, or the result of `recover`.
+  template <class Self, class F>
+  Result or_else(this Self&& self, F&& recover) {
+    using Recovered =
+        std::remove_cvref_t<std::invoke_result_t<F, decltype(std::forward<Self>(self).error())>>;
+    static_assert(std::same_as<Recovered, Result> || std::same_as<Recovered, error_type>,
+                  "The function given to or_else has to return a Result of the same type, or a "
+                  "Failure. Declare its return type.");
+    if (!self) return std::invoke(std::forward<F>(recover), std::forward<Self>(self).error());
+    return Result(std::forward<Self>(self).expected_);
+  }
+
+  /// Computes something from the value of a success with a function that cannot fail.
+  ///
+  /// @param self This result.
+  /// @param function Called with the value, if there is one. If it can fail, use `and_then`.
+  /// @return A success with what `function` returned, or this failure.
+  template <class Self, class F>
+  auto transform(this Self&& self, F&& function) {
+    auto next = std::forward<Self>(self).expected_.transform(std::forward<F>(function));
+    using Value = std::remove_cv_t<typename decltype(next)::value_type>;
+    static_assert(!std::same_as<Value, EC> && !std::same_as<Value, EvaluationError>,
+                  "The function given to transform returns an error code, which would look like a "
+                  "success. If it can fail, return a Result from it and use and_then.");
+    return Result<typename decltype(next)::value_type, EC>(std::move(next));
+  }
+
+  /// Translates the error code of a failure, for example into the one of the calling library.
+  /// The message and the place stay the same.
+  ///
+  /// @param self This result.
+  /// @param translate Called with the error code. Returns the new one, which can have another
+  ///   type.
+  /// @return This success, or the failure with the new error code.
+  template <class Self, class F>
+  auto transform_error(this Self&& self, F&& translate) {
+    using NextCode = std::remove_cvref_t<std::invoke_result_t<F, EC>>;
+    auto next = std::forward<Self>(self).expected_.transform_error([&](auto&& failure) {
+      const EC error_code = failure.error_code;
+      const std::source_location where = failure.where;
+      return Failure<NextCode>{
+          .message = std::forward<decltype(failure)>(failure).message,
+          .where = where,
+          .error_code = std::invoke(std::forward<F>(translate), error_code)};
+    });
+    return Result<T, NextCode>(std::move(next));
+  }
+
 private:
+  template <class, ErrorCode>
+  friend class Result;
+
+  /// Takes over what another result held.
+  ///
+  /// @param expected The value or the failure.
+  explicit Result(std::expected<T, error_type> expected) noexcept
+      : expected_(std::move(expected)) {}
+
   std::expected<T, error_type> expected_; ///< The value or the failure.
 };
 
