@@ -37,11 +37,13 @@ endif()
 # One directory and target per namespace, see core/CMakeLists.txt.
 add_subdirectory(core)
 add_subdirectory(linalg)
+add_subdirectory(mesh)
 
 # Everything together, with derivatives.
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
-target_link_libraries(ansatz INTERFACE ansatz::core ansatz::derivatives ansatz::linalg)
+target_link_libraries(ansatz INTERFACE
+  ansatz::core ansatz::derivatives ansatz::linalg ansatz::mesh)
 
 if(PROJECT_IS_TOP_LEVEL)
   enable_testing()
