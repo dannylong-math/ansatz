@@ -75,6 +75,7 @@ endfunction()
 
 # The code examples of the guides on the website.
 ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(guides/linalg_tests.cpp LIBRARIES ansatz::linalg)
 
 ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
@@ -83,6 +84,7 @@ ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(linalg/vector_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(math_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(memory_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
