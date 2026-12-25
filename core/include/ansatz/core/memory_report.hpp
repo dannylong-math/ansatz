@@ -20,7 +20,7 @@ struct ClientMemory {
 /// What the arrays of a `MemoryRegistry` need on this rank, with their room to grow.
 struct MemoryReport {
   /// The arrays that no client created come first, if there are any. The clients follow in the
-  /// order in which they were connected.
+  /// order in which they were connected, without disconnected ones that have no arrays left.
   std::vector<ClientMemory> clients;
 
   /// Bytes in spare arrays, into which persistent ones are converted when a size changes. There

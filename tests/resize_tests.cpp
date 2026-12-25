@@ -44,6 +44,62 @@ void number(auto& array, int first) {
   for (auto& value : array.values()) { value = static_cast<std::remove_reference_t<decltype(value)>>(first++); }
 }
 
+// Writes down when it is told about a new size.
+struct Client {
+  std::string name;
+  core::Layout<RecordingBackend> layout;
+  std::vector<std::string>* calls;
+  std::vector<Array> arrays{};
+
+  void create_storage(Registry& /*registry*/) {
+    arrays.push_back(layout.create_array<double>(Lifetime::persistent));
+  }
+  void after_resize() const {
+    calls->push_back(name + " " + std::to_string(layout.shape().owned) + " " +
+                     std::to_string(arrays.at(0).values().back()));
+  }
+};
+
+// Its first member is at the same address. It has a layout of its own that follows the other.
+struct Hierarchy {
+  Client fine;
+  core::Layout<RecordingBackend> coarse;
+  Client smoother;
+  Registry* registry = nullptr;
+
+  void create_storage(Registry& connected_to) {
+    registry = &connected_to;
+    registry->connect(fine);
+    registry->connect(smoother);
+  }
+  void after_resize() const {
+    fine.calls->push_back("hierarchy");
+    registry->resize(coarse, {.owned = fine.layout.shape().owned / 2}, keep_first);
+  }
+};
+
+// Replaces its array and a client of its own whenever it is told about a new size.
+struct Rebuilding {
+  core::Layout<RecordingBackend> layout;
+  std::vector<std::string>* calls;
+  Registry* registry = nullptr;
+  std::optional<Client> part{};
+  std::optional<Array> work{};
+
+  void create_storage(Registry& connected_to) {
+    registry = &connected_to;
+    rebuild();
+  }
+  void after_resize() { rebuild(); }
+  void rebuild() {
+    if (part.has_value()) { registry->disconnect(*part); }
+    part.reset();
+    part.emplace(Client{.name = "part", .layout = layout, .calls = calls});
+    registry->connect(*part, "part");
+    work = layout.create_array<double>(Lifetime::scratch);
+  }
+};
+
 const suite<"resize"> resize_suite = [] {
   tag("fn:ansatz::core::MemoryRegistry::create_layout") / "leaves 20% of room to grow by default"_test = [] {
     const core::Context context{RecordingBackend()};
@@ -531,6 +587,108 @@ const suite<"resize"> resize_suite = [] {
       core::MemoryRegistry other(context);
       registry.resize(other.create_layout({.owned = 1}), {.owned = 2}, keep_first);
     });
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "clients are told after all arrays have changed"_test = [] {
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 10});
+    std::vector<std::string> calls;
+    Client a{.name = "a", .layout = layout, .calls = &calls};
+    Client b{.name = "b", .layout = layout, .calls = &calls};
+    registry.connect(a);
+    registry.connect(b);
+    registry.allocate();
+    expect(that % calls.size() == 0U);
+    registry.resize(layout, {.owned = 12}, keep_first);
+    expect(that % calls == std::vector<std::string>{"a 12 -1.000000", "b 12 -1.000000"}) << "without new memory";
+    calls.clear();
+    registry.resize(layout, {.owned = 13}, keep_first);
+    expect(that % calls == std::vector<std::string>{"a 13 -1.000000", "b 13 -1.000000"}) << "with new memory";
+    calls.clear();
+    const auto fail = [](auto, auto) { throw std::runtime_error("no transfer"); };
+    expect(throws<std::runtime_error>([&] { registry.resize(layout, {.owned = 1}, fail); }));
+    expect(that % calls.size() == 0U) << "a failed transfer";
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::disconnect") / "a client that ends early is not told"_test = [] {
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1});
+    std::vector<std::string> calls;
+    std::optional<Client> a = Client{.name = "a", .layout = layout, .calls = &calls};
+    Client b{.name = "b", .layout = layout, .calls = &calls};
+    registry.connect(*a, "a");
+    registry.connect(b, "b");
+    registry.allocate();
+    registry.disconnect(*a);
+    expect(that % registry.report().clients.at(0).arrays == 1U) << "its arrays still count";
+    a.reset();
+    registry.resize(layout, {.owned = 3}, keep_first);
+    expect(that % calls == std::vector<std::string>{"b 3 -1.000000"});
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "a client can resize a layout of its own"_test = [] {
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 4});
+    const core::Layout coarse = registry.create_layout({.owned = 2});
+    std::vector<std::string> calls;
+    Hierarchy hierarchy{.fine = {.name = "fine", .layout = layout, .calls = &calls},
+                        .coarse = coarse,
+                        .smoother = {.name = "smoother", .layout = coarse, .calls = &calls}};
+    registry.connect(hierarchy);
+    registry.allocate();
+    registry.resize(layout, {.owned = 20}, keep_first);
+    expect(that % calls == std::vector<std::string>{"hierarchy", "fine 20 -1.000000", "smoother 10 -1.000000"})
+        << "each is told once";
+    calls.clear();
+    registry.disconnect(hierarchy);
+    registry.resize(layout, {.owned = 21}, keep_first);
+    expect(that % calls == std::vector<std::string>{"fine 21 -1.000000", "smoother 10 -1.000000"})
+        << "a member at the same address stays connected";
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "a client can rebuild its parts when it is told"_test = [] {
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 10}, {.headroom = 0});
+    std::vector<std::string> calls;
+    Rebuilding client{.layout = layout, .calls = &calls};
+    registry.connect(client, "client");
+    registry.allocate();
+    for (const LocalIndex owned : {11, 12, 13}) {
+      registry.resize(layout, {.owned = owned}, keep_first);
+      std::vector<std::string> clients;
+      for (const auto& [name, arrays, persistent, scratch] : registry.report().clients) {
+        clients.push_back(name + ": " + std::to_string(persistent) + " + " + std::to_string(scratch));
+      }
+      const std::string bytes = std::to_string(8 * owned);
+      expect(that % clients == std::vector<std::string>{"client: 0 + " + bytes, "part: " + bytes + " + 0"});
+    }
+    expect(that % calls.size() == 0U) << "the parts have the new size from the start";
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "an error in one client does not silence later resizes"_test = [] {
+    struct Failing {
+      bool fails = true;
+      int calls = 0;
+      void create_storage(Registry& /*registry*/) {}
+      void after_resize() {
+        ++calls;
+        if (fails) { core::fatal("no preconditioner"); }
+      }
+    };
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1});
+    Failing client;
+    registry.connect(client);
+    expect(throws<core::FatalError>([&] { registry.resize(layout, {.owned = 2}, keep_first); }));
+    expect(that % layout.shape().owned == 2);
+    client.fails = false;
+    registry.resize(layout, {.owned = 3}, keep_first);
+    expect(that % client.calls == 2);
   };
 };
 }  // namespace

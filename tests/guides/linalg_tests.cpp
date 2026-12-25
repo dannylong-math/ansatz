@@ -4,7 +4,9 @@
 
 #include "../vector_archetypes.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <span>
 #include <string>
 #include <utility>
 //! [client]
@@ -89,6 +91,25 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
     const archetype::Vector b({3, 3, 3, 3});
     archetype::Vector c({0, 0, 0, 0});
     expect(that % extrapolate(a, b, c) == 4.0);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "the size can change during a run"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 10}));
+    auto u = layout.create_vector<double>(core::Lifetime::persistent);
+    registry.allocate();
+    for (double& value : u.owned_values()) value = 1.0;
+    //! [resize]
+    // One cell is added at the end, with the value of its neighbor.
+    const auto transfer = []<class T>(std::span<const T> from, std::span<T> to) {
+      std::ranges::copy(from, to.begin());
+      to.back() = from.back();
+    };
+    registry.resize(layout, {.owned = layout.shape().owned + 1}, transfer);
+    //! [resize]
+    expect(that % u.owned_values().size() == 11U);
+    expect(that % u.owned_values().back() == 1.0);
   };
 };
 }  // namespace
