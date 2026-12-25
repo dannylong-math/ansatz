@@ -59,6 +59,9 @@ npm run dev      # show the site, and update it whenever a file is saved
 npm run build    # write the site to dist/, and fail on links that lead nowhere
 ```
 
+Guides are in `website/src/content/docs/guides/`, one per namespace. The code they show comes
+from `tests/guides/`, where it is compiled and run as a test.
+
 ## Known working versions
 
 CI tests these on Ubuntu 26.04, and also the newest versions from Homebrew:

@@ -17,6 +17,7 @@ export default defineConfig({
     // CMake sets these, see core/CMakeLists.txt. The site shows the default sizes.
     defines: ["ANSATZ_GLOBAL_INDEX_BITS=64", "ANSATZ_LOCAL_INDEX_BITS=32"],
   },
+  examples: ["../tests"], // guides show parts of tests/guides/, so that their code is compiled and run
   repo: "https://github.com/dannylong-math/ansatz",
   lint: { undocumented: true },
   strict: "always", // the same result on every computer as in CI
