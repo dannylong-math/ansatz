@@ -29,6 +29,10 @@ add_library(ansatz_core INTERFACE)
 add_library(ansatz::core ALIAS ansatz_core)
 target_include_directories(ansatz_core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(ansatz_core INTERFACE cxx_std_23)
+# Dropping a returned Result must not compile, also in the projects that use ansatz.
+# Clang reports it as unused-value when the class is [[nodiscard]], and as unused-result, which
+# is part of unused-value, when the function is.
+target_compile_options(ansatz_core INTERFACE -Werror=unused-value)
 target_compile_definitions(ansatz_core INTERFACE
   ANSATZ_GLOBAL_INDEX_BITS=${ANSATZ_GLOBAL_INDEX_BITS}
   ANSATZ_LOCAL_INDEX_BITS=${ANSATZ_LOCAL_INDEX_BITS})

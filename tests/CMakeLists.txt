@@ -81,6 +81,42 @@ ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(result_tests.cpp LIBRARIES ansatz::core)
+
+# result_compile_test(<name> [<macro> <regex>]) compiles compile_failures/result.cpp as a
+# test. With a macro defined, the compiler has to stop with an error that matches the regex.
+#
+# The options are read here, because cmake/cpp-checks.cmake later turns errors into warnings
+# in the builds for the checks. The tests are about what every other build uses.
+get_target_property(core_includes ansatz::core INTERFACE_INCLUDE_DIRECTORIES)
+get_target_property(core_definitions ansatz::core INTERFACE_COMPILE_DEFINITIONS)
+get_target_property(core_options ansatz::core INTERFACE_COMPILE_OPTIONS)
+list(TRANSFORM core_includes PREPEND "-I")
+list(TRANSFORM core_definitions PREPEND "-D")
+separate_arguments(cxx_flags NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")
+set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests compile_failures/result.cpp)
+
+function(result_compile_test name)
+  set(command "${CMAKE_CXX_COMPILER}" ${cxx_flags} -std=c++23 -fsyntax-only
+      ${core_includes} ${core_definitions} ${core_options})
+  if(ARGC GREATER 1)
+    list(APPEND command "-D${ARGV1}")
+  endif()
+  add_test(NAME result_${name}
+    COMMAND ${command} "${CMAKE_CURRENT_SOURCE_DIR}/compile_failures/result.cpp")
+  if(ARGC GREATER 1)
+    set_tests_properties(result_${name} PROPERTIES PASS_REGULAR_EXPRESSION "error: ${ARGV2}")
+  endif()
+endfunction()
+
+result_compile_test(compiles)
+result_compile_test(drop_value DROP_VALUE "ignoring return value")
+result_compile_test(drop_status DROP_STATUS "ignoring return value")
+result_compile_test(drop_failure DROP_FAILURE "ignoring return value")
+result_compile_test(drop_code DROP_CODE "ignoring return value")
+result_compile_test(value_without_result VALUE_WITHOUT_RESULT "no viable conversion")
+result_compile_test(result_in_result RESULT_IN_RESULT "static assertion failed[^\n]*a Result cannot be a Result")
+result_compile_test(plain_enum PLAIN_ENUM "no matching function")
 
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
