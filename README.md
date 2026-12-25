@@ -45,6 +45,20 @@ Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_IND
 | `ANSATZ_GLOBAL_INDEX_BITS` | 64 | Size of an index that is unique across all ranks, 32 or 64 |
 | `ANSATZ_LOCAL_INDEX_BITS` | 32 | Size of an index within a rank or node, 32 or 64. Not larger than the global one |
 
+## Documentation
+
+`website/` holds a site with the guides and the API reference, which
+[varde](https://github.com/dannylong-math/varde) makes from the comments in the headers.
+It needs Node.js 22.23.4 or newer, [Bun](https://bun.sh) 1.4.4 or newer, and libclang; on
+Ubuntu 26.04: `sudo apt install clang-22 libclang1-22`. In `website/`:
+
+```bash
+./setup.sh       # once, and after a change to setup.sh or package-lock.json
+npm run lint     # check the comments in the headers, as CI does
+npm run dev      # show the site, and update it whenever a file is saved
+npm run build    # write the site to dist/, and fail on links that lead nowhere
+```
+
 ## Known working versions
 
 CI tests these on Ubuntu 26.04, and also the newest versions from Homebrew:
