@@ -1,0 +1,8 @@
+# For LeakSanitizer, in the tests on several MPI ranks. Our own code is still checked: it never
+# allocates inside of these.
+
+# Open MPI keeps some memory from its start until the process exits, and leaves it to the
+# operating system. That does not grow, and nothing outside of it can free it.
+leak:MPI_Init_thread
+# So does PMIx, the library through which Open MPI talks to mpirun, in a thread of its own.
+leak:libpmix

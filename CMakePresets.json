@@ -23,12 +23,13 @@
     {
       "name": "checked",
       "inherits": "base",
-      "displayName": "Optimized with assertions on, with the derivative tests and alpaka",
+      "displayName": "Optimized with assertions on, with the derivative and MPI tests and alpaka",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g",
         "ANSATZ_DERIVATIVE_TESTS": "ON",
-        "ANSATZ_ALPAKA": "ON"
+        "ANSATZ_ALPAKA": "ON",
+        "ANSATZ_MPI": "ON"
       }
     },
     {
@@ -38,10 +39,11 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CPP_CHECKS": "${presetName}", "ANSATZ_ALPAKA": "ON" }
     },
-    { "name": "asan", "inherits": "cpp-checks", "displayName": "AddressSanitizer and UndefinedBehaviorSanitizer" },
+    { "name": "cpp-checks-mpi", "hidden": true, "inherits": "cpp-checks", "cacheVariables": { "ANSATZ_MPI": "ON" } },
+    { "name": "asan", "inherits": "cpp-checks-mpi", "displayName": "AddressSanitizer and UndefinedBehaviorSanitizer" },
     { "name": "tsan", "inherits": "cpp-checks", "displayName": "ThreadSanitizer" },
-    { "name": "coverage", "inherits": "cpp-checks", "displayName": "Line and branch coverage" },
-    { "name": "analyze", "inherits": "cpp-checks", "displayName": "Warnings, clang-tidy and cppcheck" }
+    { "name": "coverage", "inherits": "cpp-checks-mpi", "displayName": "Line and branch coverage" },
+    { "name": "analyze", "inherits": "cpp-checks-mpi", "displayName": "Warnings, clang-tidy and cppcheck" }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
@@ -64,14 +66,14 @@
       "environment": {
         "ASAN_OPTIONS": "detect_stack_use_after_return=1:check_initialization_order=1:strict_string_checks=1:handle_abort=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
-        "DEBUGINFOD_URLS": null
+        "DEBUGINFOD_URLS": ""
       }
     },
     {
       "name": "tsan",
       "configurePreset": "tsan",
       "output": { "outputOnFailure": true },
-      "environment": { "TSAN_OPTIONS": "ignore_noninstrumented_modules=1:second_deadlock_stack=1", "DEBUGINFOD_URLS": null }
+      "environment": { "TSAN_OPTIONS": "ignore_noninstrumented_modules=1:second_deadlock_stack=1", "DEBUGINFOD_URLS": "" }
     },
     { "name": "coverage", "configurePreset": "coverage", "output": { "outputOnFailure": true } }
   ]

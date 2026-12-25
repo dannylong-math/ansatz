@@ -14,10 +14,24 @@
 # also gets the CTest label "derivatives". Tests of the same code that need no derivatives
 # go in a file of their own, so that they run in every preset.
 #
+# A file whose tests run on several MPI ranks lists how many:
+#
+#   ansatz_test(ghost_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
+#
+# It becomes one executable, and a CTest test for each number of ranks: ghost_tests_1_ranks,
+# ghost_tests_2_ranks and ghost_tests_4_ranks, with the label "mpi". It is only built if
+# ANSATZ_MPI is on, as in the presets checked, asan, coverage and analyze. Not in tsan: ranks
+# have one thread each, and it does not see races between processes.
+#
+# MPI runs during all of main, so tests create an ansatz::core::comm::Mpi whenever they need one.
+# An expectation that fails on any rank fails the test. After one with "<< fatal", mpirun stops
+# the other ranks. If ranks wait for each other forever, the test fails after TIMEOUT seconds.
+#
 # Code shared by tests goes in headers.
 #
 #   ctest --test-dir build                            run everything
 #   ctest --test-dir build -L derivatives             only the derivative tests
+#   ctest --test-dir build -L mpi                     only the tests on several ranks
 #   UT_TAGS='fn:a::*;!slow' ctest --test-dir build    select by tag, see runner.hpp
 
 option(ANSATZ_DERIVATIVE_TESTS "Build the tests that use Enzyme; needs an optimized build" OFF)
@@ -48,28 +62,77 @@ else()
   target_compile_options(test_main PUBLIC "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/runner.hpp\"")
 endif()
 
-# ansatz_test(<file> [DERIVATIVES] LIBRARIES <target>...), see the top of this file
+if(ANSATZ_MPI)
+  add_library(test_main_mpi STATIC mpi_main.cpp)
+  target_link_libraries(test_main_mpi PUBLIC test_main ansatz::core_mpi)
+
+  # Settings of Open MPI 4 and 5, which other MPI libraries ignore.
+  set(mpi_environment
+    # Allow more ranks than cores, as on small CI machines, and let waiting ranks give way.
+    OMPI_MCA_rmaps_base_oversubscribe=1
+    PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe
+    OMPI_MCA_mpi_yield_when_idle=1
+    # Tests that run at the same time would otherwise all be bound to the same first cores.
+    OMPI_MCA_hwloc_base_binding_policy=none
+    PRTE_MCA_hwloc_default_binding_policy=none)
+  if(CPP_CHECKS STREQUAL "asan")
+    list(APPEND mpi_environment
+      # Open MPI replaces the first instructions of munmap and the like, as does
+      # AddressSanitizer. With both, MPI_Init crashes.
+      "OMPI_MCA_memory=^patcher"
+      # MPI libraries never free some of what they allocate when they start.
+      "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/mpi_leaks.supp")
+  endif()
+endif()
+
+# For a CTest test that runs mpirun.
+function(set_mpi_properties name ranks)
+  set_tests_properties(${name} PROPERTIES
+    LABELS mpi
+    PROCESSORS ${ranks}
+    TIMEOUT 60 # a rank may wait forever for another one
+    ENVIRONMENT "${mpi_environment}")
+endfunction()
+
+# ansatz_test(<file> [DERIVATIVES] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
 function(ansatz_test source)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES" "" "LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES" "" "RANKS;LIBRARIES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_LIBRARIES)
-    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] LIBRARIES <target>...)")
+    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [RANKS <number>...] LIBRARIES <target>...)")
   endif()
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests "${source}")
   if(arg_DERIVATIVES AND NOT ANSATZ_DERIVATIVE_TESTS)
     message(STATUS "Leaving out ${source}, as ANSATZ_DERIVATIVE_TESTS is off")
     return()
   endif()
+  if(arg_RANKS AND NOT ANSATZ_MPI)
+    message(STATUS "Leaving out ${source}, as ANSATZ_MPI is off")
+    return()
+  endif()
 
   cmake_path(REMOVE_EXTENSION source LAST_ONLY OUTPUT_VARIABLE name)
   string(MAKE_C_IDENTIFIER "${name}" name)
   add_executable(${name} "${source}")
-  target_link_libraries(${name} PRIVATE test_main ${arg_LIBRARIES})
-  add_test(NAME ${name} COMMAND ${name})
+  if(arg_RANKS)
+    target_link_libraries(${name} PRIVATE test_main_mpi ${arg_LIBRARIES})
+    set(tests "")
+    foreach(ranks IN LISTS arg_RANKS)
+      add_test(NAME ${name}_${ranks}_ranks
+        COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
+          $<TARGET_FILE:${name}> ${MPIEXEC_POSTFLAGS})
+      set_mpi_properties(${name}_${ranks}_ranks ${ranks})
+      list(APPEND tests ${name}_${ranks}_ranks)
+    endforeach()
+  else()
+    target_link_libraries(${name} PRIVATE test_main ${arg_LIBRARIES})
+    add_test(NAME ${name} COMMAND ${name})
+    set(tests ${name})
+  endif()
 
   # The exit code of runner.hpp when UT_TAGS leaves no test in the file.
-  set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(${tests} PROPERTIES SKIP_RETURN_CODE 77)
   if(arg_DERIVATIVES)
-    set_tests_properties(${name} PROPERTIES LABELS derivatives)
+    set_property(TEST ${tests} APPEND PROPERTY LABELS derivatives)
   endif()
 endfunction()
 
@@ -94,6 +157,7 @@ ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(linalg/vector_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(math_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(memory_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(result_elision_tests.cpp LIBRARIES ansatz::core)
@@ -149,7 +213,7 @@ result_compile_test(recover_with_value RECOVER_WITH_VALUE
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
      *.cpp *.cc *.cxx *.c++)
 get_property(declared DIRECTORY PROPERTY ansatz_declared_tests)
-list(REMOVE_ITEM undeclared main.cpp ${declared})
+list(REMOVE_ITEM undeclared main.cpp mpi_main.cpp ${declared})
 if(undeclared)
   message(FATAL_ERROR "Declare these with ansatz_test in tests/CMakeLists.txt: ${undeclared}")
 endif()
