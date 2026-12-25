@@ -15,8 +15,11 @@
 
 #include <ansatz/core/error.hpp>
 
+#include <atomic>
 #include <cassert>
 #include <concepts>
+#include <cstdio>
+#include <exception>
 #include <expected>
 #include <functional>
 #include <source_location>
@@ -30,8 +33,66 @@ class Result;
 
 namespace detail {
 
+#ifndef NDEBUG
+// Ends the program when it is destroyed or overwritten before anyone called inspect().
+class InspectionCheck {
+public:
+  explicit InspectionCheck(std::source_location created) noexcept : created_(created) {}
+
+  InspectionCheck(InspectionCheck&& other) noexcept : created_(other.created_) {
+    other.inspect();
+  }
+  InspectionCheck& operator=(InspectionCheck&& other) noexcept {
+    require_inspected();
+    created_ = other.created_;
+    inspected_.store(false, std::memory_order_relaxed);
+    other.inspect();
+    return *this;
+  }
+  InspectionCheck(const InspectionCheck&) = delete;
+  InspectionCheck& operator=(const InspectionCheck&) = delete;
+
+  ~InspectionCheck() { require_inspected(); }
+
+  void inspect() const noexcept { inspected_.store(true, std::memory_order_relaxed); }
+
+  // A new check for whoever receives the result, in place of this one.
+  [[nodiscard]] InspectionCheck hand_on() const noexcept {
+    inspect();
+    return InspectionCheck(created_);
+  }
+
+private:
+  void require_inspected() const noexcept {
+    // An exception on its way skips the code that would have inspected the result.
+    if (inspected_.load(std::memory_order_relaxed) || std::uncaught_exceptions() > 0) return;
+    std::fprintf(stderr,
+                 "%s:%u: the ansatz::core::Result created here was never inspected. Test it, "
+                 "return it, or call ignore().\n",
+                 created_.file_name(), static_cast<unsigned>(created_.line()));
+    std::terminate();
+  }
+
+  std::source_location created_;
+  // Atomic, as several threads may test the same result.
+  mutable std::atomic<bool> inspected_ = false;
+};
+#else
+class InspectionCheck {
+public:
+  explicit InspectionCheck(std::source_location /*created*/) noexcept {}
+  // These stop copies, as in the class above.
+  InspectionCheck(InspectionCheck&&) noexcept = default;
+  InspectionCheck& operator=(InspectionCheck&&) noexcept = default;
+  void inspect() const noexcept {}
+  [[nodiscard]] InspectionCheck hand_on() const noexcept { return InspectionCheck({}); }
+};
+#endif
+
 // What ok() returns.
-struct Ok {};
+struct Ok {
+  std::source_location where;
+};
 
 template <class T>
 inline constexpr bool is_outcome = std::is_same_v<T, Ok>;
@@ -44,9 +105,27 @@ inline constexpr bool is_outcome<Result<T, EC>> = true;
 
 /// Either the value a function computed, or the `Failure` that kept it from doing so.
 ///
-/// Dropping a returned result does not compile. To do it on purpose, call `ignore()`.
+/// A failure cannot be ignored by accident:
 ///
-/// It is a thin wrapper around `std::expected`.
+/// - Dropping a returned result does not compile. To do it on purpose, call `ignore()`.
+/// - In builds with assertions, a result that is destroyed or overwritten before anyone
+///   inspected it ends the program, and names where it was created. Successes count as well, so
+///   a missing check is found before anything fails. Testing a result, reading its error and
+///   handing it on by a move or a chaining function count as inspecting; `value()` does not.
+///   Whoever receives the result has to inspect it in turn.
+///
+/// Test each result where it is obtained. In `if (!a || !b)`, a failure of `a` leaves `b`
+/// untested, which ends the program.
+///
+/// Compile with `-fno-elide-constructors` in builds with assertions. Without it, the compiler may
+/// build a local result directly in the caller. After `if (auto r = f(); !r) return r;` the
+/// caller then receives a result that already counts as inspected, and a missing check there goes
+/// unnoticed. The builds of this library use the option, but do not pass it on to other projects.
+///
+/// It is a thin wrapper around `std::expected`, and can be moved but not copied.
+///
+/// All files of a program must agree on whether `NDEBUG` is defined, as it changes the size of
+/// this class.
 ///
 /// @tparam T Type of the value, or `void` for a function that only succeeds or fails.
 /// @tparam EC Type of the error code.
@@ -64,26 +143,34 @@ public:
   ///
   /// @tparam U Type that converts to `T`.
   /// @param value The value.
+  /// @param created Where the result was created. Leave it out to use the place of the call.
   template <class U = T>
     requires(!std::is_void_v<T> && std::convertible_to<U, T>)
-  Result(U&& value) : expected_(std::in_place, std::forward<U>(value)) {}
+  Result(U&& value, std::source_location created = std::source_location::current())
+      : expected_(std::in_place, std::forward<U>(value)), check_(created) {}
 
   /// A success without a value, from `ok()`.
+  ///
+  /// @param success What `ok()` returned.
   template <std::same_as<detail::Ok> Success>
     requires std::is_void_v<T>
-  Result(Success /*success*/) noexcept {}
+  Result(Success success) noexcept : check_(success.where) {}
 
   /// A failure, from `recoverable()` or from the `error()` of another result.
   ///
   /// @param failure The failure.
-  Result(error_type failure) noexcept : expected_(std::unexpect, std::move(failure)) {}
+  Result(error_type failure) noexcept
+      : expected_(std::unexpect, std::move(failure)), check_(expected_.error().where) {}
 
-  /// Whether the function succeeded.
+  /// Whether the function succeeded. Counts as inspecting the result.
   ///
   /// @return `true` for a success, whatever its value is.
-  [[nodiscard]] explicit operator bool() const noexcept { return expected_.has_value(); }
+  [[nodiscard]] explicit operator bool() const noexcept {
+    check_.inspect();
+    return expected_.has_value();
+  }
 
-  /// The value. Test the result first.
+  /// The value. Test the result first, as this does not count as inspecting it.
   ///
   /// @param self This result.
   /// @return A reference to the value, which can be moved from if the result can.
@@ -91,11 +178,14 @@ public:
   template <class Self>
     requires(!std::is_void_v<T>)
   [[nodiscard]] auto&& value(this Self&& self) {
-    if (!self.expected_) fatal(self.expected_.error().message, self.expected_.error().where);
+    if (!self.expected_) {
+      self.check_.inspect();
+      fatal(self.expected_.error().message, self.expected_.error().where);
+    }
     return *std::forward<Self>(self).expected_;
   }
 
-  /// The failure.
+  /// The failure. Counts as inspecting the result.
   ///
   /// @param self This result.
   /// @return A reference to the failure, which can be moved from if the result can.
@@ -103,11 +193,12 @@ public:
   template <class Self>
   [[nodiscard]] auto&& error(this Self&& self) noexcept {
     assert(!self.expected_.has_value());
+    self.check_.inspect();
     return std::forward<Self>(self).expected_.error();
   }
 
   /// Discards the result on purpose, whether it is a success or a failure.
-  void ignore() const noexcept {}
+  void ignore() const noexcept { check_.inspect(); }
 
   /// Continues after a success with another function that can fail.
   ///
@@ -145,7 +236,8 @@ public:
                   "The function given to or_else has to return a Result of the same type, or a "
                   "Failure. Declare its return type.");
     if (!self) return std::invoke(std::forward<F>(recover), std::forward<Self>(self).error());
-    return Result(std::forward<Self>(self).expected_);
+    auto check = self.check_.hand_on();
+    return Result(std::forward<Self>(self).expected_, std::move(check));
   }
 
   /// Computes something from the value of a success with a function that cannot fail.
@@ -155,12 +247,13 @@ public:
   /// @return A success with what `function` returned, or this failure.
   template <class Self, class F>
   auto transform(this Self&& self, F&& function) {
+    auto check = self.check_.hand_on();
     auto next = std::forward<Self>(self).expected_.transform(std::forward<F>(function));
     using Value = std::remove_cv_t<typename decltype(next)::value_type>;
     static_assert(!std::same_as<Value, EC> && !std::same_as<Value, EvaluationError>,
                   "The function given to transform returns an error code, which would look like a "
                   "success. If it can fail, return a Result from it and use and_then.");
-    return Result<typename decltype(next)::value_type, EC>(std::move(next));
+    return Result<typename decltype(next)::value_type, EC>(std::move(next), std::move(check));
   }
 
   /// Translates the error code of a failure, for example into the one of the calling library.
@@ -173,6 +266,7 @@ public:
   template <class Self, class F>
   auto transform_error(this Self&& self, F&& translate) {
     using NextCode = std::remove_cvref_t<std::invoke_result_t<F, EC>>;
+    auto check = self.check_.hand_on();
     auto next = std::forward<Self>(self).expected_.transform_error([&](auto&& failure) {
       const EC error_code = failure.error_code;
       const std::source_location where = failure.where;
@@ -181,25 +275,31 @@ public:
           .where = where,
           .error_code = std::invoke(std::forward<F>(translate), error_code)};
     });
-    return Result<T, NextCode>(std::move(next));
+    return Result<T, NextCode>(std::move(next), std::move(check));
   }
 
 private:
   template <class, ErrorCode>
   friend class Result;
 
-  /// Takes over what another result held.
+  /// Takes over what another result held, and the duty to inspect it.
   ///
   /// @param expected The value or the failure.
-  explicit Result(std::expected<T, error_type> expected) noexcept
-      : expected_(std::move(expected)) {}
+  /// @param check The check handed on by the other result.
+  Result(std::expected<T, error_type> expected, detail::InspectionCheck check) noexcept
+      : expected_(std::move(expected)), check_(std::move(check)) {}
 
-  std::expected<T, error_type> expected_; ///< The value or the failure.
+  std::expected<T, error_type> expected_;               ///< The value or the failure.
+  [[no_unique_address]] detail::InspectionCheck check_; ///< Whether someone inspected it.
 };
 
 /// Reports the success of a function that has no value to return.
 ///
+/// @param where Where the result was created. Leave it out to use the place of the call.
 /// @return A success that converts to `Result<void, EC>` for every error code `EC`.
-[[nodiscard]] inline detail::Ok ok() noexcept { return {}; }
+[[nodiscard]] inline detail::Ok
+ok(std::source_location where = std::source_location::current()) noexcept {
+  return {.where = where};
+}
 
 } // namespace ansatz::core

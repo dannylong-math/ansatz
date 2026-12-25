@@ -81,6 +81,8 @@ ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(result_elision_tests.cpp LIBRARIES ansatz::core)
+set_source_files_properties(result_elision_tests.cpp PROPERTIES COMPILE_OPTIONS -felide-constructors)
 ansatz_test(result_tests.cpp LIBRARIES ansatz::core)
 
 # result_compile_test(<name> [<macro> <regex>]) compiles compile_failures/result.cpp as a
@@ -103,7 +105,8 @@ function(result_compile_test name)
     list(APPEND command "-D${ARGV1}")
   endif()
   add_test(NAME result_${name}
-    COMMAND ${command} "${CMAKE_CURRENT_SOURCE_DIR}/compile_failures/result.cpp")
+    COMMAND ${command} "${CMAKE_CURRENT_SOURCE_DIR}/compile_failures/result.cpp"
+    COMMAND_EXPAND_LISTS)
   if(ARGC GREATER 1)
     set_tests_properties(result_${name} PROPERTIES PASS_REGULAR_EXPRESSION "error: ${ARGV2}")
   endif()

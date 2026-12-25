@@ -1,12 +1,16 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/result.hpp>
 
+#include "child_process.hpp"
+
 #include <cstdint>
 #include <expected>
 #include <memory>
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -198,6 +202,180 @@ const suite<"result"> result_suite = [] {
     const Number success = half_if_dense(6, 1.0);
     expect(static_cast<bool>(success)) << fatal;
     expect(that % success.value() == 3);
+  };
+
+  tag("fn:ansatz::core::Result") / "can be tested by several threads"_test = [] {
+    const Number result = 1;
+    bool first = false;
+    bool second = false;
+    {
+      const std::jthread one([&] { first = static_cast<bool>(result); });
+      const std::jthread two([&] { second = static_cast<bool>(result); });
+    }
+    expect(first);
+    expect(second);
+  };
+
+  tag("fn:ansatz::core::Result") / "is moved but not copied"_test = [] {
+    expect(constant<not std::is_copy_constructible_v<Number>>);
+    expect(constant<std::is_nothrow_move_constructible_v<Number>>);
+  };
+};
+
+const suite<"uninspected result"> uninspected_suite = [] {
+  tag("fn:ansatz::core::Result") / "ends the program when nobody inspects it"_test = [] {
+    const auto line = std::source_location::current().line();
+    expect_caught(line + 1, [] { const Status success = core::ok(); });
+    expect_caught(line + 2, [] { const Number success = 1; });
+    expect_caught(line + 3, [] { const Status f = core::recoverable(EvaluationError::other, ""); });
+  };
+
+  tag("fn:ansatz::core::Result") / "ends the program when it is overwritten uninspected"_test = [] {
+    const auto line = std::source_location::current().line() + 2;
+    expect_caught(line, [] {
+      Status result = core::ok();
+      result = check_density(1.0);
+      result.ignore();
+    });
+  };
+
+  tag("fn:ansatz::core::Result") / "has to be inspected again by whoever receives it"_test = [] {
+    const auto line = std::source_location::current().line() + 2;
+    expect_caught(line, [] {
+      Status first = core::ok();
+      if (not first) { return; }
+      const Status second = std::move(first);
+    });
+  };
+
+  tag("fn:ansatz::core::Result") / "has to be inspected again after an assignment"_test = [] {
+    const auto line = std::source_location::current().line() + 5;
+    expect_caught(line, [] {
+      Status result = core::ok();
+      result.ignore();
+      // Inspected as well, which must not carry over.
+      Status next = core::ok();
+      next.ignore();
+      result = std::move(next);
+    });
+  };
+
+  tag("fn:ansatz::core::Result") / "has to be inspected in every round of a loop"_test = [] {
+    const auto line = std::source_location::current().line() + 4;
+    const auto loop = [](int rounds_tested) {
+      Status result = core::ok();
+      result.ignore();
+      const auto step = [] { return Status(core::ok()); };
+      for (int round = 0; round < 3; ++round) {
+        result = step();
+        if (round < rounds_tested and not result) { return; }
+      }
+    };
+    expect_accepted([&] { loop(3); });
+    expect_caught(line, [&] { loop(2); });
+    expect_caught(line, [&] { loop(1); });
+  };
+
+  // The compiler could build these in the caller, where they would count as inspected.
+  tag("fn:ansatz::core::Result") / "has to be inspected again by the caller of a function"_test = [] {
+    const auto line = std::source_location::current().line();
+    const auto fails = [] { return Status(core::recoverable(EvaluationError::other, "")); };
+    const auto passes_up = [&]() -> Status {
+      if (auto result = fails(); not result) { return result; }
+      return core::ok();
+    };
+    const auto returns_local = []() -> Status {
+      Status result = core::ok();
+      if (not result) { std::perror("not reached"); }
+      return result;
+    };
+    expect_caught(line + 1, [&] { const Status result = passes_up(); });
+    expect_caught(line + 7, [&] { const Status result = returns_local(); });
+  };
+
+  tag("fn:ansatz::core::Result") / "chaining and translating do not count as the end"_test = [] {
+    const auto line = std::source_location::current().line() + 2;
+    expect_caught(line, [] {
+      Number number = 1;
+      const auto next = std::move(number).transform([](int value) { return value; });
+    });
+    expect_caught(line + 4, [] {
+      Number number = 1;
+      const auto next = number.transform_error([](EvaluationError) { return SolveError{}; });
+    });
+  };
+
+  tag("fn:ansatz::core::Result::value") / "does not count as inspecting"_test = [] {
+    const auto line = std::source_location::current().line() + 2;
+    expect_caught(line, [] {
+      const Number number = 1;
+      static_cast<void>(number.value());
+    });
+  };
+
+  tag("fn:ansatz::core::Result") / "is accepted after an inspection"_test = [] {
+    expect_accepted([] {
+      const Status tested = core::ok();
+      if (not tested) { return; }
+    });
+    expect_accepted([] {
+      const Status read = core::recoverable(EvaluationError::other, "");
+      static_cast<void>(read.error());
+    });
+    expect_accepted([] {
+      Status handed_on = core::ok();
+      const Status received = std::move(handed_on);
+      received.ignore();
+    });
+    expect_accepted([] {
+      const Number chained = 6;
+      chained.and_then(half).ignore();
+      chained.or_else([](const auto&) { return half(2); }).ignore();
+    });
+  };
+
+  tag("fn:ansatz::core::Result::value") / "of a failure needs no other inspection"_test = [] {
+    expect_accepted([] {
+      const Number number = core::recoverable(EvaluationError::other, "");
+      try {
+        static_cast<void>(number.value());
+      } catch (const core::FatalError&) {
+        return;
+      }
+    });
+  };
+
+  tag("fn:ansatz::core::Result::ignore") / "discards a result"_test = [] {
+    expect_accepted([] { check_density(-1.0).ignore(); });
+  };
+
+  tag("fn:ansatz::core::Result") / "does not hide an exception that passes by"_test = [] {
+    expect_accepted([] {
+      try {
+        const Status result = core::ok();
+        core::fatal("out of memory");
+      } catch (const core::FatalError&) {
+        return;
+      }
+    });
+  };
+
+  tag("fn:ansatz::core::Result") / "takes no extra space without assertions"_test = [] {
+    using Wrapped = std::expected<int, core::Failure<EvaluationError>>;
+    expect(that % (sizeof(Number) == sizeof(Wrapped)) == not has_assertions);
+  };
+
+  tag("fn:ansatz::core::Result::error") / "of a success ends the program"_test = [] {
+    if constexpr (has_assertions) {
+      const auto [died, output] = run_in_child([] {
+        const Status result = core::ok();
+        static_cast<void>(result.error());
+      });
+      expect(died);
+      expect(output.contains("Assertion")) << output;
+    } else {
+      expect(true) << "undefined without assertions";
+    }
   };
 };
 }  // namespace
