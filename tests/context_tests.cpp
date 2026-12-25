@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <exception>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,8 +23,20 @@ static_assert(not core::Communication<int>);
 static_assert(std::is_same_v<decltype(core::Context()),
                              core::Context<core::backend::Serial, core::comm::Single>>);
 
+// What a communication needs besides the functions that matter here.
+struct Reductions {
+  using Done = core::comm::Single::Done;
+  static void sum(std::span<double> /*numbers*/) {}
+  static void max(std::span<double> /*numbers*/) {}
+  static Done start_sum(std::span<double> /*numbers*/) { return {}; }
+  static Done start_max(std::span<double> /*numbers*/) { return {}; }
+  static Done start_exchange(std::span<const core::comm::Neighbor<double>> /*neighbors*/) {
+    return {};
+  }
+};
+
 // Ends the run in a way that a test can tell from std::abort.
-struct Recorded {
+struct Recorded : Reductions {
   [[nodiscard]] static int rank() noexcept { return 0; }
   [[nodiscard]] static int size() noexcept { return 1; }
   [[noreturn]] static void end_run() noexcept {
@@ -33,7 +46,7 @@ struct Recorded {
 };
 
 // Rank 2 of 4, without the other ranks.
-struct OneOfFour {
+struct OneOfFour : Reductions {
   [[nodiscard]] static int rank() noexcept { return 2; }
   [[nodiscard]] static int size() noexcept { return 4; }
   [[noreturn]] static void end_run() noexcept {
@@ -43,7 +56,7 @@ struct OneOfFour {
 };
 
 // Does not end the run, against the rules.
-struct Returning {
+struct Returning : Reductions {
   [[nodiscard]] static int rank() noexcept { return 0; }
   [[nodiscard]] static int size() noexcept { return 1; }
   static void end_run() noexcept { std::fputs("returned\n", stderr); }
