@@ -1,6 +1,7 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/result.hpp>
 
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <source_location>
@@ -14,6 +15,8 @@ using namespace std::string_view_literals;
 namespace core = ansatz::core;
 using core::EvaluationError;
 using core::Result;
+
+enum class SolveError : std::uint8_t { evaluation_failed, max_iterations };
 
 using Status = Result<void, EvaluationError>;
 using Number = Result<int, EvaluationError>;
@@ -86,6 +89,103 @@ const suite<"result"> result_suite = [] {
     expect(static_cast<bool>(result));
     result = check_density(-1.0);
     expect(not result);
+  };
+
+  tag("fn:ansatz::core::Result::and_then") / "continues only after a success"_test = [] {
+    const Number twice = half(12).and_then(half);
+    expect(static_cast<bool>(twice)) << fatal;
+    expect(that % twice.value() == 3);
+
+    const auto unreachable = [](int) -> Number {
+      expect(false) << "called after a failure";
+      return 0;
+    };
+    const Number failed = half(3).and_then(unreachable);
+    expect(not failed) << fatal;
+    expect(that % failed.error().message == "odd number"sv);
+  };
+
+  tag("fn:ansatz::core::Result::and_then") / "goes between results with and without a value"_test = [] {
+    const Status status = half(6).and_then([](int number) { return check_density(number); });
+    expect(static_cast<bool>(status));
+    const Number number = check_density(1.0).and_then([] { return half(4); });
+    expect(static_cast<bool>(number)) << fatal;
+    expect(that % number.value() == 2);
+  };
+
+  tag("fn:ansatz::core::Result::or_else") / "recovers only from a failure"_test = [] {
+    const auto recover = [](const core::Failure<EvaluationError>& failure) -> Number {
+      expect(failure.error_code == EvaluationError::other);
+      return 7;
+    };
+    const Number recovered = half(3).or_else(recover);
+    expect(static_cast<bool>(recovered)) << fatal;
+    expect(that % recovered.value() == 7);
+    const Number untouched = half(6).or_else(recover);
+    expect(static_cast<bool>(untouched)) << fatal;
+    expect(that % untouched.value() == 3);
+  };
+
+  tag("fn:ansatz::core::Result::transform") / "changes the value and its type"_test = [] {
+    const Result<std::string, EvaluationError> text =
+        half(6).transform([](int number) { return std::to_string(number); });
+    expect(static_cast<bool>(text)) << fatal;
+    expect(that % text.value() == "3"sv);
+
+    const Status failed = half(3).transform([](int) {});
+    expect(not failed) << fatal;
+    expect(that % failed.error().message == "odd number"sv);
+  };
+
+  tag("fn:ansatz::core::Result::transform_error") /
+      "translates the code and keeps the message and the place"_test = [] {
+    const Number original = half(3);
+    const Result<int, SolveError> translated = original.transform_error([](EvaluationError error) {
+      expect(error == EvaluationError::other);
+      return SolveError::evaluation_failed;
+    });
+    expect(not original) << fatal;
+    expect(not translated) << fatal;
+    expect(translated.error().error_code == SolveError::evaluation_failed);
+    expect(that % translated.error().message == "odd number"sv);
+    expect(that % translated.error().where.line() == original.error().where.line());
+
+    const Result<int, SolveError> success =
+        half(6).transform_error([](EvaluationError) { return SolveError::max_iterations; });
+    expect(static_cast<bool>(success)) << fatal;
+    expect(that % success.value() == 3);
+  };
+
+  // In what follows, a chaining function that copied instead of moving would not compile.
+  tag("fn:ansatz::core::Result::and_then") / tag("fn:ansatz::core::Result::or_else") /
+      tag("fn:ansatz::core::Result::transform") / tag("fn:ansatz::core::Result::transform_error") /
+      "moves a value that cannot be copied"_test = [] {
+    using Pointer = std::unique_ptr<int>;
+    using Owner = Result<Pointer, EvaluationError>;
+    const auto result =
+        Owner(std::make_unique<int>(3))
+            .and_then([](Pointer value) -> Owner { return value; })
+            .or_else([](core::Failure<EvaluationError>&& failure) -> Owner { return std::move(failure); })
+            .transform([](Pointer value) { return value; })
+            .transform_error([](EvaluationError) { return SolveError::evaluation_failed; });
+    expect(static_cast<bool>(result)) << fatal;
+    expect(that % *result.value() == 3);
+  };
+
+  tag("fn:ansatz::core::Result::and_then") / tag("fn:ansatz::core::Result::or_else") /
+      tag("fn:ansatz::core::Result::transform") / tag("fn:ansatz::core::Result::transform_error") /
+      "moves the message of a failure"_test = [] {
+    Number first = core::recoverable(EvaluationError::other, std::string(100, 'x'));
+    expect(not first) << fatal;
+    const char* message = first.error().message.data();
+    const auto last =
+        std::move(first)
+            .and_then(half)
+            .or_else([](core::Failure<EvaluationError>&& failure) -> Number { return std::move(failure); })
+            .transform([](int value) { return value; })
+            .transform_error([](EvaluationError) { return SolveError::evaluation_failed; });
+    expect(not last) << fatal;
+    expect(last.error().message.data() == message);
   };
 
   tag("fn:ansatz::core::Result") / "a failure is passed upward with a plain if"_test = [] {
