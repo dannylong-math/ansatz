@@ -28,6 +28,8 @@ static_assert(std::is_nothrow_move_constructible_v<core::Array<double>>);
 static_assert(std::is_nothrow_move_assignable_v<core::Array<double>>);
 static_assert(not std::is_constructible_v<core::MemoryRegistry<>, core::Context<>>);
 
+constexpr core::LayoutOptions no_headroom{.headroom = 0};
+
 template <class T>
 std::vector<T> copy_of(std::span<const T> values) {
   return {values.begin(), values.end()};
@@ -80,14 +82,14 @@ const suite<"memory"> memory_suite = [] {
     const core::Context context{RecordingBackend()};
     const auto& allocated = context.backend().log->allocated;
     core::MemoryRegistry registry(context);
-    const core::Layout layout = registry.create_layout({.owned = 3, .ghost = 1, .components = 2});
+    const core::Layout layout = registry.create_layout({.owned = 3, .ghost = 1, .components = 2}, no_headroom);
     const auto a = layout.create_array<double>(Lifetime::persistent);
     const auto b = layout.create_array<float>(Lifetime::scratch);
     expect(that % allocated.size() == 0U);
     registry.allocate();
-    expect(that % allocated == std::vector<std::size_t>{64, 32});
+    expect(that % allocated == std::vector<std::size_t>{64, 32, 64}) << "the last is a spare";
     registry.allocate();
-    expect(that % allocated.size() == 2U) << "a second call has nothing to do";
+    expect(that % allocated.size() == 3U) << "a second call has nothing to do";
   };
 
   tag("fn:ansatz::core::MemoryRegistry::allocate") / "sets owned and ghost values to zero"_test = [] {
@@ -109,7 +111,7 @@ const suite<"memory"> memory_suite = [] {
     const auto late = layout.create_array<double>(Lifetime::persistent);
     expect(that % copy_of(late.values()) == std::vector{0.0, 0.0});
     expect(that % first.values()[0] == 5.0) << "the others are left alone";
-    expect(that % context.backend().log->allocated.size() == 2U);
+    expect(that % context.backend().log->allocated.size() == 3U) << "two arrays and a spare";
   };
 
   tag("fn:ansatz::core::Array") / "a move hands over memory and registration"_test = [] {
@@ -125,7 +127,7 @@ const suite<"memory"> memory_suite = [] {
     target = std::move(moved);
     expect(target.values().data() == memory);
     expect(that % copy_of(std::as_const(target).values()) == std::vector{0.0, 3.0});
-    expect(that % context.backend().log->allocated.size() == 2U);
+    expect(that % context.backend().log->allocated.size() == 3U) << "two arrays and a spare";
   };
 
   tag("fn:ansatz::core::Array") / "is forgotten by the registry at its end"_test = [] {
@@ -141,8 +143,8 @@ const suite<"memory"> memory_suite = [] {
     const core::Context context{RecordingBackend()};
     context.backend().log->limit = 100;
     core::MemoryRegistry registry(context);
-    const core::Layout small = registry.create_layout({.owned = 12});
-    const core::Layout large = registry.create_layout({.owned = 13});
+    const core::Layout small = registry.create_layout({.owned = 12}, no_headroom);
+    const core::Layout large = registry.create_layout({.owned = 13}, no_headroom);
     const auto fits = small.create_array<double>(Lifetime::scratch);
     const auto too_large = large.create_array<double>(Lifetime::scratch);
     expect(throws<core::FatalError>([&] { registry.allocate(); }));
@@ -153,8 +155,8 @@ const suite<"memory"> memory_suite = [] {
     auto& log = *context.backend().log;
     log.limit = 100;
     core::MemoryRegistry registry(context);
-    const core::Layout small = registry.create_layout({.owned = 1});
-    const core::Layout large = registry.create_layout({.owned = 13});
+    const core::Layout small = registry.create_layout({.owned = 1}, no_headroom);
+    const core::Layout large = registry.create_layout({.owned = 13}, no_headroom);
     auto first = small.create_array<double>(Lifetime::persistent);
     const auto second = large.create_array<double>(Lifetime::scratch);
     expect(throws<core::FatalError>([&] { registry.allocate(); }));
@@ -163,7 +165,7 @@ const suite<"memory"> memory_suite = [] {
     expect(that % log.allocated == std::vector<std::size_t>{8});
     log.limit = 104;
     registry.allocate();
-    expect(that % log.allocated == std::vector<std::size_t>{8, 104, 8});
+    expect(that % log.allocated == std::vector<std::size_t>{8, 104, 8, 8});
     expect(that % first.values()[0] == 5.0);
     expect(that % copy_of(second.values()) == std::vector<double>(13, 0.0));
     expect(that % between.values()[0] == 0.0);
@@ -179,23 +181,18 @@ const suite<"memory"> memory_suite = [] {
     expect(that % context.backend().log->finished_loops == 1);
   };
 
-  tag("fn:ansatz::core::MemoryRegistry::allocate") / "checks that a vector fits the local index"_test = [] {
+  tag("fn:ansatz::core::MemoryRegistry::create_layout") / "checks that a vector fits the local index"_test = [] {
     constexpr LocalIndex max = std::numeric_limits<LocalIndex>::max();
     for (const core::Shape shape : {core::Shape{.owned = max, .ghost = 1},
                                     core::Shape{.owned = max / 2 + 1, .components = 2}}) {
-      const core::Context context{RecordingBackend()};
+      const core::Context context;
       core::MemoryRegistry registry(context);
-      const core::Layout good = registry.create_layout({.owned = 1});
-      const core::Layout bad = registry.create_layout(shape);
-      const auto first = good.create_array<double>(Lifetime::scratch);
-      const auto second = bad.create_array<double>(Lifetime::scratch);
       try {
-        registry.allocate();
+        const core::Layout layout = registry.create_layout(shape);
         expect(false) << "nothing was thrown";
       } catch (const core::FatalError& error) {
         expect(error.message().contains("does not fit a local index")) << error.what();
       }
-      expect(that % context.backend().log->allocated.size() == 0U);
     }
   };
 
@@ -255,7 +252,7 @@ const suite<"memory"> memory_suite = [] {
   tag("fn:ansatz::core::MemoryRegistry::allocate") / "reports the memory of each client"_test = [] {
     const core::Context context{RecordingBackend()};
     core::MemoryRegistry registry(context);
-    const core::Layout layout = registry.create_layout({.owned = 7, .ghost = 1});  // 64 bytes
+    const core::Layout layout = registry.create_layout({.owned = 7, .ghost = 1}, no_headroom);  // 64 bytes
     Outer outer{.inner = {.layout = layout, .count = 2}};
     registry.connect(outer, "outer");
     const auto solution = layout.create_array<float>(Lifetime::persistent);
@@ -269,7 +266,8 @@ const suite<"memory"> memory_suite = [] {
     expect(that % clients == std::vector<std::string>{"(no client): 1 arrays, 32 + 0",
                                                       "outer: 1 arrays, 0 + 64",
                                                       "inner: 3 arrays, 64 + 128"});
-    expect(that % report.bytes() == 288U);
+    expect(that % report.bytes() == 288U + (64U + 32U)) << "with a spare for each number type";
+    expect(that % report.spare == 96U);
   };
 
   tag("fn:ansatz::core::MemoryRegistry::connect") / "names a client after its type"_test = [] {
@@ -286,10 +284,10 @@ const suite<"memory"> memory_suite = [] {
     const core::Context context{RecordingBackend()};
     core::MemoryRegistry registry(context);
     registry.allocate();
-    Solver solver{.layout = registry.create_layout({.owned = 1}), .count = 1};
+    Solver solver{.layout = registry.create_layout({.owned = 1}, no_headroom), .count = 1};
     registry.connect(solver, "late");
     expect(that % solver.arrays.back().values()[0] == 0.0);
-    expect(that % registry.report().bytes() == 16U);
+    expect(that % registry.report().bytes() == 24U) << "with a spare";
   };
 
   tag("fn:ansatz::core::to_string") / "describes the memory with a line per client"_test = [] {
@@ -304,7 +302,7 @@ const suite<"memory"> memory_suite = [] {
     const core::Context context{RecordingBackend()};
     auto& log = *context.backend().log;
     core::MemoryRegistry registry(context);
-    const core::Layout layout = registry.create_layout({.owned = 1});
+    const core::Layout layout = registry.create_layout({.owned = 1}, no_headroom);
     const auto a = layout.create_array<double>(Lifetime::scratch);
     const auto b = layout.create_array<double>(Lifetime::scratch);
     log.available = 15;

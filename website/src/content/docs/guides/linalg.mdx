@@ -24,13 +24,18 @@ entries a rank holds and how many components each has, and creates the vectors:
 This prints:
 
 ```text
-15.3 MiB in total
-  (no client): 3.8 MiB persistent, 0.0 MiB scratch, arrays: 1
-  stepper: 0.0 MiB persistent, 11.4 MiB scratch, arrays: 3
+22.9 MiB in total
+  (no client): 4.6 MiB persistent, 0.0 MiB scratch, arrays: 1
+  stepper: 0.0 MiB persistent, 13.7 MiB scratch, arrays: 3
+  spare arrays for changes of size: 4.6 MiB
 ```
 
 - A *persistent* vector carries information, like the solution. The contents of a *scratch*
   vector only matter for a while.
+- Every vector has 20% more memory than it needs, so that it can grow. Set `.headroom` in
+  `ansatz::core::LayoutOptions`, the second argument of `create_layout`, for another share.
+  When the size changes, a persistent vector is converted into a *spare* one, so the total
+  contains one of these for each layout and number type.
 - A vector created after `allocate()` gets its memory at once.
 - A vector cannot be copied into a new one by accident. Create one with the layout, and assign
   to it: `v = u`. Moving a vector allocates nothing.

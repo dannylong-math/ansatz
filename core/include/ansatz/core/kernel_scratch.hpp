@@ -64,7 +64,8 @@ public:
   // The layout is only for this array, so that it stays private to the rank, and keeps its size,
   // whatever happens to the layouts of fields.
   explicit KernelScratch(MemoryRegistry<B, C>& registry)
-      : array_(registry.create_layout({.owned = 1, .components = static_cast<LocalIndex>(numbers)})
+      : array_(registry.create_layout({.owned = 1, .components = static_cast<LocalIndex>(numbers)},
+                                      {.headroom = 0})
                    .template create_array<double>(Lifetime::scratch)) {}
 
   /// Frees the memory for the next pass, at the end of the one that uses it.

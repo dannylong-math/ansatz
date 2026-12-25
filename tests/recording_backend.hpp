@@ -5,6 +5,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -15,6 +16,8 @@
 struct RecordingBackend {
   struct Log {
     std::vector<std::size_t> allocated;                                // the size of each array in bytes
+    std::size_t live = 0;                                              // bytes that are allocated now
+    std::size_t peak = 0;                                              // the most there were at a time
     std::size_t limit = std::numeric_limits<std::size_t>::max();       // of one array in bytes
     int loops = 0;                                                     // how many were started
     int finished_loops = 0;                                            // how many were waited for
@@ -27,12 +30,24 @@ struct RecordingBackend {
 
   [[nodiscard]] std::optional<std::size_t> available_memory() const { return log->available; }
 
+  template <class T>
+  struct Release {
+    std::shared_ptr<Log> log;
+    std::size_t bytes = 0;
+    void operator()(T* numbers) const {
+      log->live -= bytes;
+      ansatz::core::backend::Serial::Free<T>()(numbers);
+    }
+  };
+
   // The memory is not zero, as it may happen to be otherwise.
   template <class T>
   [[nodiscard]] auto allocate(std::size_t count) const {
     if (count * sizeof(T) > log->limit) { ansatz::core::fatal("the limit is reached"); }
     log->allocated.push_back(count * sizeof(T));
-    auto numbers = serial.allocate<T>(count);
+    log->live += count * sizeof(T);
+    log->peak = std::max(log->peak, log->live);
+    std::unique_ptr<T[], Release<T>> numbers(serial.allocate<T>(count).release(), {log, count * sizeof(T)});
     for (std::size_t i = 0; i < count; ++i) { numbers[i] = T(7); }
     return numbers;
   }
