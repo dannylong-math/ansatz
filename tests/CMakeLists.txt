@@ -153,6 +153,7 @@ endif()
 ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(communication_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(conformance_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(cell_batches_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 # With the widest registers of this machine, where wrong alignment crashes. The malloc is not in
