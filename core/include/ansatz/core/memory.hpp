@@ -203,8 +203,8 @@ struct LayoutState {
     return std::apply([&](const auto&... spare) { return (bytes(spare) + ...); }, spares);
   }
 
-  [[nodiscard]] std::size_t spare_bytes(bool only_missing) const {
-    return bytes_of(capacity, spare_bytes_per_number(only_missing));
+  [[nodiscard]] std::size_t spare_bytes() const {
+    return bytes_of(capacity, spare_bytes_per_number(false));
   }
 
   void allocate_missing_spares(const B& backend) {
@@ -212,6 +212,10 @@ struct LayoutState {
       if (spare.is_missing()) spare.memory.allocate(backend, capacity);
     };
     std::apply([&](auto&... spare) { (allocate(spare), ...); }, spares);
+  }
+
+  void release_spares() noexcept {
+    std::apply([](auto&... spare) { (spare.memory.release(), ...); }, spares);
   }
 };
 
@@ -249,6 +253,7 @@ public:
   [[nodiscard]] virtual std::size_t bytes_per_number() const noexcept = 0;
   [[nodiscard]] virtual bool is_allocated() const noexcept = 0;
   virtual void allocate(const B& backend) = 0;
+  virtual void release() noexcept = 0;
 
 private:
   std::shared_ptr<LayoutState<B, C>> layout_;
@@ -274,6 +279,7 @@ public:
   void allocate(const B& backend) override {
     memory_.allocate(backend, this->layout().capacity);
   }
+  void release() noexcept override { memory_.release(); }
 
   // Converts the values into the spare array, which then holds the old ones. Allocates nothing,
   // unless an earlier resize failed and left no spare.
@@ -285,6 +291,15 @@ public:
     } else {
       target.allocate(backend, this->layout().capacity);
     }
+    convert(backend, target, shape, transfer);
+  }
+
+  // Converts the values into new memory, and releases the old.
+  template <Transfer F>
+  void convert_into_new(const B& backend, const Shape& shape, LocalIndex capacity,
+                        const F& transfer) {
+    ArrayMemory<T, B> target;
+    target.allocate(backend, capacity);
     convert(backend, target, shape, transfer);
   }
 
@@ -548,12 +563,14 @@ public:
   /// ```
   ///
   /// The same transfer is applied to each persistent array over the layout, whoever created it,
-  /// one after the other. The contents of scratch arrays are undefined afterwards. All arrays,
-  /// layouts and vectors stay the same objects, but their memory may be another, so get the
-  /// values anew.
+  /// one after the other. The contents of scratch arrays over the layout are undefined afterwards.
+  /// All arrays, layouts and vectors stay the same objects, but their memory may be another, so
+  /// get the values anew.
   ///
-  /// The values have to fit into the room to grow, so nothing is allocated. Memory is not given
-  /// back when the size shrinks.
+  /// As long as the values fit into the room to grow, nothing is allocated, also if the size
+  /// shrinks and grows again. Otherwise all arrays over the layout are replaced, with new room to
+  /// grow. That never needs more memory at once than the new arrays and spares do together.
+  /// Memory is not given back when the size shrinks.
   ///
   /// Before `allocate()`, only the size changes, as there are no values to convert.
   ///
@@ -566,9 +583,10 @@ public:
   ///   The new ones are 0 before. There are no ghost values, as the old ones may be outdated; the
   ///   new ones are 0 until they are exchanged. It may start loops on the backend without
   ///   waiting for them.
-  /// @throws FatalError if the values do not fit into the room to grow, or if a `LocalIndex` cannot
-  ///   count them. Nothing has changed then. After an exception from `transfer`, the program has
-  ///   to end, as some arrays may be converted and others not.
+  /// @throws FatalError if there is not enough memory, or if a `LocalIndex` cannot count the
+  ///   values of an array of this size. If this is known in advance, nothing has changed.
+  ///   Otherwise, and after any exception from `transfer`, the program has to end: some arrays may
+  ///   be converted and others not, and scratch arrays may have no memory.
   /// @pre No number in `shape` is negative, and there is at least one component. The layout comes
   ///   from this registry. `transfer` uses no array over this layout, only its arguments. Work
   ///   space and data computed from the old values belong in memory of its own, or in arrays over
@@ -586,10 +604,11 @@ public:
       return is_over(state, *record) && record->is_allocated();
     });
     if (!has_values || !fits) {
-      // TODO: replace the arrays by larger ones instead.
-      if (has_values) fatal("a layout cannot grow beyond its room to grow yet");
-      state.capacity = detail::choose_capacity(shape, state.headroom);
+      const LocalIndex capacity = detail::choose_capacity(shape, state.headroom);
+      if (has_values) replace_arrays(state, shape, capacity, transfer);
+      state.capacity = capacity;
     } else {
+      if (is_allocated_) require_available_memory(); // for what a failed resize has released
       for_each_persistent(state, [&](auto& record) {
         record.convert_into_spare(context_->backend(), shape, transfer);
       });
@@ -612,7 +631,7 @@ public:
       (record->lifetime() == Lifetime::persistent ? client.persistent : client.scratch) +=
           record->bytes();
     }
-    for (const LayoutState* layout : layouts()) report.spare += layout->spare_bytes(false);
+    for (const LayoutState* layout : layouts()) report.spare += layout->spare_bytes();
     if (report.clients.front().arrays == 0) report.clients.erase(report.clients.begin());
     return report;
   }
@@ -710,6 +729,32 @@ private:
     }
   }
 
+  /// Moves the persistent arrays over a layout to new memory, one at a time, and takes the memory
+  /// of its scratch arrays and spares.
+  ///
+  /// What carries no values is released first and allocated last. The memory in use then never
+  /// exceeds what it is in the end, as the new spares need more than the old array that exists
+  /// next to its replacement.
+  ///
+  /// @param layout The layout, which still has the old size.
+  /// @param shape The new size.
+  /// @param capacity How many values the new arrays have room for.
+  /// @param transfer Converts the values.
+  /// @throws FatalError if there is not enough memory.
+  template <Transfer F>
+  void replace_arrays(LayoutState& layout, const Shape& shape, LocalIndex capacity,
+                      const F& transfer) {
+    require_available_memory(&layout, capacity);
+    context_->backend().wait();
+    layout.release_spares();
+    for (Record* record : records_) {
+      if (is_over(layout, *record) && record->lifetime() == Lifetime::scratch) record->release();
+    }
+    for_each_persistent(layout, [&](auto& record) {
+      record.convert_into_new(context_->backend(), shape, capacity, transfer);
+    });
+  }
+
   /// Allocates everything that has no memory yet.
   ///
   /// @throws FatalError if there is not enough memory.
@@ -741,24 +786,31 @@ private:
   /// The operating system promises more memory than it has, and would otherwise end the program
   /// without a message when the arrays are first written.
   ///
+  /// @param growing A layout whose arrays are about to be replaced by larger ones, if any. It
+  ///   still has the old size. An array that has memory needs only the difference, as its old
+  ///   memory is released.
+  /// @param new_capacity How many values the new arrays over that layout have room for.
   /// @throws FatalError if they do.
   // TODO: compare the sum over the ranks of a node, once the communication can tell it.
-  void require_available_memory() const {
+  void require_available_memory(const LayoutState* growing = nullptr,
+                                LocalIndex new_capacity = 0) const {
     std::size_t needed = 0;
+    // Both are the bytes of one number, added up over arrays without and with memory.
+    const auto add = [&](const LayoutState& layout, std::size_t missing, std::size_t existing) {
+      const LocalIndex capacity = &layout == growing ? new_capacity : layout.capacity;
+      detail::add_bytes(needed, detail::bytes_of(capacity, missing));
+      detail::add_bytes(needed, detail::bytes_of(capacity - layout.capacity, existing));
+    };
     for (const Record* record : records_) {
-      if (!record->is_allocated()) detail::add_bytes(needed, record->bytes());
+      const std::size_t bytes = record->bytes_per_number();
+      const bool exists = record->is_allocated();
+      add(record->layout(), exists ? 0 : bytes, exists ? bytes : 0);
     }
     for (const LayoutState* layout : layouts()) {
-      detail::add_bytes(needed, layout->spare_bytes(true));
+      const std::size_t missing = layout->spare_bytes_per_number(true);
+      add(*layout, missing, layout->spare_bytes_per_number(false) - missing);
     }
-    require_available_memory(needed);
-  }
-
-  /// Ends the run if there is less memory than needed.
-  ///
-  /// @param needed How many bytes will be allocated on top of what is in use.
-  /// @throws FatalError if there is less.
-  void require_available_memory(std::size_t needed) const {
+    if (needed == 0) return; // as asking for the available memory takes a while
     if constexpr (requires { context_->backend().available_memory(); }) {
       const std::optional<std::size_t> available = context_->backend().available_memory();
       if (available && needed > *available) {
