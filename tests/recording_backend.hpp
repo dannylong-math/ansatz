@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,9 +18,12 @@ struct RecordingBackend {
     std::size_t limit = std::numeric_limits<std::size_t>::max();       // of one array in bytes
     int loops = 0;                                                     // how many were started
     int finished_loops = 0;                                            // how many were waited for
+    std::optional<std::size_t> available;                              // in bytes, if known
   };
   std::shared_ptr<Log> log = std::make_shared<Log>();
   ansatz::core::backend::Serial serial{};
+
+  [[nodiscard]] std::optional<std::size_t> available_memory() const { return log->available; }
 
   // The memory is not zero, as it may happen to be otherwise.
   template <class T>
