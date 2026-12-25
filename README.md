@@ -62,6 +62,17 @@ npm run build    # write the site to dist/, and fail on links that lead nowhere
 Guides are in `website/src/content/docs/guides/`, one per namespace. The code they show comes
 from `tests/guides/`, where it is compiled and run as a test.
 
+## Reference data from KINSOL
+
+The nonlinear solver is compared with [KINSOL](https://sundials.readthedocs.io/en/latest/kinsol)
+in `tests/nonlin/`. The results of KINSOL are stored in the repository, so neither the build nor
+the tests need it. After a change to the problems or the generator, this downloads a fixed
+release, builds it in `build/kinsol/` and writes the results again:
+
+```bash
+cmake -P tools/kinsol/generate.cmake
+```
+
 ## Known working versions
 
 CI tests these on Ubuntu 26.04, and also the newest versions from Homebrew:
