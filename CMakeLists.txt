@@ -46,14 +46,7 @@ target_link_libraries(ansatz INTERFACE ansatz::core ClangEnzymeFlags) # loads th
 
 # What the checks need to work with Enzyme. The presets asan, coverage and analyze set
 # CPP_CHECKS; it is empty in a normal build.
-if(CPP_CHECKS STREQUAL "asan")
-  # Enzyme cannot differentiate calls to UBSan's error handlers, so trap instead. Undefined
-  # behaviour then ends the test without a message; a debugger shows the line.
-  target_compile_options(ansatz INTERFACE -fsanitize-trap=undefined)
-elseif(CPP_CHECKS STREQUAL "coverage")
-  # Coverage counters are globals without a derivative. Without this, Enzyme rejects them.
-  target_compile_options(ansatz INTERFACE "SHELL:-mllvm -enzyme-globals-default-inactive=1")
-elseif(CPP_CHECKS STREQUAL "analyze")
+if(CPP_CHECKS STREQUAL "analyze")
   # clang-tidy takes Enzyme for a plugin of its static analyzer, and warns that it is not.
   target_compile_options(ansatz INTERFACE -Wno-analyzer-incompatible-plugin)
 endif()
