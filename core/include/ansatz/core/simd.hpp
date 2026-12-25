@@ -1,6 +1,14 @@
 /// @file
 /// Several numbers that are calculated with at once.
 ///
+/// The same kernel source works for `double`, `float` and `Simd` when it follows three rules:
+///
+/// | Rule | Instead of | Write |
+/// | --- | --- | --- |
+/// | No branch on a value | `if (T > T_mid) a = low; else a = high;` | `a = core::select(T > T_mid, low, high);` |
+/// | Ask about all lanes explicitly | `if (rho < 0)` | `if (core::any_of(rho < 0))` |
+/// | Math functions from `core` | `std::exp(x)` | `core::exp(x)` |
+///
 /// The names are those of `std::simd` in C++26 where it has them.
 #pragma once
 
@@ -39,6 +47,7 @@ class Simd;
 /// The answer to a comparison of two `Simd`, one `bool` for each lane.
 ///
 /// It does not convert to `bool`, because the lanes may differ: `if (x < 0)` does not compile.
+/// Use `select` to choose a value in each lane, or `any_of` and `all_of` to ask about all lanes.
 ///
 /// `&&` and `||` always evaluate both sides, unlike those of `bool`.
 ///
@@ -91,6 +100,8 @@ public:
 
 private:
   friend class Simd<T, N>;
+  template <class U, int M> friend constexpr bool any_of(SimdMask<U, M> mask);
+  template <class U, int M> friend constexpr bool all_of(SimdMask<U, M> mask);
 
   // What Clang makes of a comparison: integers as wide as T, -1 for true and 0 for false.
   using Lanes = T __attribute__((ext_vector_type(N)));
@@ -104,8 +115,8 @@ private:
 
 /// Numbers that are calculated with at once, each in its own lane.
 ///
-/// It behaves like a `T`: arithmetic and comparisons act on each lane separately. A comparison
-/// gives a `SimdMask`.
+/// It behaves like a `T`: arithmetic, comparisons and the functions of `core` act on each lane
+/// separately. A comparison gives a `SimdMask`.
 ///
 /// Plain numbers convert to it, so `2 * x` works. Integers do so even if `T` has to round them.
 /// Only a `double` does not convert to `Simd<float>`: write `Real(0.1)` in a kernel, where
@@ -165,6 +176,9 @@ public:
     assert(lane >= 0 && lane < N);
     return lanes_[lane];
   }
+
+  // TODO(benchmarks): let these use fused multiply-add. Clang fuses `a * b + c` for plain numbers,
+  // but not across these operators. `#pragma clang fp contract(fast)` inside them allows it.
 
   /// @name Arithmetic
   /// Calculates in each lane.
@@ -269,6 +283,10 @@ public:
   /// @}
 
 private:
+  template <class U, int M>
+  friend Simd<U, M> select(SimdMask<U, M> mask, std::type_identity_t<Simd<U, M>> if_true,
+                           std::type_identity_t<Simd<U, M>> if_false);
+
   using Lanes = T __attribute__((ext_vector_type(N)));
 
   // By reference, as passing a bare vector wider than a register gives a warning.
@@ -278,7 +296,84 @@ private:
   constexpr Simd(const Generator& generator, std::integer_sequence<int, Lane...> /*lanes*/)
       : lanes_{static_cast<T>(generator(Lane))...} {}
 
+  // Not constexpr, as Clang 22 cannot evaluate this choice at compile time.
+  // Here, as only this class sees the inside of both a mask and a Simd.
+  static Simd choose(mask_type mask, Simd if_true, Simd if_false) {
+    return Simd(mask.bits_ ? if_true.lanes_ : if_false.lanes_);
+  }
+
   Lanes lanes_{};
 };
+
+/// Chooses between two values in each lane, where a kernel for plain numbers would branch.
+///
+/// Both values are calculated in any case.
+///
+/// @param mask Which value to take.
+/// @param if_true Value for the lanes where `mask` is true.
+/// @param if_false Value for the other lanes.
+/// @return Chosen values.
+template <class T, int N>
+Simd<T, N> select(SimdMask<T, N> mask, std::type_identity_t<Simd<T, N>> if_true,
+                  std::type_identity_t<Simd<T, N>> if_false) {
+  return Simd<T, N>::choose(mask, if_true, if_false);
+}
+
+/// Chooses between two values, so that a kernel also works for plain numbers.
+///
+/// At least one value has to be a floating-point number. Kernels write
+/// `select(x > 1, Real(1), 0)`, where `Real` is their number type: two integers would give an
+/// integer here, and dividing that would round, unlike with `Simd`.
+///
+/// @param condition Which value to take.
+/// @param if_true Value to take if `condition` is true.
+/// @param if_false Value to take otherwise.
+/// @return Chosen value, in the common type of both.
+template <std::same_as<bool> Bool, class A, class B>
+  requires std::floating_point<std::common_type_t<A, B>>
+ANSATZ_FUNCTION constexpr std::common_type_t<A, B> select(Bool condition, const A& if_true,
+                                                          const B& if_false) {
+  return condition ? if_true : if_false;
+}
+
+/// Whether a comparison holds in at least one lane.
+/// @param mask Result of the comparison.
+/// @return `true` if any lane is true.
+template <class T, int N> constexpr bool any_of(SimdMask<T, N> mask) {
+  return __builtin_reduce_or(mask.bits_) != 0;
+}
+
+/// The comparison itself, so that a kernel also works for plain numbers.
+/// @param condition Result of the comparison.
+/// @return `condition`.
+ANSATZ_FUNCTION constexpr bool any_of(std::same_as<bool> auto condition) { return condition; }
+
+/// Whether a comparison holds in every lane.
+/// @param mask Result of the comparison.
+/// @return `true` if all lanes are true.
+template <class T, int N> constexpr bool all_of(SimdMask<T, N> mask) {
+  return __builtin_reduce_and(mask.bits_) != 0;
+}
+
+/// The comparison itself, so that a kernel also works for plain numbers.
+/// @param condition Result of the comparison.
+/// @return `condition`.
+ANSATZ_FUNCTION constexpr bool all_of(std::same_as<bool> auto condition) { return condition; }
+
+/// Sum of all lanes.
+/// @param x Numbers to add.
+/// @return Their sum.
+template <class T, int N> constexpr T reduce(Simd<T, N> x) {
+  T sum = x[0];
+  for (int lane = 1; lane < N; ++lane) {
+    sum += x[lane];
+  }
+  return sum;
+}
+
+/// The number itself, so that a kernel also works for plain numbers.
+/// @param x Plain number.
+/// @return `x`.
+template <std::floating_point T> ANSATZ_FUNCTION constexpr T reduce(T x) { return x; }
 
 } // namespace ansatz::core
