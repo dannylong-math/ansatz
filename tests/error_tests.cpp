@@ -33,6 +33,7 @@ const suite<"error"> error_suite = [] {
     } catch (const core::FatalError& error) {
       expect(that % error.message() == "out of memory"sv);
       expect(that % error.where().line() == line);
+      expect(that % error.rank() == 0);
       expect(that % std::string_view{error.what()} ==
              std::string{__FILE__} + ":" + std::to_string(line) + ": out of memory");
       return;

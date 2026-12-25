@@ -75,6 +75,13 @@ recoverable(EC error_code, std::string message,
   return Failure<EC>(std::move(message), where, error_code);
 }
 
+namespace detail {
+
+// The number of this rank, set by Context. A function that throws knows no communication.
+inline constinit int this_rank = 0;
+
+} // namespace detail
+
 /// A problem that ends the run. The libraries throw it and never catch it.
 class FatalError : public std::runtime_error {
 public:
@@ -99,7 +106,10 @@ public:
   /// @return The place in the source code.
   [[nodiscard]] const std::source_location& where() const noexcept { return where_; }
 
-  // TODO: carry the MPI rank as well, once there is a communicator to ask for it.
+  /// The rank on which it happened.
+  ///
+  /// @return The number of the rank, or 0 if the error is older than the first `Context`.
+  [[nodiscard]] int rank() const noexcept { return rank_; }
 
 private:
   /// Puts the place in front of the message.
@@ -112,6 +122,7 @@ private:
 
   std::source_location where_; ///< Where it happened.
   std::size_t message_start_;  ///< Where the message starts in `what()`.
+  int rank_ = detail::this_rank; ///< Where it happened, among the ranks.
 };
 
 /// Ends the run because of a problem that no caller can recover from.

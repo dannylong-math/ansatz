@@ -14,6 +14,18 @@ namespace ansatz::core {
 
 namespace detail {
 
+// The ranks that the handler below ends. 0 as long as it is not installed.
+inline constinit int ranks_to_end = 0;
+
+// Prints in one piece, as other ranks may write at the same time.
+inline void print_fatal_error(const char* what) noexcept {
+  if (ranks_to_end > 1) {
+    std::fprintf(stderr, "fatal error on rank %d: %s\n", this_rank, what);
+  } else {
+    std::fprintf(stderr, "fatal error: %s\n", what);
+  }
+}
+
 // Called by std::terminate. The stack is still that of the error, so a debugger shows its place.
 template <Communication C>
 [[noreturn]] void end_after_error() noexcept {
@@ -21,12 +33,12 @@ template <Communication C>
     try {
       std::rethrow_exception(error);
     } catch (const std::exception& exception) {
-      std::fprintf(stderr, "fatal error: %s\n", exception.what());
+      print_fatal_error(exception.what());
     } catch (...) {
-      std::fputs("fatal error: an exception of unknown type\n", stderr);
+      print_fatal_error("an exception of unknown type");
     }
   } else {
-    std::fputs("fatal error: std::terminate was called\n", stderr);
+    print_fatal_error("std::terminate was called");
   }
   C::end_run();
   std::abort(); // in case it returned, which the concept cannot rule out
@@ -45,8 +57,13 @@ template <Communication C>
 ///
 /// It also makes sure that an error on one rank does not leave the others waiting: from its
 /// creation until the end of the program, an exception that nobody catches, such as
-/// `FatalError`, is printed and ends all ranks. This replaces the handler of `std::terminate`. If
-/// a program creates several contexts, the communication of the last one ends the run.
+/// `FatalError`, is printed with the number of the rank and ends all ranks. This replaces the
+/// handler of `std::terminate`. If a program creates several contexts, in any order, the
+/// communication with the most ranks ends the run.
+///
+/// @warning Do not catch such an error while the context exists, unless the handler then calls
+/// `end_run()` of the communication. The other ranks may be waiting for this one, and destroying
+/// the context waits for them.
 ///
 /// @tparam B Type of the backend.
 /// @tparam C Type of the communication.
@@ -59,6 +76,9 @@ public:
   /// @param communication Connects the ranks.
   explicit Context(B backend = B(), C communication = C())
       : backend_(std::move(backend)), communication_(std::move(communication)) {
+    if (communication_.size() < detail::ranks_to_end) return; // the handler reaches more ranks
+    detail::ranks_to_end = communication_.size();
+    detail::this_rank = communication_.rank();
     std::set_terminate(detail::end_after_error<C>);
   }
 
