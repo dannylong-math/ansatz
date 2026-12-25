@@ -182,6 +182,7 @@ set_source_files_properties(result_elision_tests.cpp PROPERTIES COMPILE_OPTIONS 
 ansatz_test(result_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(simd_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(vector_operators_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(vector_tests.cpp LIBRARIES ansatz::core)
 
 # result_compile_test(<name> [<macro> <regex>]) compiles compile_failures/result.cpp as a
 # test. With a macro defined, the compiler has to stop with an error that matches the regex.
