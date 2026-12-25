@@ -1,9 +1,10 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/backend.hpp>
 
+#include "backend_checks.hpp"
+
 #include <unistd.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -17,6 +18,7 @@ using core::LocalIndex;
 using core::backend::Serial;
 
 static_assert(core::Backend<Serial>);
+static_assert(core::Backend<Backward>);
 static_assert(not core::Backend<int>);
 
 // The sanitizers end the program on an allocation that is too large, unless told otherwise.
@@ -40,6 +42,9 @@ struct alignas(256) Block {
 };
 
 const suite<"backend"> backend_suite = [] {
+  add_backend_tests<Serial>("ansatz::core::backend::Serial");
+  add_backend_tests<Backward>("Backward");
+
   tag("fn:ansatz::core::backend::Serial::allocate") /
       "gives aligned memory that can be written"_test = [] {
     expect_usable_memory<float>();
@@ -89,31 +94,16 @@ const suite<"backend"> backend_suite = [] {
 #endif
   };
 
-  tag("fn:ansatz::core::backend::Serial::copy") / "copies the given count of numbers"_test = [] {
-    const std::array from{1.0, 2.0, 3.0};
-    std::array to{0.0, 0.0, 0.0};
-    Serial().copy(from.data(), 2, to.data());
-    expect(that % to[0] == 1.0);
-    expect(that % to[1] == 2.0);
-    expect(that % to[2] == 0.0);
-  };
-
-  tag("fn:ansatz::core::backend::Serial::for_each") / "visits each index once"_test = [] {
+  tag("fn:ansatz::core::backend::Serial::for_each") / "visits the indices in order"_test = [] {
     std::vector<LocalIndex> visited;
-    const Serial serial;
-    serial.for_each({.begin = 2, .end = 5}, [&](LocalIndex i) { visited.push_back(i); });
-    serial.for_each({.begin = 7, .end = 7}, [&](LocalIndex i) { visited.push_back(i); });
-    serial.wait();
+    Serial().for_each({.begin = 2, .end = 5}, [&](LocalIndex i) { visited.push_back(i); });
     expect(that % visited == std::vector<LocalIndex>{2, 3, 4});
   };
 
-  tag("fn:ansatz::core::backend::Serial::reduce") / "combines the values of all indices"_test = [] {
-    const auto larger = [](int a, int b) { return a > b ? a : b; };
-    const auto value = [](LocalIndex i) { return std::array{4, 9, 7}.at(static_cast<std::size_t>(i)); };
-    const Serial serial;
-    expect(that % serial.reduce({.begin = 0, .end = 3}, 0, larger, value) == 9);
-    expect(that % serial.reduce({.begin = 2, .end = 3}, 0, larger, value) == 7);
-    expect(that % serial.reduce({.begin = 1, .end = 1}, -1, larger, value) == -1);
+  tag("fn:ansatz::core::backend::Serial::reduce") / "combines in the order of the indices"_test = [] {
+    const auto append = [](LocalIndex digits, LocalIndex digit) { return 10 * digits + digit; };
+    const auto itself = [](LocalIndex i) { return i; };
+    expect(that % Serial().reduce({.begin = 2, .end = 5}, LocalIndex{0}, append, itself) == 234);
   };
 };
 }  // namespace
