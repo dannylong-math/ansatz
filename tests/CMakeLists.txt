@@ -76,6 +76,7 @@ endfunction()
 # The code examples of the guides on the website.
 ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
 
+ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::ansatz)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)
@@ -86,6 +87,7 @@ ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(result_elision_tests.cpp LIBRARIES ansatz::core)
 set_source_files_properties(result_elision_tests.cpp PROPERTIES COMPILE_OPTIONS -felide-constructors)
 ansatz_test(result_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(simd_tests.cpp LIBRARIES ansatz::core)
 
 # result_compile_test(<name> [<macro> <regex>]) compiles compile_failures/result.cpp as a
 # test. With a macro defined, the compiler has to stop with an error that matches the regex.
@@ -130,7 +132,6 @@ result_compile_test(transform_to_ok TRANSFORM_TO_OK "${use_and_then}")
 result_compile_test(transform_to_code TRANSFORM_TO_CODE "${use_and_then}")
 result_compile_test(recover_with_value RECOVER_WITH_VALUE
                     "static assertion failed[^\n]*given to or_else")
-ansatz_test(simd_tests.cpp LIBRARIES ansatz::core)
 
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

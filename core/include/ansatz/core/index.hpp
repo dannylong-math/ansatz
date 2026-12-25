@@ -23,4 +23,10 @@ using GlobalIndex =
 /// It is signed, like `GlobalIndex`.
 using LocalIndex = std::conditional_t<ANSATZ_LOCAL_INDEX_BITS == 64, std::int64_t, std::int32_t>;
 
+/// The local indices `begin`, `begin + 1`, ..., `end - 1`. Empty if both are the same.
+struct IndexRange {
+  LocalIndex begin = 0; ///< The first index.
+  LocalIndex end = 0;   ///< One past the last index, not less than `begin`.
+};
+
 } // namespace ansatz::core
