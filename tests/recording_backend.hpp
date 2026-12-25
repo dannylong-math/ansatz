@@ -15,6 +15,8 @@ struct RecordingBackend {
   struct Log {
     std::vector<std::size_t> allocated;                                // the size of each array in bytes
     std::size_t limit = std::numeric_limits<std::size_t>::max();       // of one array in bytes
+    int loops = 0;                                                     // how many were started
+    int finished_loops = 0;                                            // how many were waited for
   };
   std::shared_ptr<Log> log = std::make_shared<Log>();
   ansatz::core::backend::Serial serial{};
@@ -34,6 +36,7 @@ struct RecordingBackend {
   }
   template <class Body>
   void for_each(ansatz::core::IndexRange range, const Body& body) const {
+    ++log->loops;
     serial.for_each(range, body);
   }
   template <class T, class Combine, class Transform>
@@ -41,5 +44,5 @@ struct RecordingBackend {
                          const Transform& transform) const {
     return serial.reduce(range, identity, combine, transform);
   }
-  void wait() const { serial.wait(); }
+  void wait() const { log->finished_loops = log->loops; }
 };
