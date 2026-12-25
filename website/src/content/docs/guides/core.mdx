@@ -18,3 +18,19 @@ translates one to the other:
 
 Both types are signed, so differences can be negative. Their sizes are
 [settings of the build](https://github.com/dannylong-math/ansatz#settings).
+
+## Loops
+
+A `ansatz::core::Context` says where a program computes. Create one at the start of `main`, and
+pass it on by reference. By default it runs ordinary loops in a single process.
+
+`ansatz::core::for_each` runs a function for each index of a range. The function returns an error
+code, and the loop turns the codes into one `ansatz::core::Result`:
+
+<CppSnippet file="guides/core_tests.cpp" tag="for-each" />
+
+If several indices fail, the result names the smallest, for example `invalid_state at index 2`. It
+is the same in every run.
+
+An error that nobody can recover from is thrown with `ansatz::core::fatal`. Once a context exists,
+an exception that nobody catches is printed and ends the run.
