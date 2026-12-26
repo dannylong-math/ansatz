@@ -68,6 +68,51 @@ void check_owners() {
   });
 }
 
+// What each rank receives from another one, as global numbers.
+template <int D>
+void check_neighbor_ranks() {
+  using Cells = std::vector<GlobalIndex>;
+  for_each_small_box<D>([](const mesh::CartesianBox<D>& box, int ranks) {
+    const auto meshes = meshes_of_all_ranks(box, ranks);
+    const auto count = static_cast<std::size_t>(ranks);
+    std::vector sent(count, std::vector<Cells>(count));  // from, to
+    std::vector received(count, std::vector<Cells>(count));
+    for (std::size_t rank = 0; rank < count; ++rank) {
+      const auto& part = meshes[rank];
+      int last_rank = -1;
+      LocalIndex next_ghost = part.ghost_cells().begin;
+      for (const auto& neighbor : part.neighbor_ranks()) {
+        expect(that % neighbor.rank > last_rank) << describe(box);  // so none appears twice
+        last_rank = neighbor.rank;
+        expect(that % neighbor.receive.begin == next_ghost) << describe(box);
+        next_ghost = neighbor.receive.end;
+        const auto other = static_cast<std::size_t>(neighbor.rank);
+        for (const auto cell : neighbor.send) {
+          expect(that % part.owner(cell) == static_cast<int>(rank)) << describe(box);
+          sent.at(rank).at(other).push_back(part.global_index(cell));
+        }
+        for (auto cell = neighbor.receive.begin; cell < neighbor.receive.end; ++cell) {
+          expect(that % part.owner(cell) == neighbor.rank) << describe(box);
+          received.at(other).at(rank).push_back(part.global_index(cell));
+        }
+      }
+      expect(that % next_ghost == part.ghost_cells().end) << describe(box);
+    }
+    expect(that % (sent == received)) << describe(box);
+  });
+}
+
+template <int D>
+void check_all_neighbors() {
+  for_each_small_box<D>([](const mesh::CartesianBox<D>& box, int ranks) {
+    const auto meshes = meshes_of_all_ranks(box, ranks);
+    std::vector<std::int32_t> owners(all_positions<D>(box.cells).size());
+    std::vector<std::int32_t> numbers(owners.size());
+    for (int rank = 0; const auto& part : meshes) { add_owned_cells(part, rank++, owners, numbers); }
+    for (int rank = 0; const auto& part : meshes) { check_neighbors(part, rank++, numbers); }
+  });
+}
+
 template <int D>
 mesh::PerDirection<int, D> chosen_ranks(const mesh::CartesianBox<D>& box, int ranks) {
   return mesh::CartesianMesh<D>(PretendedRank(0, ranks), box).box().ranks;
@@ -177,7 +222,9 @@ const suite<"cells of a Cartesian mesh"> cells_suite = [] {
 
   tag("fn:ansatz::mesh::CartesianMesh") / "refuses more cells than an index can count"_test = [] {
     constexpr GlobalIndex most = std::numeric_limits<GlobalIndex>::max();
-    expect_fatal<2>({.cells = {most / 2, 3}}, 1, "the mesh has too many cells for a GlobalIndex"sv);
+    const auto too_many = "the mesh has too many cells for a GlobalIndex"sv;
+    expect_fatal<2>({.cells = {most / 2, 3}}, 1, too_many);
+    expect_fatal<1>({.cells = {most}}, 1, too_many);  // the position beyond the last cell must fit
     // One rank can only have too many if a global index counts further than a local one.
     constexpr auto largest_block = static_cast<GlobalIndex>(std::numeric_limits<LocalIndex>::max());
     if constexpr (most > largest_block) {
@@ -186,6 +233,59 @@ const suite<"cells of a Cartesian mesh"> cells_suite = [] {
       // Only with its ghost cells does each block have too many.
       expect_fatal<2>({.cells = {largest_block, 2}, .ranks = {1, 2}}, 2, message);
     }
+  };
+};
+
+const suite<"neighbors in a Cartesian mesh"> neighbors_suite = [] {
+  tag("fn:ansatz::mesh::CartesianMesh::ghost_cells") / tag("fn:ansatz::mesh::CartesianMesh::owner") /
+      tag("fn:ansatz::mesh::CartesianMesh::neighbor") / tag("slow") /
+      "agree with the definition on every rank"_test = [] {
+    check_all_neighbors<1>();
+    check_all_neighbors<2>();
+    check_all_neighbors<3>();
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::ghost_cells") / "one rank needs none"_test = [] {
+    const mesh::CartesianMesh<3> whole(core::comm::Single(), {.cells = {2, 1, 3}});
+    expect(that % whole.owned_cells().end == 6);
+    expect(that % whole.ghost_cells().begin == 6);
+    expect(that % whole.ghost_cells().end == 6);
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::neighbor") / "a single cell is its own neighbor"_test = [] {
+    const mesh::CartesianMesh<1> one(core::comm::Single(), {.cells = {1}});
+    expect(that % one.neighbor(0, {-1}) == 0);
+    expect(that % one.neighbor(0, {1}) == 0);
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::ghost_cells") /
+      "a ghost cell on both sides appears once"_test = [] {
+    const mesh::CartesianMesh<1> left(PretendedRank(0, 2), {.cells = {2}});
+    expect(that % left.ghost_cells().begin == 1);
+    expect(that % left.ghost_cells().end == 2);
+    expect(that % left.neighbor(0, {-1}) == 1);
+    expect(that % left.neighbor(0, {1}) == 1);
+    expect(that % left.owner(1) == 1);
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::neighbor_ranks") / tag("slow") /
+      "each rank sends what the other one expects"_test = [] {
+    check_neighbor_ranks<1>();
+    check_neighbor_ranks<2>();
+    check_neighbor_ranks<3>();
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::neighbor_ranks") /
+      "a rank on both sides is listed once"_test = [] {
+    const mesh::CartesianMesh<1> left(PretendedRank(0, 2), {.cells = {6}});
+    expect(that % left.neighbor_ranks().size() == 1U) << fatal;
+    const auto& right = left.neighbor_ranks()[0];
+    expect(that % right.rank == 1);
+    expect(that % right.send == std::vector<LocalIndex>{0, 2});
+    expect(that % right.receive.begin == 3);
+    expect(that % right.receive.end == 5);
+    expect(that % left.position(3) == Position<1>{3});  // to the right of this rank
+    expect(that % left.position(4) == Position<1>{5});  // to the left, across the border
   };
 };
 }  // namespace
