@@ -64,6 +64,30 @@ struct Overwrite {};
 template <class T>
 concept OutputMode = std::same_as<T, Accumulate> || std::same_as<T, Overwrite>;
 
+/// Says how large the next step may be, for example to keep an explicit method stable.
+///
+/// `limit(t, u, dt_max)` gets the time and the state at the start of the step, and sets `dt_max` to
+/// the largest step, a positive number. Before the call, `dt_max` is infinity, which means no
+/// limit, so a rank without cells leaves it as it is.
+///
+/// Each rank looks at its own part of the state only. The stepper takes the smallest limit of all.
+///
+/// ```cpp
+/// const auto limit = [&](double, const Vector& u, double& dt_max) -> ode::EvaluationResult {
+///   for (double speed : u.owned_values()) dt_max = std::min(dt_max, dx / std::abs(speed));
+///   return core::ok();
+/// };
+/// ```
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept TimeStepLimit =
+    core::DistributedVector<V> && requires(F& limit, Time t, const V& u, Time& dt_max) {
+      { limit(t, u, dt_max) } -> std::same_as<EvaluationResult>;
+    };
+
 /// Works on the state after a stage or a step, and may change it, for example to keep it positive.
 ///
 /// `postprocessor(t, u)` gets the time and the state. A change is only seen by functions that run

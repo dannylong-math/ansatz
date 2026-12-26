@@ -50,12 +50,25 @@ static_assert(not ode::Postprocessor<Limiter, Vector>, "it must not change the s
 static_assert(not ode::Postprocessor<OutputWithoutResult, Vector>);
 static_assert(not ode::Postprocessor<Output, archetype::Vector<>>);
 
+struct Limit {
+  ode::EvaluationResult operator()(double t, const Vector& u, double& dt_max);
+};
+struct ReturnsLimit {
+  double operator()(double t, const Vector& u) const;
+};
+static_assert(ode::TimeStepLimit<Limit, Vector>);
+static_assert(not ode::TimeStepLimit<ReturnsLimit, Vector>);
+static_assert(not ode::TimeStepLimit<Residual, Vector>);
+
 static_assert(ode::OutputMode<ode::Accumulate>);
 static_assert(ode::OutputMode<ode::Overwrite>);
 static_assert(not ode::OutputMode<Residual>);
 
 const suite<"callbacks"> callbacks_suite = [] {
   tag("fn:ansatz::ode::ExplicitResidual") / "tells which functions a stepper takes"_test = [] {
+    expect(true) << "or this does not compile";
+  };
+  tag("fn:ansatz::ode::TimeStepLimit") / "tells which functions can limit a step"_test = [] {
     expect(true) << "or this does not compile";
   };
   tag("fn:ansatz::ode::StatePostprocessor") / tag("fn:ansatz::ode::Postprocessor") /
