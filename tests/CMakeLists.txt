@@ -346,6 +346,7 @@ set_source_files_properties(tensor/cell_derivatives_tests.cpp PROPERTIES COMPILE
 ansatz_test(tensor/cell_passes_tests.cpp LIBRARIES ansatz::mesh ansatz::tensor)
 ansatz_test(tensor/evaluate_tests.cpp LIBRARIES ansatz::tensor)
 ansatz_test(tensor/integrate_tests.cpp LIBRARIES ansatz::tensor)
+ansatz_test(tensor/jacobian_action_tests.cpp DERIVATIVES LIBRARIES ansatz::mesh ansatz::tensor)
 ansatz_test(tensor/point_fields_tests.cpp LIBRARIES ansatz::tensor)
 ansatz_test(tensor/point_functions_tests.cpp LIBRARIES ansatz::tensor)
 ansatz_test(tensor/sum_tests.cpp LIBRARIES ansatz::tensor)

@@ -130,8 +130,20 @@ concept Summable = std::is_trivially_copyable_v<T> &&
 /// are on the stack.
 ///
 /// `evaluate` and `integrate` are linear, so the derivative of each along a direction is the same
-/// function, called with the direction. Only what happens at a point has to be differentiated, with
-/// `core::jvp(function, at_u.read(q), at_v.read(q))` for the direction `v`.
+/// function, called with the direction. Only what happens at a point has to be differentiated. The
+/// Jacobian of a residual at `u`, times a direction `v`, is
+///
+/// ```cpp
+/// evaluator.evaluate(u, at_u);
+/// evaluator.evaluate(v, fields);
+/// evaluator.for_each_point([&](std::size_t q) {
+///   // `flux` is the function that the residual gives to for_each_point.
+///   fields.store(q, core::jvp(flux, at_u.read(q), fields.read(q)).derivative);
+/// });
+/// evaluator.integrate(targets, fields, out);
+/// ```
+///
+/// where `at_u` and `fields` are `Fields` of the same type.
 ///
 /// @tparam Basis The nodes and the quadrature along each direction.
 /// @tparam Dimension Number of directions, from 1 to 3.
