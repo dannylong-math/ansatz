@@ -11,6 +11,10 @@
 ///   return compute_fluxes(u, out).and_then([&] { return add_sources(u, out); });
 /// }
 /// ```
+///
+/// Such an early return is wrong between functions that exchange messages with other ranks, such as
+/// passes over cells: only the rank with the failure would leave, and the others would wait for it
+/// forever. Use `and_also` there, which runs each step.
 #pragma once
 
 #include <ansatz/core/error.hpp>
@@ -220,6 +224,32 @@ public:
                   "and_then keeps the type of the error code; translate it with transform_error");
     if (!self) return Next(std::forward<Self>(self).error());
     return call();
+  }
+
+  /// Runs another function that can fail, also after a failure.
+  ///
+  /// This is for functions that all ranks run together, such as passes over cells. Only the rank
+  /// on which one failed knows about it, so it has to take part in the following ones too. Then
+  /// let the ranks agree, see `agree_on_failure`.
+  ///
+  /// ```cpp
+  /// return add_fluxes(u, out).and_also([&] { return add_sources(u, out); });
+  /// ```
+  ///
+  /// After a failure, `next` may find incomplete numbers.
+  ///
+  /// @param self This result.
+  /// @param next Always called, without arguments. Returns a result of the same type.
+  /// @return This failure, or else the result of `next`.
+  template <class Self, class F>
+    requires std::is_void_v<T>
+  Result and_also(this Self&& self, F&& next) {
+    static_assert(std::same_as<std::invoke_result_t<F>, Result>,
+                  "The function given to and_also has to return a Result of the same type");
+    Result second = std::invoke(std::forward<F>(next));
+    if (self) return second;
+    second.ignore();
+    return Result(std::forward<Self>(self).error());
   }
 
   /// Tries to recover from a failure.
