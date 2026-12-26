@@ -12,14 +12,18 @@
 #pragma once
 
 #include <ansatz/core/annotations.hpp>
+#include <ansatz/core/available_memory.hpp>
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory_report.hpp>
+#include <ansatz/core/node_ranks.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <concepts>
@@ -55,11 +59,25 @@ struct Shape {
   LocalIndex components = 1; ///< How many numbers each entry consists of.
 };
 
-/// Settings of a layout.
+/// How ghost values get from a rank to another one on the same computer. The results are the same.
+///
+/// Ranks on different computers always send messages.
+enum class Sharing : std::uint8_t {
+  messages, ///< They are sent like those between computers. Each rank has memory of its own.
+  /// Each rank copies them from the memory of the other one, which all ranks of a computer share.
+  shared_copy,
+};
+
+/// Settings of a layout. They are the same on all ranks.
 struct LayoutOptions {
   /// Room to grow for each array, as a share of its size. As long as it is not used up, a
   /// change of the size allocates nothing.
   double headroom = 0.2;
+
+  /// How ranks on the same computer exchange ghost values. With anything but `Sharing::messages`,
+  /// arrays are in shared memory, of which there is less than of other memory: on Linux half of it
+  /// by default, and often only 64 MiB in a container. Each array fills whole pages.
+  Sharing sharing = Sharing::messages;
 };
 
 template <Backend B, Communication C>
@@ -109,8 +127,11 @@ template <class T>
   return name;
 }
 
-// TODO: once ranks on a node share memory, an index can reach the values of all of them, so
-// the sum over the node has to fit.
+inline std::string local_index_limit() {
+  return "does not fit a local index of " + std::to_string(ANSATZ_LOCAL_INDEX_BITS) +
+         " bits, see the setting ANSATZ_LOCAL_INDEX_BITS";
+}
+
 inline LocalIndex count_values(const Shape& shape) {
   LocalIndex entries = 0;
   LocalIndex values = 0;
@@ -118,20 +139,52 @@ inline LocalIndex count_values(const Shape& shape) {
       __builtin_mul_overflow(entries, shape.components, &values)) {
     fatal("a vector with " + std::to_string(shape.owned) + " owned and " +
           std::to_string(shape.ghost) + " ghost entries of " + std::to_string(shape.components) +
-          " components does not fit a local index of " + std::to_string(ANSATZ_LOCAL_INDEX_BITS) +
-          " bits, see the setting ANSATZ_LOCAL_INDEX_BITS");
+          " components " + local_index_limit());
   }
   return values;
 }
 
 // How many values an array gets memory for, so that it can grow without new memory. The room to
-// grow ends where the local index does.
-inline LocalIndex choose_capacity(const Shape& shape, double headroom) {
-  constexpr LocalIndex max = std::numeric_limits<LocalIndex>::max();
+// grow ends where the local index does. The result is a multiple of `unit`.
+inline LocalIndex choose_capacity(const Shape& shape, double headroom, LocalIndex unit) {
+  const LocalIndex max = std::numeric_limits<LocalIndex>::max() / unit * unit;
   const LocalIndex count = count_values(shape);
+  if (count > max) {
+    fatal("a vector with " + std::to_string(count) + " values " + local_index_limit());
+  }
   const double extra = std::ceil(static_cast<double>(count) * headroom);
   if (extra >= static_cast<double>(max - count)) return max;
-  return count + static_cast<LocalIndex>(extra);
+  const LocalIndex wanted = count + static_cast<LocalIndex>(extra);
+  return (wanted / unit + (wanted % unit == 0 ? 0 : 1)) * unit;
+}
+
+// How many values fill whole pages, whatever their type. If each rank has a multiple of this, no
+// two ranks share a page, and a rank has the same place in arrays of `float` and of `double`.
+[[nodiscard]] inline LocalIndex values_per_page() {
+  return static_cast<LocalIndex>(page_size() / sizeof(float));
+}
+
+// Where the ranks of a node have their values in the arrays over a layout that they share.
+struct NodeParts {
+  std::shared_ptr<const NodeRanks> node{}; // null if each rank has memory of its own
+  std::vector<LocalIndex> begins{}; // the first value of each rank, and the end of the last one
+};
+
+// All ranks of the node call it together, each with its capacity. An index can reach the values of
+// all of them. If that is not possible, says so in `problem`.
+[[nodiscard]] inline NodeParts divide_among_ranks(std::shared_ptr<const NodeRanks> node,
+                                                  LocalIndex capacity, std::string& problem) {
+  NodeParts parts{.node = std::move(node), .begins = {0}};
+  if (parts.node == nullptr) return parts;
+  for (const std::uint64_t part : parts.node->gather(static_cast<std::uint64_t>(capacity))) {
+    LocalIndex end = 0;
+    if (__builtin_add_overflow(parts.begins.back(), part, &end)) {
+      problem = "a vector that all ranks on this node share " + local_index_limit();
+      end = 0;
+    }
+    parts.begins.push_back(end);
+  }
+  return parts;
 }
 
 [[noreturn]] inline void fail_too_many_bytes() {
@@ -152,15 +205,29 @@ inline void add_bytes(std::size_t& sum, std::size_t bytes) {
 template <RealNumber T, Backend B>
 class ArrayMemory {
 public:
-  [[nodiscard]] bool is_allocated() const noexcept { return numbers_.has_value(); }
+  [[nodiscard]] bool is_allocated() const noexcept { return numbers_ || shared_ != nullptr; }
 
-  // Null as long as there is no memory.
-  [[nodiscard]] T* data() const { return numbers_ ? numbers_->get() : nullptr; }
+  // The part of this rank in one of the arrays. Null as long as there is no memory.
+  [[nodiscard]] T* data(std::size_t array = 0) const noexcept {
+    return data_ + array * distance_;
+  }
 
   // Writes to all of it, as the operating system places a page near the core that first does.
-  // A block has room for `arrays` arrays of `count` numbers.
-  void allocate(const B& backend, LocalIndex count, std::size_t arrays = 1) {
-    numbers_.emplace(backend.template allocate<T>(static_cast<std::size_t>(count) * arrays));
+  // A block has room for `arrays` arrays of `count` numbers. Memory that ranks share comes from the
+  // communication, and all of them call this together. A block then holds the first array of all
+  // ranks, then the second one, and so on.
+  void allocate(const B& backend, LocalIndex count, const NodeParts& parts,
+                std::size_t arrays = 1) {
+    if (parts.node != nullptr) {
+      shared_ = parts.node->allocate(bytes_of(count, sizeof(T)) * arrays);
+      data_ = static_cast<T*>(shared_->data()) +
+              parts.begins[static_cast<std::size_t>(parts.node->rank())];
+      distance_ = static_cast<std::size_t>(parts.begins.back());
+    } else {
+      numbers_.emplace(backend.template allocate<T>(static_cast<std::size_t>(count) * arrays));
+      data_ = numbers_->get();
+      distance_ = static_cast<std::size_t>(count);
+    }
     set_to_zero(backend, count, arrays);
   }
 
@@ -168,15 +235,23 @@ public:
   void set_to_zero(const B& backend, LocalIndex count, std::size_t arrays = 1) {
     for (std::size_t k = 0; k < arrays; ++k) {
       backend.for_each({.begin = 0, .end = count},
-                       [values = data() + k * static_cast<std::size_t>(count)] ANSATZ_FUNCTION(
+                       [values = data(k)] ANSATZ_FUNCTION(
                            LocalIndex i) { values[i] = T(0); });
     }
     backend.wait();
   }
 
-  void release() noexcept { numbers_.reset(); }
+  void release() noexcept {
+    numbers_.reset();
+    shared_.reset();
+    data_ = nullptr;
+    distance_ = 0;
+  }
 
 private:
+  T* data_ = nullptr;
+  std::size_t distance_ = 0; // from one array of a block to the next, in values
+  std::shared_ptr<const SharedMemory> shared_;
   std::optional<decltype(std::declval<const B&>().template allocate<T>(std::size_t{}))> numbers_;
 };
 
@@ -196,7 +271,8 @@ struct LayoutState {
   MemoryRegistry<B, C>* registry;
   Shape shape;
   double headroom;
-  LocalIndex capacity = choose_capacity(shape, headroom); // in values, for each of its arrays
+  LocalIndex capacity; // in values, for each of its arrays
+  NodeParts parts;
   std::tuple<SpareArray<float, B>, SpareArray<double, B>> spares{};
   bool is_transferring = false; // its arrays are being converted, and must not be used
 
@@ -220,7 +296,7 @@ struct LayoutState {
 
   void allocate_missing_spares(const B& backend) {
     const auto allocate = [&](auto& spare) {
-      if (spare.is_missing()) spare.memory.allocate(backend, capacity);
+      if (spare.is_missing()) spare.memory.allocate(backend, capacity, parts);
     };
     std::apply([&](auto&... spare) { (allocate(spare), ...); }, spares);
   }
@@ -303,7 +379,7 @@ public:
   }
   [[nodiscard]] bool is_allocated() const noexcept override { return memory_.is_allocated(); }
   void allocate(const B& backend) override {
-    memory_.allocate(backend, this->layout().capacity, arrays_);
+    memory_.allocate(backend, this->layout().capacity, this->layout().parts, arrays_);
   }
   void release() noexcept override { memory_.release(); }
 
@@ -315,7 +391,7 @@ public:
     if (target.is_allocated()) {
       target.set_to_zero(backend, count_values(shape));
     } else {
-      target.allocate(backend, this->layout().capacity);
+      target.allocate(backend, this->layout().capacity, this->layout().parts);
     }
     convert(backend, target, shape, transfer);
   }
@@ -323,9 +399,9 @@ public:
   // Converts the values into new memory, and releases the old.
   template <Transfer F>
   void convert_into_new(const B& backend, const Shape& shape, LocalIndex capacity,
-                        const F& transfer) {
+                        const NodeParts& parts, const F& transfer) {
     ArrayMemory<T, B> target;
-    target.allocate(backend, capacity);
+    target.allocate(backend, capacity, parts);
     convert(backend, target, shape, transfer);
   }
 
@@ -333,7 +409,7 @@ public:
   [[nodiscard]] T* data(std::size_t array) const {
     assert(!this->layout().is_transferring && "an array was used during a transfer of its layout");
     assert(is_allocated() && "an array was used before MemoryRegistry::allocate()");
-    return memory_.data() + array * static_cast<std::size_t>(this->layout().capacity);
+    return memory_.data(array);
   }
 
 private:
@@ -450,7 +526,8 @@ public:
   /// Creates an array and registers it.
   ///
   /// It gets its memory from `MemoryRegistry::allocate`, or at once if that was called before.
-  /// All ranks create the same arrays in the same order.
+  /// All ranks create the same arrays in the same order. If they share memory, arrays also end in
+  /// the same order on all ranks, which wait for each other.
   ///
   /// @tparam T Type of the numbers.
   /// @param lifetime Whether its contents survive a change of the layout's size.
@@ -552,20 +629,28 @@ public:
   /// @return The context, as given to the constructor.
   [[nodiscard]] const Context<B, C>& context() const noexcept { return *context_; }
 
-  /// Creates a layout, over which arrays can then be created.
+  /// Creates a layout, over which arrays can then be created. All ranks call this together.
   ///
   /// @param shape How much of the field this rank holds.
   /// @param options Settings, such as the room to grow.
   /// @return The layout.
   /// @pre No number in `shape` is negative, there is at least one component, and
   ///   `options.headroom` is finite and not negative.
-  /// @throws FatalError if a `LocalIndex` cannot count the values of an array of this size.
+  /// @throws FatalError if a `LocalIndex` cannot count the values of an array of this size, or
+  ///   those of all ranks that share it.
   [[nodiscard]] Layout<B, C> create_layout(const Shape& shape,
                                            const LayoutOptions& options = {}) {
     assert(shape.owned >= 0 && shape.ghost >= 0 && shape.components >= 1);
     assert(options.headroom >= 0 && std::isfinite(options.headroom));
-    return Layout<B, C>(
-        std::make_shared<detail::LayoutState<B, C>>(this, shape, options.headroom));
+    std::shared_ptr<const detail::NodeRanks> node;
+    if (options.sharing != Sharing::messages) node = node_ranks();
+    if (node != nullptr) check_in_step();
+    const LocalIndex capacity = choose_capacity(shape, options.headroom, node != nullptr);
+    std::string problem;
+    auto parts = detail::divide_among_ranks(std::move(node), capacity, problem);
+    if (parts.node != nullptr) fail_together(problem);
+    return Layout<B, C>(std::make_shared<LayoutState>(this, shape, options.headroom, capacity,
+                                                      std::move(parts)));
   }
 
   /// Lets an object create its arrays, which the report then lists under its name.
@@ -619,6 +704,11 @@ public:
   ///
   /// Each rank writes the first values to its own part, which places it near the core that the
   /// rank runs on. All ranks call this together.
+  ///
+  /// If ranks share memory, what all ranks of a computer need is compared with what it has, and
+  /// also with the free space in shared memory, which is `/dev/shm` on Linux. If it is too little
+  /// on one computer, all ranks of the run get an error. Otherwise each rank only counts what it
+  /// needs itself.
   ///
   /// @return What the memory is used for, to be written to a log.
   /// @throws FatalError if there is not enough memory. If the backend can tell how much memory is
@@ -684,15 +774,25 @@ public:
     assert(layout.state().registry == this && "a layout was resized with another registry");
     assert(!is_transferring_ && "a layout was resized during a transfer");
     LayoutState& state = *layout.state_;
-    // TODO: once ranks share memory, all of them have to replace their arrays if one has to.
-    const bool fits = detail::count_values(shape) <= state.capacity;
+    if (state.parts.node != nullptr) check_in_step();
+    const bool fits = fits_on_all(state.parts, detail::count_values(shape) <= state.capacity);
     const bool has_values = std::ranges::any_of(records_, [&](const Record* record) {
       return is_over(state, *record) && record->is_allocated();
     });
     if (!has_values || !fits) {
-      const LocalIndex capacity = detail::choose_capacity(shape, state.headroom);
-      if (has_values) replace_arrays(state, shape, capacity, transfer);
+      const bool is_shared = state.parts.node != nullptr;
+      LocalIndex capacity = choose_capacity(shape, state.headroom, is_shared);
+      // This rank may only take part because another one has to, and never gives memory back.
+      if (is_shared) capacity = std::max(capacity, state.capacity);
+      std::string problem;
+      auto parts = detail::divide_among_ranks(state.parts.node, capacity, problem);
+      if (has_values) {
+        replace_arrays(state, shape, capacity, parts, problem, transfer);
+      } else if (is_shared) {
+        fail_together(problem);
+      }
       state.capacity = capacity;
+      state.parts = std::move(parts);
     } else {
       if (is_allocated_) require_available_memory(); // for what a failed resize has released
       for_each_persistent(state, [&](auto& record) {
@@ -840,19 +940,22 @@ private:
   /// @param layout The layout, which still has the old size.
   /// @param shape The new size.
   /// @param capacity How many values the new arrays have room for.
+  /// @param parts Where the ranks of a node have their values in the new arrays.
+  /// @param problem Why there can be no such arrays, or empty.
   /// @param transfer Converts the values.
   /// @throws FatalError if there is not enough memory.
   template <Transfer F>
   void replace_arrays(LayoutState& layout, const Shape& shape, LocalIndex capacity,
+                      const detail::NodeParts& parts, const std::string& problem,
                       const F& transfer) {
-    require_available_memory(&layout, capacity);
+    require_available_memory(&layout, capacity, problem);
     context_->backend().wait();
     layout.release_spares();
     for (Record* record : records_) {
       if (is_over(layout, *record) && record->lifetime() == Lifetime::scratch) record->release();
     }
     for_each_persistent(layout, [&](auto& record) {
-      record.convert_into_new(context_->backend(), shape, capacity, transfer);
+      record.convert_into_new(context_->backend(), shape, capacity, parts, transfer);
     });
   }
 
@@ -905,16 +1008,21 @@ private:
   ///   still has the old size. An array that has memory needs only the difference, as its old
   ///   memory is released.
   /// @param new_capacity How many values the new arrays over that layout have room for.
+  /// @param problem Another reason to end the run, or empty.
   /// @throws FatalError if they do.
-  // TODO: compare the sum over the ranks of a node, once the communication can tell it.
-  void require_available_memory(const LayoutState* growing = nullptr,
-                                LocalIndex new_capacity = 0) const {
+  // TODO: compare the sum over the ranks of a node also if they do not share memory. This needs a
+  // message, which such runs do not send here so far.
+  void require_available_memory(const LayoutState* growing = nullptr, LocalIndex new_capacity = 0,
+                                const std::string& problem = {}) const {
     std::size_t needed = 0;
+    std::size_t needed_shared = 0;
     // Both are the bytes of one number, added up over arrays without and with memory.
     const auto add = [&](const LayoutState& layout, std::size_t missing, std::size_t existing) {
       const LocalIndex capacity = &layout == growing ? new_capacity : layout.capacity;
-      detail::add_bytes(needed, detail::bytes_of(capacity, missing));
-      detail::add_bytes(needed, detail::bytes_of(capacity - layout.capacity, existing));
+      std::size_t bytes = detail::bytes_of(capacity, missing);
+      detail::add_bytes(bytes, detail::bytes_of(capacity - layout.capacity, existing));
+      detail::add_bytes(needed, bytes);
+      if (layout.parts.node != nullptr) detail::add_bytes(needed_shared, bytes);
     };
     for (const Record* record : records_) {
       const std::size_t bytes = record->bytes_per_number();
@@ -925,14 +1033,127 @@ private:
       const std::size_t missing = layout->spare_bytes_per_number(true);
       add(*layout, missing, layout->spare_bytes_per_number(false) - missing);
     }
-    if (needed == 0) return; // as asking for the available memory takes a while
+    const bool any_shared = std::ranges::any_of(
+        layouts(), [](const LayoutState* layout) { return layout->parts.node != nullptr; });
+    if (any_shared) {
+      check_in_step();
+      const std::shared_ptr<const detail::NodeRanks> node = node_ranks();
+      // Before any comparison, as these can have another result on each rank.
+      const std::size_t needed_on_node = sum_over_node(*node, needed);
+      const std::size_t shared_on_node = sum_over_node(*node, needed_shared);
+      std::string lack = find_lack(needed_on_node, " bytes needed on this node, ");
+      if (lack.empty()) lack = find_lack_of_shared(shared_on_node);
+      fail_together(problem.empty() ? lack : problem);
+    } else if (const std::string lack = find_lack(needed, " bytes needed, "); !lack.empty()) {
+      fatal(lack);
+    }
+  }
+
+  /// Compares with the available memory.
+  ///
+  /// @param needed How many bytes are needed.
+  /// @param words Comes behind this number in the message.
+  /// @return A message if there is too little, or else nothing.
+  [[nodiscard]] std::string find_lack(std::size_t needed, const char* words) const {
+    if (needed == 0) return {}; // as asking for the available memory takes a while
     if constexpr (requires { context_->backend().available_memory(); }) {
       const std::optional<std::size_t> available = context_->backend().available_memory();
       if (available && needed > *available) {
-        fatal("not enough memory: " + std::to_string(needed) + " bytes needed, " +
-              std::to_string(*available) + " available. All arrays: " + to_string(report()));
+        return "not enough memory: " + std::to_string(needed) + words +
+               std::to_string(*available) + " available. " + describe_arrays();
       }
     }
+    return {};
+  }
+
+  /// Compares with the available shared memory.
+  ///
+  /// @param needed How many bytes all ranks of the node need.
+  /// @return A message if there is too little, or else nothing.
+  [[nodiscard]] std::string find_lack_of_shared(std::size_t needed) const {
+    if (needed == 0) return {};
+    const std::optional<std::size_t> available = detail::available_shared_memory();
+    if (!available || needed <= *available) return {};
+    return "not enough shared memory: " + std::to_string(needed) +
+           " bytes needed on this node, " + std::to_string(*available) +
+           " available in /dev/shm. Make it larger, or use Sharing::messages. " +
+           describe_arrays();
+  }
+
+  /// Describes the arrays for an error.
+  ///
+  /// @return What they need on this rank.
+  [[nodiscard]] std::string describe_arrays() const {
+    return (context_->communication().size() > 1 ? "All arrays of this rank: " : "All arrays: ") +
+           to_string(report());
+  }
+
+  /// The ranks that share memory with this one.
+  ///
+  /// @return The ranks, or null if the communication does not know shared memory.
+  [[nodiscard]] std::shared_ptr<const detail::NodeRanks> node_ranks() const {
+    if constexpr (requires { context_->communication().node_ranks(); }) {
+      return context_->communication().node_ranks();
+    } else {
+      return nullptr;
+    }
+  }
+
+  /// Adds up bytes over the ranks of a node, which call it together.
+  ///
+  /// @param node The ranks.
+  /// @param bytes Those of this rank.
+  /// @return The sum, or the largest number if that is larger.
+  [[nodiscard]] static std::size_t sum_over_node(const detail::NodeRanks& node,
+                                                 std::size_t bytes) {
+    std::size_t sum = 0;
+    for (const std::size_t part : node.gather(bytes)) {
+      if (__builtin_add_overflow(sum, part, &sum)) return std::numeric_limits<std::size_t>::max();
+    }
+    return sum;
+  }
+
+  /// Checks in builds with assertions that all ranks work on shared memory next. Comes before the
+  /// first message about it.
+  void check_in_step() const {
+    detail::check_in_step(context_->communication(), detail::Step::memory);
+  }
+
+  /// Ends the run on all ranks if there is a problem on one of them. All call it together.
+  ///
+  /// Otherwise a rank without a problem would go on, and wait forever for the others to allocate
+  /// their part.
+  ///
+  /// @param problem What is wrong on this rank, or empty.
+  /// @throws FatalError if there is a problem on any rank.
+  void fail_together(const std::string& problem) const {
+    std::array<std::int32_t, 1> any_problem{problem.empty() ? 0 : 1};
+    context_->communication().max(any_problem);
+    if (!problem.empty()) fatal(problem);
+    if (any_problem[0] != 0) fatal("there is no memory for the arrays of another rank");
+  }
+
+  /// Whether the values of all ranks that share a layout fit into the memory they have. If those of
+  /// one do not, all have to take part in the allocation of new memory.
+  ///
+  /// @param parts The ranks, if they share it.
+  /// @param fits Whether those of this rank do.
+  /// @return The same on all ranks that share memory.
+  [[nodiscard]] static bool fits_on_all(const detail::NodeParts& parts, bool fits) {
+    if (parts.node == nullptr) return fits;
+    return std::ranges::all_of(parts.node->gather(fits ? 1 : 0),
+                               [](std::uint64_t other) { return other == 1; });
+  }
+
+  /// How many values an array gets memory for.
+  ///
+  /// @param shape The size.
+  /// @param headroom Room to grow, as a share of the size.
+  /// @param is_shared Whether ranks share the memory.
+  /// @return The number of values.
+  [[nodiscard]] static LocalIndex choose_capacity(const Shape& shape, double headroom,
+                                                  bool is_shared) {
+    return detail::choose_capacity(shape, headroom, is_shared ? detail::values_per_page() : 1);
   }
 
   const Context<B, C>* context_; ///< Provides the memory.
