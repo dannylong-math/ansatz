@@ -1,0 +1,57 @@
+// A communication that counts what is sent, for tests of how many messages an algorithm needs.
+#pragma once
+
+#include <ansatz/core/communication.hpp>
+
+#include <cstddef>
+#include <memory>
+#include <ranges>
+#include <utility>
+#include <vector>
+
+template <ansatz::core::Communication C = ansatz::core::comm::Single>
+class RecordingCommunication {
+ public:
+  struct Log {
+    std::vector<std::size_t> reductions;  // how many numbers each one combined
+    int waited_for = 0;                   // how many of the reductions did not return at once
+    int exchanges = 0;
+  };
+  std::shared_ptr<Log> log = std::make_shared<Log>();
+
+  [[nodiscard]] int rank() const { return communication_.rank(); }
+  [[nodiscard]] int size() const { return communication_.size(); }
+  template <class R>
+  void sum(R&& numbers) const {
+    record(numbers);
+    ++log->waited_for;
+    communication_.sum(std::forward<R>(numbers));
+  }
+  template <class R>
+  void max(R&& numbers) const {
+    record(numbers);
+    ++log->waited_for;
+    communication_.max(std::forward<R>(numbers));
+  }
+  template <class R>
+  [[nodiscard]] auto start_sum(R&& numbers) const {
+    record(numbers);
+    return communication_.start_sum(std::forward<R>(numbers));
+  }
+  template <class R>
+  [[nodiscard]] auto start_max(R&& numbers) const {
+    record(numbers);
+    return communication_.start_max(std::forward<R>(numbers));
+  }
+  template <class R>
+  [[nodiscard]] auto start_exchange(const R& neighbors) const {
+    ++log->exchanges;
+    return communication_.start_exchange(neighbors);
+  }
+  static void end_run() noexcept { C::end_run(); }
+
+ private:
+  void record(const auto& numbers) const { log->reductions.push_back(std::ranges::size(numbers)); }
+
+  C communication_;
+};
