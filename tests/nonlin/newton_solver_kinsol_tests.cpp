@@ -1,8 +1,14 @@
 // Compares the Newton solver with KINSOL, step by step.
+//
+// Our GMRES also computes the residual of its solution, once in each cycle, so it applies the
+// Jacobian more often. Everything else is the same unless a comment beside the run says otherwise.
 #include <boost/ut.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/linalg/gmres.hpp>
+#include <ansatz/linalg/linear_solver.hpp>
+#include <ansatz/linalg/vector.hpp>
+#include <ansatz/nonlin/newton_solver.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
 
 #include "equations.hpp"
@@ -11,64 +17,197 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 using namespace boost::ut;
-using namespace std::string_view_literals;
 namespace core = ansatz::core;
+namespace linalg = ansatz::linalg;
 namespace nonlin = ansatz::nonlin;
+using nonlin::SolveError;
+using Vector = linalg::Vector<double>;
 
 // A problem of the reference data in the form that the solver expects.
 struct Equation {
-  template <class V>
-  Evaluation residual(const V& u, V& out) {
+  Evaluation residual(const Vector& u, Vector& out) {
+    ++residuals;
     if (problem.residual(u.owned_values(), out.owned_values())) { return core::ok(); }
     return core::recoverable(core::EvaluationError::invalid_state, "the residual is not defined");
   }
-  template <class V>
-  Evaluation jvp_setup(const V& /*u*/) {
-    return core::ok();
-  }
-  template <class V>
-  Evaluation jvp(const V& u, const V& v, V& out) {
+  static Evaluation jvp_setup(const Vector& /*u*/) { return core::ok(); }
+  Evaluation jvp(const Vector& u, const Vector& v, Vector& out) {
     problem.jvp(u.owned_values(), v.owned_values(), out.owned_values());
     return core::ok();
   }
 
   const kinsol::Problem& problem;
+  int residuals = 0;  // how often it was computed
 };
 
-const suite<"newton solver and KINSOL"> newton_solver_kinsol_suite = [] {
-  tag("fn:ansatz::nonlin::NewtonSolver::solve") /
-      "the defaults take the steps of KINSOL with a constant forcing term"_test = [] {
-    const auto* const run = std::ranges::find(kinsol::runs, "bratu_full_newton_constant"sv, &kinsol::Run::name);
-    expect(run != std::ranges::end(kinsol::runs)) << fatal;
-    const auto problem = kinsol::make_problem(run->problem);
-    Newton newton(problem->start().initial_guess, {},
-                  {.restart = run->settings.krylov_dimension, .start_from_zero = true});
-    std::vector<nonlin::NonlinearSolveStatistics> states;
-    newton.solver.add_monitor(
-        [&](const nonlin::NonlinearSolveStatistics& statistics) { states.push_back(statistics); });
-    Equation equation{.problem = *problem};
-    expect(bool(newton.solver.solve(equation, newton.u))) << fatal;  // all scales are 1
+// GMRES, which notes each solve.
+struct RecordingGmres {
+  using Status = core::Result<void, linalg::LinearSolveError>;
+  struct Solve {
+    double tolerance;
+    linalg::LinearSolveStatistics statistics;
+    bool converged;
+    int residuals_before;  // of the equation
+  };
 
-    expect(that % states.size() == run->iterations.size() + 1) << fatal;
-    constexpr double accuracy = 1e-6;  // relative
-    for (std::size_t i = 0; i != run->iterations.size(); ++i) {
-      const kinsol::Iteration& expected = run->iterations[i];
-      const auto& before = states[i];
-      const auto& after = states[i + 1];
-      expect(approx(before.residual_norm / expected.residual_norm, 1.0, accuracy)) << "i=" << i;
-      expect(approx(before.residual_max / expected.residual_max, 1.0, accuracy)) << "i=" << i;
-      expect(approx(after.step_norm / expected.step_length, 1.0, accuracy)) << "i=" << i;
-      expect(that % (after.linear_iterations - before.linear_iterations) == expected.linear_iterations)
-          << "i=" << i;
+  Status solve(auto& a, const Vector& b, Vector& x, double tolerance, const Vector* scale) {
+    return record(tolerance, gmres.solve(a, b, x, tolerance, scale));
+  }
+  Status solve(auto& a, auto& p, const Vector& b, Vector& x, double tolerance, const Vector* scale) {
+    return record(tolerance, gmres.solve(a, p, b, x, tolerance, scale));
+  }
+  Status record(double tolerance, Status solved) {
+    solves.push_back({tolerance, gmres.last_statistics(), bool(solved), equation.residuals});
+    return solved;
+  }
+  [[nodiscard]] const auto& last_statistics() const { return gmres.last_statistics(); }
+
+  linalg::Gmres<Vector>& gmres;
+  const Equation& equation;
+  std::vector<Solve> solves{};
+};
+
+nonlin::NewtonSettings settings_for(const kinsol::Settings& settings) {
+  using nonlin::Forcing;
+  return {.residual_tolerance = settings.residual_tolerance,
+          .step_tolerance = settings.step_tolerance,
+          .max_iterations = settings.max_iterations,
+          .forcing = settings.forcing == kinsol::Forcing::choice_1   ? Forcing::choice_1
+                     : settings.forcing == kinsol::Forcing::choice_2 ? Forcing::choice_2
+                                                                     : Forcing::constant,
+          .forcing_constant = settings.forcing_constant,
+          .forcing_gamma = settings.forcing_gamma,
+          .forcing_alpha = settings.forcing_alpha};
+}
+
+// What our solver did with one of the stored problems.
+struct Outcome {
+  std::vector<nonlin::NonlinearSolveStatistics> states;  // at the guess and after each step
+  std::vector<RecordingGmres::Solve> linear_solves;
+  int residual_evaluations = 0;
+  bool is_solved = false;
+  SolveError error{};
+};
+
+const kinsol::Run& find_run(std::string_view name) {
+  const auto* const run = std::ranges::find(kinsol::runs, name, &kinsol::Run::name);
+  if (run == std::ranges::end(kinsol::runs)) { throw std::invalid_argument(std::string(name)); }
+  return *run;
+}
+
+Outcome solve(const kinsol::Run& run) {
+  const auto problem = kinsol::make_problem(run.problem);
+  const auto& start = problem->start();
+  const int restart = run.settings.krylov_dimension;
+  Newton newton(start.initial_guess, {},
+                {.restart = restart,
+                 .max_iterations = restart * (1 + run.settings.max_restarts),
+                 .start_from_zero = true});
+  nonlin::NewtonSolver solver(settings_for(run.settings), newton.layout);
+  newton.registry.connect(solver);
+  Equation equation{.problem = *problem};
+  RecordingGmres gmres{.gmres = newton.gmres, .equation = equation};
+  solver.add_linear_solver(gmres);
+  Outcome outcome;
+  solver.add_monitor([&](const nonlin::NonlinearSolveStatistics& statistics) {
+    outcome.states.push_back(statistics);
+  });
+  auto unknown_scale = newton.create();
+  auto residual_scale = newton.create();
+  Newton<>::set(unknown_scale, start.unknown_scale);
+  Newton<>::set(residual_scale, start.residual_scale);
+  const auto result =
+      solver.solve(equation, newton.u, {.unknowns = &unknown_scale, .residual = &residual_scale});
+  outcome.is_solved = bool(result);
+  if (not result) { outcome.error = result.error().error_code; }
+  outcome.linear_solves = gmres.solves;
+  outcome.residual_evaluations = equation.residuals;
+  return outcome;
+}
+
+// Relative to the expected number, which is stored with 10 digits.
+constexpr double accuracy = 1e-6;
+// The forcing term of choice 1 is a difference of two norms that are nearly equal.
+constexpr double forcing_accuracy = 1e-4;
+
+// The first `count` iterations of a run.
+void expect_same_iterations(const Outcome& got, const kinsol::Run& run, std::size_t count) {
+  // Smaller norms than this are rounding errors.
+  const double rounding = 1e-13 * run.iterations[0].residual_norm;
+  expect(that % got.linear_solves.size() >= count) << run.name << fatal;
+  for (std::size_t i = 0; i != count; ++i) {
+    const kinsol::Iteration& expected = run.iterations[i];
+    const auto number = static_cast<std::size_t>(expected.number);
+    const auto where = std::string(run.name) + ", iteration " + std::to_string(i + 1);
+    const auto& linear = got.linear_solves[i];
+    expect(that % got.states.size() >= number) << where << fatal;
+    const auto& before = got.states[number - 1];
+    const auto same = [&](double a, double b, double within) {
+      return approx(a, b, within * b + rounding);
+    };
+    expect(same(before.residual_norm, expected.residual_norm, accuracy)) << where;
+    expect(same(before.residual_max, expected.residual_max, accuracy)) << where;
+    expect(approx(linear.tolerance / before.residual_norm / expected.linear_tolerance, 1.0, forcing_accuracy))
+        << where;
+    expect(that % linear.statistics.step == expected.linear_iterations) << where;
+    expect(that % linear.converged == expected.linear_converged) << where;
+    if (expected.step_factor > 0) {
+      expect(that % got.states.size() > number) << where << fatal;
+      // The factor is stored with 6 digits.
+      const double within = expected.step_factor == 1 ? accuracy : 1e-5;
+      const double length = expected.step_length * expected.step_factor;
+      expect(approx(got.states[number].step_norm / length, 1.0, within)) << where;
     }
-    expect(approx(states.back().residual_norm / run->final_residual_norm, 1.0, accuracy));
-    expect(approx(states.back().residual_max / run->final_residual_max, 1.0, accuracy));
-    expect(that % states.back().residual_evaluations == run->residual_evaluations);
+  }
+}
+
+void expect_same_result(const Outcome& got, const kinsol::Run& run) {
+  const double rounding = 1e-13 * run.iterations[0].residual_norm;
+  const auto& last = got.states.back();
+  expect(that % got.linear_solves.size() == run.iterations.size()) << run.name;
+  expect(that % last.step == run.iterations.back().number) << run.name;
+  expect(that % last.linear_iterations == run.linear_iterations) << run.name;
+  expect(approx(last.residual_norm, run.final_residual_norm, accuracy * run.final_residual_norm + rounding))
+      << run.name;
+  expect(approx(last.residual_max, run.final_residual_max, accuracy * run.final_residual_max + rounding))
+      << run.name;
+}
+
+void expect_same_run(std::string_view name) {
+  const kinsol::Run& run = find_run(name);
+  const Outcome got = solve(run);
+  expect(that % got.is_solved == (run.return_name == "KIN_SUCCESS")) << name;
+  expect_same_iterations(got, run, run.iterations.size());
+  expect_same_result(got, run);
+  expect(that % got.residual_evaluations == run.residual_evaluations) << name;
+}
+
+const suite<"newton solver and KINSOL"> newton_solver_kinsol_suite = [] {
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "full steps with every forcing term"_test = [] {
+    for (const auto* const name :
+         {"bratu_full_newton_choice_1", "bratu_full_newton_choice_2", "bratu_full_newton_constant",
+          "bratu_choice_2_parameters", "rosenbrock_full_newton_choice_1", "robertson_full_newton"}) {
+      expect_same_run(name);
+    }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") /
+      "linear solves that miss their tolerance are good enough"_test = [] {
+    expect_same_run("bratu_short_linear_solves");
+    expect_same_run("bratu_restarted_gmres");
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "too few iterations"_test = [] {
+    expect_same_run("bratu_too_few_iterations");
+    expect(that % solve(find_run("bratu_too_few_iterations")).error == SolveError::max_iterations);
   };
 };
 }  // namespace
