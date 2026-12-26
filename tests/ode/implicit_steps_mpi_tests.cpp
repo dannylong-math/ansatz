@@ -150,7 +150,7 @@ class DividedRing {
   }
 
   ode::EvaluationResult check(Function called) {
-    if (called == fault_.function and ++calls_ == fault_.call and rank() == fault_.rank) {
+    if (called == fault_.function and ++calls_ >= fault_.call and rank() == fault_.rank) {
       return core::recoverable(core::EvaluationError::invalid_state, "negative density");
     }
     return core::ok();

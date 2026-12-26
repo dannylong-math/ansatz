@@ -48,6 +48,10 @@ namespace ansatz::nonlin {
 template <class V> struct Scales {
   const V* unknowns = nullptr; ///< For the unknowns and the steps, or null for 1 everywhere.
   const V* residual = nullptr; ///< For the residual, or null for 1 everywhere.
+  /// Longest step if `NewtonSettings::max_step_length` is 0, or 0 for the default there. That one
+  /// suits 1 / (typical size). With 1 / (acceptable error) for the unknowns, any useful step is long,
+  /// so set infinity.
+  double max_step_length = 0;
 };
 
 namespace detail {
@@ -84,6 +88,7 @@ template <class V> struct LinearSystem {
 
 // What a step promises: the residual G - s J d of the linear system after a part s of it.
 struct LinearModel {
+  double length = 0;        // |d|, with the scale of the unknowns
   double squares = 0;       // |J d|^2
   double product = 0;       // G . J d
   double residual_norm = 0; // |G|
@@ -92,6 +97,13 @@ struct LinearModel {
   [[nodiscard]] double ratio_after(double part) const {
     const double left = residual_norm * residual_norm - 2 * part * product + part * part * squares;
     return std::sqrt(std::max(left, 0.0)) / residual_norm;
+  }
+
+  // Replaces d by a part of it.
+  void shorten(double part) {
+    length *= part;
+    squares *= part * part;
+    product *= part;
   }
 };
 
@@ -104,15 +116,17 @@ struct LinearModel {
 /// as `ansatz::linalg::Gmres`, solves the systems, and not more accurately than useful, as set by
 /// `NewtonSettings::forcing`.
 ///
-/// Steps are always taken as they are, so the guess has to be close enough to the solution.
+/// Steps are always taken as they are, so the guess has to be close enough to the solution. There
+/// are two exceptions. A step has a largest length, see `NewtonSettings::max_step_length`. If the
+/// residual cannot be computed or is not finite after a step, the step is halved, up to four times.
 ///
 /// Success means that the residual is small: the largest entry decides, and not an average. A small
 /// step alone is a failure, as the iteration may have stalled.
 ///
 /// Norms are sums of squares, so a residual with a norm above 1e154 counts as not finite.
 ///
-/// Apart from those of the equation and the linear solver, each step sends four messages, and one
-/// more with `Forcing::choice_1`.
+/// Apart from those of the equation and the linear solver, each step sends five messages. Each
+/// time a step is halved, it sends a few more.
 ///
 /// Create it, add a linear solver, and connect both to the registry. It can solve any number of
 /// equations over its layout.
@@ -187,8 +201,8 @@ public:
   /// @param equation The equation \f$G\f$. If it is a `PreconditionedEquation`, the linear solver
   ///   gets its preconditioner.
   /// @param[in,out] u The guess, which becomes the solution. After a failure, it is the last state
-  ///   whose residual could be computed, to which the norms in `last_statistics()` belong. If that
-  ///   of the guess could not be computed, it is the guess, and the norms are NaN.
+  ///   that a step led to, to which the norms in `last_statistics()` belong. If the residual of the
+  ///   guess could not be computed, it is the guess, and the norms are NaN.
   /// @param scales What makes the entries of the unknowns and of the residual comparable. Leave
   ///   them out if they are so already.
   /// @return A success if the largest entry of the scaled residual is within the tolerance. All
@@ -207,11 +221,16 @@ public:
     }
     statistics_ = {};
     storage_->step.zero();
-    if (auto evaluated = evaluate(equation, u, scales); !evaluated) return evaluated;
+    const auto guess_norm = evaluate(equation, u, scales.residual);
+    if (!guess_norm) return core::Failure(guess_norm.error());
+    accept(guess_norm.value(), scales.residual);
     monitors_.notify(statistics_);
 
     double forcing_term = detail::first_forcing_term(settings_);
     double tolerance = settings_.guess_tolerance * settings_.residual_tolerance;
+    if (statistics_.residual_max <= tolerance) return core::ok();
+    const double max_length = largest_length(u, scales);
+    int longest_steps = 0; // in a row
     while (!(statistics_.residual_max <= tolerance)) {
       tolerance = settings_.residual_tolerance;
       if (statistics_.step > 0 && statistics_.relative_step <= settings_.step_tolerance) {
@@ -220,18 +239,24 @@ public:
       if (statistics_.step == settings_.max_iterations) {
         return failure(SolveError::max_iterations, "used all iterations");
       }
-      const auto model = compute_step(equation, u, scales.residual, forcing_term);
-      if (!model) return core::Failure(model.error());
-      // TODO: shorten steps that do not reduce the residual, or lead to a state without one.
-      V& trial = storage_->trial;
-      trial = u - storage_->step;
-      if (auto evaluated = evaluate(equation, trial, scales); !evaluated) return evaluated;
-      u = trial;
-      const double ratio = statistics_.residual_norm / model.value().residual_norm;
-      forcing_term = detail::next_forcing_term(settings_, forcing_term, ratio,
-                                               model.value().ratio_after(1));
-      statistics_.relative_step = relative_size(storage_->step, u, scales.unknowns);
+      if (longest_steps == 5) {
+        return failure(SolveError::line_search_failed, "took five of the longest steps in a row");
+      }
+      auto computed = compute_step(equation, u, scales, forcing_term);
+      if (!computed) return core::Failure(computed.error());
+      detail::LinearModel& model = computed.value();
+      if (model.length > max_length) shorten_step(model, max_length / model.length);
+      const auto norm = try_step(equation, u, scales.residual, model);
+      if (!norm) return core::Failure(norm.error());
+
+      u = storage_->trial;
+      forcing_term = detail::next_forcing_term(
+          settings_, forcing_term, norm.value() / model.residual_norm, model.ratio_after(1));
       ++statistics_.step;
+      statistics_.step_norm = model.length;
+      accept(norm.value(), scales.residual);
+      statistics_.relative_step = relative_size(storage_->step, u, scales.unknowns);
+      longest_steps = model.length > 0.99 * max_length ? longest_steps + 1 : 0;
       monitors_.notify(statistics_);
     }
     return core::ok();
@@ -254,42 +279,94 @@ private:
     V trial;    ///< The state after the step. Work space at other times.
   };
 
-  /// Computes the residual at a state, in `storage_->residual`, and the norms.
+  /// Computes the residual at a state, in `storage_->residual`.
   ///
   /// @param equation The equation.
-  /// @param u The state after `storage_->step`.
-  /// @param scales Scales for the norms.
-  /// @return Whether it succeeded on all ranks. If not, the norms in the statistics stay the same.
-  core::Result<void, SolveError> evaluate(auto& equation, const V& u, const Scales<V>& scales) {
-    const V& residual = storage_->residual;
+  /// @param u The state.
+  /// @param scale Scale of the residual, or null.
+  /// @return The norm of the residual, or why there is none. The same on all ranks.
+  core::Result<double, SolveError> evaluate(auto& equation, const V& u, const V* scale) {
     ++statistics_.residual_evaluations;
     Evaluation evaluated = equation.residual(u, storage_->residual);
-    const auto [residual_norm, step_norm, failures] = core::sum_over_ranks(
-        layout_.context(), local_norm(residual, scales.residual),
-        local_norm(storage_->step, scales.unknowns), core::local_count(!evaluated));
-    if (failures > 0) return agree(std::move(evaluated));
-    if (!std::isfinite(residual_norm)) {
+    const auto [norm, failures] =
+        core::sum_over_ranks(layout_.context(), local_norm(storage_->residual, scale),
+                             core::local_count(!evaluated));
+    if (failures > 0) return core::Failure(agree(std::move(evaluated)).error());
+    if (!std::isfinite(norm)) {
       return core::recoverable(SolveError::evaluation_failed,
                                "the residual has a norm that is not finite");
     }
-    statistics_.residual_norm = residual_norm;
-    statistics_.step_norm = step_norm;
+    return double{norm};
+  }
+
+  /// Puts the residual in `storage_->residual` into the statistics.
+  ///
+  /// @param norm Its 2-norm.
+  /// @param scale Scale of the residual, or null.
+  void accept(double norm, const V* scale) {
+    const V& residual = storage_->residual;
+    statistics_.residual_norm = norm;
     statistics_.residual_max = static_cast<double>(
-        scales.residual == nullptr ? residual.max_norm()
-                                   : residual.weighted_max_norm(*scales.residual));
-    return core::ok();
+        scale == nullptr ? residual.max_norm() : residual.weighted_max_norm(*scale));
+  }
+
+  /// Finds out how long a step can be.
+  ///
+  /// @param guess The guess.
+  /// @param scales Scales for the norms.
+  /// @return The largest 2-norm of a scaled step.
+  double largest_length(const V& guess, const Scales<V>& scales) const {
+    if (settings_.max_step_length > 0) return settings_.max_step_length;
+    if (scales.max_step_length > 0) return scales.max_step_length;
+    const auto [size] = core::sum_over_ranks(layout_.context(), local_norm(guess, scales.unknowns));
+    return std::max(1000 * size, 1.0);
+  }
+
+  /// Replaces the step in `storage_->step` by a part of it.
+  ///
+  /// @param model What the step promises, which changes as well.
+  /// @param part The part.
+  void shorten_step(detail::LinearModel& model, double part) {
+    storage_->step.scale(static_cast<typename V::value_type>(part));
+    model.shorten(part);
+  }
+
+  /// Computes the state after the step, in `storage_->trial`, and its residual. As long as there is
+  /// no residual, it halves the step.
+  ///
+  /// @param equation The equation.
+  /// @param u The state before the step.
+  /// @param scale Scale of the residual, or null.
+  /// @param model What the step promises.
+  /// @return The norm of the residual, or a failure if there was none after several attempts.
+  core::Result<double, SolveError> try_step(auto& equation, const V& u, const V* scale,
+                                            detail::LinearModel& model) {
+    constexpr int max_attempts = 5;
+    for (int attempt = 1;; ++attempt) {
+      storage_->trial = u - storage_->step;
+      auto norm = evaluate(equation, storage_->trial, scale);
+      if (norm) return norm;
+      if (attempt == max_attempts) {
+        core::Failure<SolveError> failure = std::move(norm).error();
+        failure.error_code = SolveError::line_search_failed;
+        failure.message = "Newton's method found no state with a residual after " +
+                          std::to_string(statistics_.step) + " steps: " + failure.message;
+        return failure;
+      }
+      shorten_step(model, 0.5);
+    }
   }
 
   /// Solves the linear system for the next step, in `storage_->step`.
   ///
   /// @param equation The equation.
   /// @param u The state, whose residual is in `storage_->residual`.
-  /// @param scale Scale of the residual, or null.
+  /// @param scales Scales for the norms.
   /// @param forcing_term Largest norm of the linear residual, relative to that of the residual.
   /// @return What the step promises, or the reason why there is none. The same on all ranks.
   template <class E>
-  core::Result<detail::LinearModel, SolveError> compute_step(E& equation, const V& u,
-                                                             const V* scale, double forcing_term) {
+  core::Result<detail::LinearModel, SolveError>
+  compute_step(E& equation, const V& u, const Scales<V>& scales, double forcing_term) {
     if (auto prepared = agree(equation.jvp_setup(u)); !prepared) {
       return core::Failure(prepared.error());
     }
@@ -312,7 +389,7 @@ private:
         .x = storage_->step,
         .tolerance = std::max((forcing_term + rounding) * statistics_.residual_norm,
                               settings_.min_linear_tolerance * settings_.residual_tolerance),
-        .scale = scale};
+        .scale = scales.residual};
     core::Result<void, SolveError> solved = solve_linear_(system);
     statistics_.linear_iterations += system.iterations;
     statistics_.jvp_evaluations += jacobian.applications;
@@ -330,37 +407,42 @@ private:
         return failure;
       }
     }
-    return model_step(jacobian, scale);
+    return model_step(jacobian, scales);
   }
 
   /// Finds out what the step in `storage_->step` promises. It uses `storage_->trial`.
   ///
   /// @param jacobian The Jacobian.
-  /// @param scale Scale of the residual, or null.
+  /// @param scales Scales for the norms.
   /// @return The linear model, or a failure of the Jacobian. The same on all ranks.
   core::Result<detail::LinearModel, SolveError>
-  model_step(detail::EquationOperator<V>& jacobian, const V* scale) {
+  model_step(detail::EquationOperator<V>& jacobian, const Scales<V>& scales) {
     const double norm = statistics_.residual_norm;
+    const core::LocalNorm<double> local_length = local_norm(storage_->step, scales.unknowns);
     // Without the product, the linear system counts as solved: J d = G.
     if (settings_.forcing != Forcing::choice_1) {
-      return detail::LinearModel{.squares = norm * norm, .product = norm * norm, .residual_norm = norm};
+      const auto [length] = core::sum_over_ranks(layout_.context(), local_length);
+      return detail::LinearModel{
+          .length = length, .squares = norm * norm, .product = norm * norm, .residual_norm = norm};
     }
     // TODO: GMRES computes the same product to check its solution.
     V& change = storage_->trial;
     ++statistics_.jvp_evaluations;
     Evaluation evaluated = jacobian.apply(storage_->step, change);
-    const core::LocalNorm<double> length = local_norm(change, scale);
-    if (scale != nullptr) {
-      change.set_product(*scale, change);
-      change.set_product(*scale, change);
+    const core::LocalNorm<double> local_change = local_norm(change, scales.residual);
+    if (scales.residual != nullptr) {
+      change.set_product(*scales.residual, change);
+      change.set_product(*scales.residual, change);
     }
-    const auto [change_norm, product, failures] = core::sum_over_ranks(
-        layout_.context(), length,
+    const auto [length, change_norm, product, failures] = core::sum_over_ranks(
+        layout_.context(), local_length, local_change,
         core::LocalSum<double>{{storage_->residual.local_dot(change).numbers[0]}},
         core::local_count(!evaluated));
     if (failures > 0) return core::Failure(agree(std::move(evaluated)).error());
-    return detail::LinearModel{
-        .squares = change_norm * change_norm, .product = product, .residual_norm = norm};
+    return detail::LinearModel{.length = length,
+                               .squares = change_norm * change_norm,
+                               .product = product,
+                               .residual_norm = norm};
   }
 
   /// The largest entry of a step relative to that of the state. It uses `storage_->trial`.

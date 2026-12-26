@@ -24,6 +24,7 @@ struct Equation {
 struct Scales {
   const Vector* unknowns;
   const Vector* residual;
+  double max_step_length;
 };
 struct Counts {
   int step;

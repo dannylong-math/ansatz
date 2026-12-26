@@ -85,12 +85,14 @@ nonlin::NewtonSettings settings_for(const kinsol::Settings& settings) {
                                                                      : Forcing::constant,
           .forcing_constant = settings.forcing_constant,
           .forcing_gamma = settings.forcing_gamma,
-          .forcing_alpha = settings.forcing_alpha};
+          .forcing_alpha = settings.forcing_alpha,
+          .max_step_length = settings.max_step_length};
 }
 
 // What our solver did with one of the stored problems.
 struct Outcome {
   std::vector<nonlin::NonlinearSolveStatistics> states;  // at the guess and after each step
+  nonlin::NonlinearSolveStatistics last;
   std::vector<RecordingGmres::Solve> linear_solves;
   int residual_evaluations = 0;
   bool is_solved = false;
@@ -128,6 +130,7 @@ Outcome solve(const kinsol::Run& run) {
       solver.solve(equation, newton.u, {.unknowns = &unknown_scale, .residual = &residual_scale});
   outcome.is_solved = bool(result);
   if (not result) { outcome.error = result.error().error_code; }
+  outcome.last = solver.last_statistics();
   outcome.linear_solves = gmres.solves;
   outcome.residual_evaluations = equation.residuals;
   return outcome;
@@ -171,9 +174,11 @@ void expect_same_iterations(const Outcome& got, const kinsol::Run& run, std::siz
 
 void expect_same_result(const Outcome& got, const kinsol::Run& run) {
   const double rounding = 1e-13 * run.iterations[0].residual_norm;
-  const auto& last = got.states.back();
+  const auto& last = got.last;
   expect(that % got.linear_solves.size() == run.iterations.size()) << run.name;
-  expect(that % last.step == run.iterations.back().number) << run.name;
+  // The last iteration takes no step if it fails.
+  const kinsol::Iteration& last_iteration = run.iterations.back();
+  expect(that % last.step == last_iteration.number - (last_iteration.step_factor > 0 ? 0 : 1)) << run.name;
   expect(that % last.linear_iterations == run.linear_iterations) << run.name;
   expect(approx(last.residual_norm, run.final_residual_norm, accuracy * run.final_residual_norm + rounding))
       << run.name;
@@ -203,6 +208,19 @@ const suite<"newton solver and KINSOL"> newton_solver_kinsol_suite = [] {
       "linear solves that miss their tolerance are good enough"_test = [] {
     expect_same_run("bratu_short_linear_solves");
     expect_same_run("bratu_restarted_gmres");
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "steps of limited length"_test = [] {
+    expect_same_run("bratu_limited_step");
+    expect_same_run("bratu_five_longest_steps");
+    expect(that % solve(find_run("bratu_five_longest_steps")).error == SolveError::line_search_failed);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "states without a residual"_test = [] {
+    expect_same_run("logarithm_full_newton");
+    // Each trial state is outside of the domain, so no step is taken.
+    expect_same_run("logarithm_far_full_newton");
+    expect(that % solve(find_run("logarithm_far_full_newton")).error == SolveError::line_search_failed);
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "too few iterations"_test = [] {

@@ -325,7 +325,10 @@ public:
     solve_nonlinear_ = [&solver](detail::StepEquation<V>& equation, V& u, const V& weights,
                                  const V& residual_scale, StepStatistics& statistics) {
       auto result =
-          solver.solve(equation, u, {.unknowns = &weights, .residual = &residual_scale});
+          solver.solve(equation, u,
+                       {.unknowns = &weights,
+                        .residual = &residual_scale,
+                        .max_step_length = std::numeric_limits<double>::infinity()});
       const auto& solve = solver.last_statistics();
       statistics.nonlinear_iterations += static_cast<std::size_t>(solve.step);
       statistics.linear_iterations += static_cast<std::size_t>(solve.linear_iterations);
