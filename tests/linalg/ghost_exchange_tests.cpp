@@ -15,7 +15,9 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
+#include <random>
 #include <source_location>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -25,19 +27,37 @@ using namespace boost::ut;
 namespace core = ansatz::core;
 namespace linalg = ansatz::linalg;
 using core::Combine;
+using core::Sharing;
 using Values = std::vector<double>;
 
-constexpr std::array some_ranks_empty{false, true};
+struct Setup {
+  bool some_ranks_empty;
+  Sharing sharing = Sharing::messages;
+  int nodes = 1;
+};
+constexpr std::array setups{
+    Setup{false},
+    Setup{true},
+    Setup{false, Sharing::shared_copy},
+    Setup{true, Sharing::shared_copy},
+    // Ranks 0 and 2 are on one of two nodes, and 1 and 3 on the other.
+    Setup{false, Sharing::shared_copy, 2},
+    Setup{true, Sharing::shared_copy, 2},
+};
+constexpr std::array setups_without_empty_ranks{setups[0], setups[2], setups[4]};
+Ring create_ring(const Setup& setup) {
+  return Ring(setup.some_ranks_empty, setup.sharing, setup.nodes);
+}
 
 // Sets the values of the entries, and those of the ghosts, from their global numbers.
 template <class T, class Owned, class Ghost>
-void fill(const Ring& ring, Ring::Vector<T>& v, const Owned& owned, const Ghost& ghost) {
+void fill(const Ring& ring, std::span<T> values, const Owned& owned, const Ghost& ghost) {
   std::size_t i = 0;
   for (const int entry : ring.owned(ring.rank())) {
-    for (int c = 0; c < Ring::components; ++c) { v.values()[i++] = static_cast<T>(owned(entry, c)); }
+    for (int c = 0; c < Ring::components; ++c) { values[i++] = static_cast<T>(owned(entry, c)); }
   }
   for (const int entry : ring.ghosts(ring.rank())) {
-    for (int c = 0; c < Ring::components; ++c) { v.values()[i++] = static_cast<T>(ghost(entry, c)); }
+    for (int c = 0; c < Ring::components; ++c) { values[i++] = static_cast<T>(ghost(entry, c)); }
   }
 }
 
@@ -45,10 +65,15 @@ template <class T, class Owned, class Ghost>
 void expect_values(const Ring& ring, const Ring::Vector<T>& v, const Owned& owned,
                    const Ghost& ghost,
                    std::source_location where = std::source_location::current()) {
-  auto expected = ring.create_vector<T>();
-  fill(ring, expected, owned, ghost);
-  expect(std::ranges::equal(v.values(), std::as_const(expected).values()), where)
+  std::vector<T> expected(v.values().size());
+  fill(ring, std::span(expected), owned, ghost);
+  expect(std::ranges::equal(v.values(), expected), where)
       << "rank=" << ring.rank();
+}
+
+template <class T, class Owned, class Ghost>
+void fill(const Ring& ring, Ring::Vector<T>& v, const Owned& owned, const Ghost& ghost) {
+  fill(ring, v.values(), owned, ghost);
 }
 
 double number(int entry, int component) { return (10.0 * entry) + component + 0.5; }
@@ -70,8 +95,8 @@ double contributions(const Ring& ring, int entry, int component) {
 
 const suite<"ghost exchange"> ghost_exchange_suite = [] {
   tag("fn:ansatz::linalg::Vector::refresh_ghosts") /
-      "gives ghosts the values of their owners, also through const"_test = [](bool empty) {
-    const Ring ring(empty);
+      "gives ghosts the values of their owners, also through const"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
     const auto check = [&]<class T>(T /*type*/) {
       auto v = ring.create_vector<T>();
       fill(ring, v, number, unset);
@@ -84,11 +109,11 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     };
     check(double{});
     check(float{});
-  } | some_ranks_empty;
+  } | setups;
 
   tag("fn:ansatz::linalg::Vector::combine_ghosts") /
-      "adds what the ranks have in ghosts to the owners"_test = [](bool empty) {
-    const Ring ring(empty);
+      "adds what the ranks have in ghosts to the owners"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
     auto v = ring.create_vector<double>();
     fill(ring, v, number, [&](int, int c) { return contribution(ring.rank(), c); });
     v.combine_ghosts(Combine::add);
@@ -98,11 +123,11 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     expect_values(ring, v, sum, zero);
     v.combine_ghosts(Combine::add);
     expect_values(ring, v, sum, zero);  // nothing is added twice
-  } | some_ranks_empty;
+  } | setups;
 
   tag("fn:ansatz::linalg::Vector::combine_ghosts") /
-      "finds the largest of the values in ghosts and owners"_test = [](bool empty) {
-    const Ring ring(empty);
+      "finds the largest of the values in ghosts and owners"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
     auto v = ring.create_vector<double>();
     // The ghost is larger for even entries only. All values are negative.
     const auto owned = [](int entry, int c) { return -10.0 - entry - c; };
@@ -115,10 +140,10 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
                                                : owned(entry, c);
     };
     expect_values(ring, v, largest, lowest);
-  } | some_ranks_empty;
+  } | setups;
 
-  tag("fn:ansatz::linalg::Vector::combine_ghosts") / "a NaN is the largest value"_test = [] {
-    const Ring ring(false);
+  tag("fn:ansatz::linalg::Vector::combine_ghosts") / "a NaN is the largest value"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
     constexpr double nan = std::numeric_limits<double>::quiet_NaN();
     auto v = ring.create_vector<double>();
     fill(ring, v, number, [](int, int c) { return c == 0 ? nan : 1e6; });
@@ -126,11 +151,11 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     v.combine_ghosts(Combine::max);
     expect(std::isnan(v.values()[0])) << "from the ghost";
     expect(std::isnan(v.values()[1])) << "from the owner";
-  };
+  } | setups_without_empty_ranks;
 
   tag("fn:ansatz::linalg::Vector::start_refresh_ghosts") /
-      "several exchanges can be on their way"_test = [](bool empty) {
-    const Ring ring(empty);
+      "several exchanges can be on their way"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
     auto u = ring.create_vector<double>();
     auto v = ring.create_vector<float>();
     auto w = ring.create_vector<double>();
@@ -149,10 +174,10 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     expect_values(ring, u, number, number);
     expect_values(ring, v, other_number, other_number);
     expect_values(ring, w, [&](int entry, int c) { return contributions(ring, entry, c); }, zero);
-  } | some_ranks_empty;
+  } | setups;
 
-  tag("fn:ansatz::linalg::GhostExchange") / "is finished when it is dropped"_test = [] {
-    const Ring ring(false);
+  tag("fn:ansatz::linalg::GhostExchange") / "is finished when it is dropped"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
     auto u = ring.create_vector<double>();
     auto v = ring.create_vector<double>();
     fill(ring, u, number, unset);
@@ -164,12 +189,46 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     }
     expect_values(ring, u, number, number);
     expect_values(ring, v, [&](int entry, int c) { return contributions(ring, entry, c); }, zero);
-  };
+  } | setups;
+
+  // Each rank waits in an order of its own, with pauses, and changes its values right after that.
+  tag("fn:ansatz::linalg::Vector::start_refresh_ghosts") / tag("slow") /
+      "gives the values at the start, whoever waits first"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
+    std::minstd_rand random(static_cast<unsigned>(ring.rank() + 1));
+    const auto pause = [&] {
+      std::this_thread::sleep_for(std::chrono::microseconds(random() % 100));
+    };
+    auto u = ring.create_vector<double>();
+    auto sum = ring.create_vector<float>();
+    for (int step = 0; step < 50; ++step) {
+      const auto now = [&](int entry, int c) { return number(entry, c) + (1000 * step); };
+      fill(ring, u, now, unset);
+      fill(ring, sum, zero, [&](int, int c) { return contribution(ring.rank(), c); });
+      pause();
+      auto refresh = u.start_refresh_ghosts();
+      pause();
+      auto combine = sum.start_combine_ghosts(Combine::add);
+      pause();
+      const auto finish_refresh = [&] {
+        refresh.wait();
+        expect_values(ring, u, now, now);
+        std::ranges::fill(u.values(), -1.0);
+        pause();
+      };
+      const bool refresh_first = random() % 2 == 0;
+      if (refresh_first) { finish_refresh(); }
+      combine.wait();
+      expect_values(ring, sum, [&](int entry, int c) { return contributions(ring, entry, c); }, zero);
+      std::ranges::fill(sum.values(), -1.0F);
+      if (not refresh_first) { finish_refresh(); }
+    }
+  } | setups;
 
   // Rank 0 owns one entry, and the others have a ghost of it. If the 1 of rank 3 is not added
   // last, it is lost, as 1e16 + 1 = 1e16 in double.
-  tag("fn:ansatz::linalg::Vector::combine_ghosts") / "adds in the order of the ranks"_test = [] {
-    const core::Context context{core::backend::Serial(), core::comm::Mpi()};
+  tag("fn:ansatz::linalg::Vector::combine_ghosts") / "adds in the order of the ranks"_test = [](const Setup& setup) {
+    const core::Context context{core::backend::Serial(), PretendedNodes(setup.nodes)};
     const int rank = context.communication().rank();
     const int size = context.communication().size();
     core::MemoryRegistry registry(context);
@@ -182,7 +241,8 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
       neighbors.push_back({.rank = 0, .send = {}, .receive = {.begin = 0, .end = 1}});
     }
     const linalg::Layout layout(
-        registry.create_layout({.owned = rank == 0 ? 1 : 0, .ghost = rank == 0 ? 0 : 1}),
+        registry.create_layout({.owned = rank == 0 ? 1 : 0, .ghost = rank == 0 ? 0 : 1},
+                               {.sharing = setup.sharing}),
         neighbors);
     auto v = layout.create_vector<double>(core::Lifetime::scratch);
     registry.allocate();
@@ -193,12 +253,12 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
       const Values sums{0.0, 1e16, 0.0, 1.0};
       expect(that % v.values()[0] == (rank == 0 ? sums[static_cast<std::size_t>(size - 1)] : 0.0));
     }
-  };
+  } | setups;
 
   // Otherwise rank 0 would wait for a message that nobody sends.
   tag("fn:ansatz::linalg::Vector::refresh_ghosts") /
       "a neighbor without shared entries may be listed on one side only"_test = [] {
-    const ansatz::core::Context context{Ring::Serial(), Ring::Mpi()};
+    const ansatz::core::Context context{Ring::Serial(), ansatz::core::comm::Mpi()};
     const auto& communication = context.communication();
     ansatz::core::MemoryRegistry registry(context);
     std::vector<ansatz::linalg::GhostNeighbor> neighbors;

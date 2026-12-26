@@ -16,12 +16,15 @@
 #include <ansatz/mesh/cartesian.hpp>
 
 #include "../pass_checks.hpp"
+#include "../pretended_nodes.hpp"
 #include "../recording_communication.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <string>
@@ -59,10 +62,11 @@ class Grid {
   template <class T>
   using Vector = linalg::Vector<T, Serial, C>;
 
-  explicit Grid(const Box& cells)
-      : mesh_(context_.communication(), {.cells = cells}),
-        nodes_(registry_.create_layout(shape(2)), neighbors()),
-        cells_(registry_.create_layout(shape(1)), neighbors()) {
+  explicit Grid(const Box& cells, const core::LayoutOptions& options = {}, C communication = C())
+      : context_(Serial(), std::move(communication)),
+        mesh_(context_.communication(), {.cells = cells}),
+        nodes_(registry_.create_layout(shape(2), options), neighbors()),
+        cells_(registry_.create_layout(shape(1), options), neighbors()) {
     registry_.allocate();
     for (core::LocalIndex cell = 0; cell < mesh_.owned_cells().end; ++cell) {
       for (const int y : {0, 1}) {
@@ -173,8 +177,9 @@ struct Diffusion {
 
 // Two steps of an explicit method, so that the second one reads values that the first one changed.
 template <core::Communication C>
-std::vector<double> diffuse(const Box& cells) {
-  const Grid<C> grid(cells);
+std::vector<double> diffuse(const Box& cells, const core::LayoutOptions& options = {},
+                            C communication = C()) {
+  const Grid<C> grid(cells, options, std::move(communication));
   auto u = grid.on_nodes(wave);
   const auto w = grid.on_nodes(conductivity);  // of the same type as u, but another field
   const auto k = grid.on_cells(conductivity);
@@ -193,6 +198,29 @@ std::vector<double> diffuse(const Box& cells) {
   return grid.collect(u);
 }
 
+// The largest value that a cell gives to each node, where one is not a number.
+template <core::Communication C>
+std::vector<double> find_largest(const Box& cells, const core::LayoutOptions& options = {},
+                                 C communication = C()) {
+  const Grid<C> grid(cells, options, std::move(communication));
+  const auto u = grid.on_nodes([](core::GlobalIndex i) {
+    return i == 24 ? std::numeric_limits<double>::quiet_NaN() : wave(i) - 2;
+  });
+  auto result = grid.on_nodes([](core::GlobalIndex i) { return i % 5 == 0 ? -1.5 : -9.0; });
+  const auto copy = [](const auto& /*batch*/, const auto& in, auto& out) {
+    out.fill(std::get<0>(in)[0]);
+    return EvaluationError::none;
+  };
+  // Two passes, as the second one must not find the results of the first one in the ghosts.
+  for (int pass = 0; pass < 2; ++pass) {
+    expect(static_cast<bool>(core::run_pass(
+        grid.context(), grid.batches(), copy,
+        std::tuple{core::gather_from(u, FirstValue{PerCell()})},
+        core::scatter_into<Combine::max>(result, grid.corners()))));
+  }
+  return grid.collect(result);
+}
+
 const suite<"passes on several ranks"> pass_ranks_suite = [] {
   tag("fn:ansatz::core::run_pass") / "a sum is the same as on one rank"_test = [] {
     constexpr double tolerance = 1e-14;
@@ -206,34 +234,36 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
   };
 
   tag("fn:ansatz::core::run_pass") / "a largest value is the same as on one rank, also NaN"_test = [] {
-    const auto largest = []<core::Communication C>(const Box& cells, const C&) {
-      const Grid<C> grid(cells);
-      const auto u = grid.on_nodes([](core::GlobalIndex i) {
-        return i == 24 ? std::numeric_limits<double>::quiet_NaN() : wave(i) - 2;
-      });
-      auto result = grid.on_nodes([](core::GlobalIndex i) { return i % 5 == 0 ? -1.5 : -9.0; });
-      const auto copy = [](const auto& /*batch*/, const auto& in, auto& out) {
-        out.fill(std::get<0>(in)[0]);
-        return EvaluationError::none;
-      };
-      // Two passes, as the second one must not find the results of the first one in the ghosts.
-      for (int pass = 0; pass < 2; ++pass) {
-        expect(static_cast<bool>(core::run_pass(
-            grid.context(), grid.batches(), copy,
-            std::tuple{core::gather_from(u, FirstValue{PerCell()})},
-            core::scatter_into<Combine::max>(result, grid.corners()))));
-      }
-      return grid.collect(result);
-    };
     for (const Box& cells : {large, tiny}) {
-      const std::vector<double> got = largest(cells, Mpi());
-      const std::vector<double> want = largest(cells, Single());
+      const std::vector<double> got = find_largest<Mpi>(cells);
+      const std::vector<double> want = find_largest<Single>(cells);
       expect(that % std::ranges::count_if(want, [](double v) { return std::isnan(v); }) ==
              (cells == large ? 8 : 0));
       for (std::size_t i = 0; i < want.size(); ++i) {
         expect(got[i] == want[i] or (std::isnan(got[i]) and std::isnan(want[i])))
             << "value" << i << "is" << got[i] << "instead of" << want[i];
       }
+    }
+  };
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::Sharing") /
+      "results do not depend on how ranks share, bit by bit"_test = [] {
+    constexpr core::LayoutOptions shared{.sharing = core::Sharing::shared_copy};
+    const auto expect_same = [](const std::vector<double>& got, const std::vector<double>& want,
+                                int nodes) {
+      const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+      expect(std::ranges::equal(got, want, {}, bits, bits)) << "nodes=" << nodes;
+    };
+    for (const Box& cells : {large, tiny}) {
+      const std::vector<double> diffused = diffuse<Mpi>(cells);
+      const std::vector<double> largest = find_largest<Mpi>(cells);
+      expect_same(diffuse<Mpi>(cells, shared), diffused, 0);
+      for (const int nodes : {1, 2, 4}) {
+        expect_same(diffuse(cells, shared, PretendedNodes(nodes)), diffused, nodes);
+        expect_same(find_largest(cells, shared, PretendedNodes(nodes)), largest, nodes);
+      }
+      // Without MPI, nobody can share, and nothing else changes.
+      expect_same(diffuse<Single>(cells, shared), diffuse<Single>(cells), 0);
     }
   };
 

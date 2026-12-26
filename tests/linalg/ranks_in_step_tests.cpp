@@ -109,7 +109,14 @@ const suite<"ranks in step"> ranks_in_step_suite = [] {
         [&] { u.refresh_ghosts(); },
         [&] { u.combine_ghosts(Combine::add); },
         [&] { (void)u.weighted_max_norm(u); },
-        [] { const Ring other(false); },  // creates a layout with neighbors
+        [&] {
+          core::MemoryRegistry registry(context);
+          const ansatz::linalg::Layout other(registry.create_layout({.owned = 1}), {});
+        },
+        [&] {
+          core::MemoryRegistry registry(context);
+          (void)registry.create_layout({.owned = 1}, {.sharing = core::Sharing::shared_copy});
+        },
     };
     const std::size_t count = steps.size();
     for (std::size_t i = 0; i < count; ++i) {
