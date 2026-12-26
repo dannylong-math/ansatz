@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -215,6 +216,31 @@ const suite<"time stepper"> time_stepper_suite = [] {
            "the time stepper has an explicit residual already"sv);
   };
 
+  tag("fn:ansatz::ode::TimeStepper::add_explicit_residual") / "rejects an empty function"_test = [] {
+    using Vector = linalg::Vector<double>;
+    Setup<double> s;
+    ode::TimeStepper stepper({.end_time = 1, .time_step = 1}, s.layout);
+    const std::function<ode::EvaluationResult(double, const Vector&, Vector&)> empty;
+    ode::EvaluationResult (*const null)(double, const Vector&, Vector&) = nullptr;
+    constexpr auto message = "the explicit residual is an empty function"sv;
+    expect(that % fatal_message([&] { stepper.add_explicit_residual(empty); }) == message);
+    expect(that % fatal_message([&] { stepper.add_explicit_residual(null); }) == message);
+    expect(that % fatal_message([&] { stepper.add_explicit_residual<ode::Overwrite>(null); }) ==
+           message);
+  };
+
+  // They then need no transfer when the size changes.
+  tag("fn:ansatz::ode::TimeStepper::create_storage") / "creates two scratch vectors"_test = [] {
+    Setup<double> s;
+    ode::TimeStepper stepper({.end_time = 1, .time_step = 1}, s.layout);
+    s.registry.connect(stepper);
+    const auto clients = s.registry.report().clients;
+    expect(that % clients.size() == 2U) << fatal;  // the first one stands for u
+    expect(that % clients[1].arrays == 2U);
+    expect(that % clients[1].scratch > 0U);
+    expect(that % clients[1].persistent == 0U);
+  };
+
   tag("fn:ansatz::ode::TimeStepper") / "rejects settings that cannot work"_test = [] {
     constexpr double infinity = std::numeric_limits<double>::infinity();
     Setup<double> s;
@@ -231,6 +257,10 @@ const suite<"time stepper"> time_stepper_suite = [] {
     expect(that % message({.end_time = 1, .time_step = 0}) == bad_step);
     expect(that % message({.end_time = 1, .time_step = -1}) == bad_step);
     expect(that % message({.end_time = 1, .time_step = infinity}) == bad_step);
+    constexpr auto lost_step = "the time step is too small to change the time in double precision"sv;
+    expect(that % message({.start_time = 1e16, .end_time = 1e16 + 2, .time_step = 0.5}) == lost_step);
+    expect(that % message({.start_time = 0, .end_time = 1e16, .time_step = 0.5}) == lost_step);
+    expect(that % message({.start_time = -1e16, .end_time = 0, .time_step = 0.5}) == lost_step);
     expect(that % message({.end_time = 1, .time_step = 1}) == ""sv);
   };
 };

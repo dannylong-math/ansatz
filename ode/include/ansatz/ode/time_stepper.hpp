@@ -104,7 +104,7 @@ public:
   /// @param settings The options.
   /// @param layout Size of the state.
   /// @throws core::FatalError if a time is missing or not finite, if the end is before the start,
-  ///   or if the time step is not positive.
+  ///   or if the time step is not positive or too small to change the time.
   TimeStepper(const TimeStepperSettings& settings, const layout_type& layout)
       : settings_(settings), layout_(layout) {
     if (!std::isfinite(settings.start_time) || !std::isfinite(settings.end_time) ||
@@ -113,6 +113,10 @@ public:
     }
     if (!std::isfinite(settings.time_step) || settings.time_step <= 0) {
       core::fatal("the time step has to be positive and finite");
+    }
+    if (settings.start_time + settings.time_step == settings.start_time ||
+        settings.end_time - settings.time_step == settings.end_time) {
+      core::fatal("the time step is too small to change the time in double precision");
     }
   }
 
@@ -126,11 +130,15 @@ public:
   /// @param residual The function, of which the stepper keeps a copy. Pass `std::ref(residual)` to
   ///   refer to an object that cannot be copied or whose data is read later.
   /// @return This stepper, to add more.
-  /// @throws core::FatalError if there is one already.
+  /// @throws core::FatalError if there is one already, or if the function is an empty
+  ///   `std::function` or a null pointer.
   template <OutputMode Output = Accumulate, ExplicitResidual<V> F>
     requires std::copy_constructible<F>
   TimeStepper& add_explicit_residual(F residual) {
     if (explicit_residual_) core::fatal("the time stepper has an explicit residual already");
+    if constexpr (requires { residual == nullptr; }) {
+      if (residual == nullptr) core::fatal("the explicit residual is an empty function");
+    }
     if constexpr (std::same_as<Output, Accumulate>) {
       explicit_residual_ = [residual = std::move(residual)](double t, const V& u,
                                                             V& u_dot) mutable -> EvaluationResult {
