@@ -1,4 +1,5 @@
 #include <boost/ut.hpp>
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
@@ -86,7 +87,7 @@ const suite<"ghosts"> ghosts_suite = [] {
   };
 
   // A single periodic entry is the ghost on both of its sides.
-  tag("fn:ansatz::linalg::Vector::refresh_ghosts") /
+  tag("fn:ansatz::linalg::Vector::combine_ghosts") /
       "one process exchanges with itself across a periodic border"_test = [] {
     const core::Context context;
     core::MemoryRegistry registry(context);
@@ -99,6 +100,11 @@ const suite<"ghosts"> ghosts_suite = [] {
     v.refresh_ghosts();
     expect(that % v.values()[1] == 5.0);
     expect(that % v.values()[2] == 5.0);
+    v.values()[2] = 20.0;
+    v.combine_ghosts(core::Combine::add);
+    expect(that % v.values()[0] == 30.0);
+    expect(that % v.values()[1] == 0.0);
+    expect(that % v.values()[2] == 0.0);
   };
 
   tag("fn:ansatz::linalg::Vector::refresh_ghosts") /
@@ -111,8 +117,10 @@ const suite<"ghosts"> ghosts_suite = [] {
     auto w = without_ghosts.create_vector<double>(core::Lifetime::scratch);
     registry.allocate();
     expect(throws<core::FatalError>([&] { v.refresh_ghosts(); }));
+    expect(throws<core::FatalError>([&] { v.combine_ghosts(core::Combine::add); }));
     expect(nothrow([&] { w.refresh_ghosts(); }));
     expect(that % count_allocations([&] { w.refresh_ghosts(); }) == 0) << "there is nothing to do";
+    expect(nothrow([&] { w.combine_ghosts(core::Combine::add); }));
   };
 
   tag("fn:ansatz::linalg::Vector::refresh_ghosts") /

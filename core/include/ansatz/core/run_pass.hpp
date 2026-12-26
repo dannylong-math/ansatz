@@ -6,6 +6,7 @@
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/cell_batches.hpp>
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
@@ -30,12 +31,6 @@
 #include <utility>
 
 namespace ansatz::core {
-
-/// How the results of neighboring cells for the same value of a field are combined.
-enum class Combine : std::uint8_t {
-  add, ///< Their sum, added to what the field held before.
-  max, ///< The largest of them and of what the field held before. NaN if any of them is.
-};
 
 /// Where the values of a cell are in a field.
 ///
