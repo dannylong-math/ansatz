@@ -1,6 +1,7 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/linalg/composed_operators.hpp>
+#include <ansatz/linalg/neumann_series.hpp>
 
 #include "ring.hpp"
 #include "ring_operators.hpp"
@@ -69,5 +70,18 @@ const suite<"composed operators on several ranks"> composed_operators_ranks_suit
     expect(that % a.applications == 4) << "the other ranks wait for the messages of each";
     expect(bool(nested.apply(x, y))) << "the ranks are still in step";
   } | std::vector{1, 2, 3, 4};
+
+  tag("fn:ansatz::linalg::NeumannSeries::apply") /
+      "a rank goes on with the series after a failure"_test = [](int failing) {
+    Ring ring(false);
+    RingTransport n(ring, failing);
+    linalg::NeumannSeries series(n, 3, ring.layout());
+    ring.connect(series);
+    const auto x = ring.create_vector<double>();
+    auto y = ring.create_vector<double>();
+    expect(that % bool(series.apply(x, y)) == (ring.rank() + 1 != ring.size()));
+    expect(that % n.applications == 3);
+    expect(bool(series.apply(x, y))) << "the ranks are still in step";
+  } | std::vector{1, 2, 3};
 };
 }  // namespace
