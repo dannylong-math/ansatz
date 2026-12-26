@@ -142,6 +142,7 @@ endfunction()
 ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(guides/core_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(guides/linalg_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(guides/linalg_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(guides/core_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 
 if(ANSATZ_ALPAKA)

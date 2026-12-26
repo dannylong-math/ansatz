@@ -6,7 +6,9 @@
 /// enough, and then works with both kinds.
 #pragma once
 
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
 
 #include <concepts>
@@ -79,10 +81,19 @@ concept Vector =
 ///   no large memory is used by accident. All ranks create the same vectors in the same order.
 /// - It can be moved, which allocates nothing.
 ///
+/// - `x.refresh_ghosts()` gives the ghost entries on every rank the values of their owners.
+/// - `y.combine_ghosts(combine)` adds the values of ghost entries to those of their owners, or
+///   finds the largest, as an `ansatz::core::Combine` says.
+///
+/// `start_refresh_ghosts()` and `start_combine_ghosts(combine)` do the same without waiting.
+/// They return an object whose `wait()` returns once it is done, as does its destructor.
+/// Each vector can only be in one such exchange at a time.
+///
 /// `dot` and the norms are those of the whole vector: every rank calls them, and gets the same
-/// result.
-// TODO: add the exchange of ghost values, reductions that share a message, and those that do not
-// wait for their result.
+/// result. Each needs one message. To get several results with one, give what this rank adds to
+/// them, `x.local_dot(y)`, `x.local_norm()` and `x.local_wrms_norm(w)`, to
+/// `ansatz::core::sum_over_ranks` or `ansatz::core::start_sum_over_ranks`, together with
+/// `layout.context()`.
 // TODO: add products of each entry, or a dot product with weights. Krylov solvers with a scaled
 // residual need one of them, and so do error weights, which depend on the size of each entry.
 template <class V>
@@ -94,6 +105,17 @@ concept DistributedVector =
       {
         layout.template create_vector<typename V::value_type>(Lifetime::scratch)
       } -> std::same_as<V>;
+    } &&
+    requires(V& y, const V& x, const typename V::layout_type& layout, Combine combine) {
+      x.refresh_ghosts();
+      x.start_refresh_ghosts().wait();
+      y.combine_ghosts(combine);
+      y.start_combine_ghosts(combine).wait();
+      {
+        sum_over_ranks(layout.context(), x.local_dot(y), x.local_norm(), x.local_wrms_norm(y))
+      } -> std::same_as<std::tuple<typename V::value_type, typename V::value_type,
+                                   typename V::value_type>>;
+      start_sum_over_ranks(layout.context(), x.local_dot(y)).wait();
     };
 
 /// A vector for use inside a kernel, with a size known at compile time.

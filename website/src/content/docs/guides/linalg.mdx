@@ -78,3 +78,37 @@ all functions and operators. An algorithm that creates vectors of its own asks f
 `ansatz::core::DistributedVector` instead.
 
 A vector type of your own gets the operators from `ansatz::core::VectorOperators`.
+
+## Several ranks
+
+In a run with many processes, each rank owns a part of every vector. `dot` and the norms cover all
+parts, so all ranks call them together and get the same result.
+
+A loop often needs values that belong to another rank. Each rank keeps copies of them in *ghost
+entries*, behind the entries that it owns. The layout has to know where they come from. A
+`ansatz::linalg::GhostNeighbor` says which entries to send to another rank, and which ghost entries
+to receive from it:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="neighbors" />
+
+List each rank once. With two ranks, the next one is also the previous one.
+
+The ghost values are up to date after `refresh_ghosts()`, until the owner changes its values:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="refresh" />
+
+The other direction is `combine_ghosts`. If a loop adds results for entries of other ranks to its
+ghost entries, `r.combine_ghosts(core::Combine::add)` adds them to the values of the owners.
+
+Both have a form that does not wait, so that you can work while the messages travel. See
+`start_refresh_ghosts` of `ansatz::linalg::Vector`.
+
+## Fewer messages
+
+On many ranks, waiting for sums takes much of the time. Every `dot` and every norm sends a message of
+its own, but `ansatz::core::sum_over_ranks` sends one for any number of results. A count of failures
+can travel with them, so that all ranks agree on what to do next:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="shared-sum" />
+
+With `ansatz::core::start_sum_over_ranks`, other work can be done until the results are needed.

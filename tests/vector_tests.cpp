@@ -113,9 +113,10 @@ template <class V>
 struct LayoutOf {
   template <std::same_as<double> T>
   V create_vector(core::Lifetime lifetime) const;
+  const core::Context<>& context() const;
 };
-template <bool copyable>
-struct WithLayout : core::VectorOperators<WithLayout<copyable>>, archetype::NamedFunctions<double> {
+template <bool copyable, class Functions = archetype::DistributedFunctions>
+struct WithLayout : core::VectorOperators<WithLayout<copyable, Functions>>, Functions {
   using value_type = double;
   using layout_type = LayoutOf<WithLayout>;
   using core::VectorOperators<WithLayout>::operator=;
@@ -129,6 +130,8 @@ struct WithLayout : core::VectorOperators<WithLayout<copyable>>, archetype::Name
 static_assert(core::DistributedVector<WithLayout<false>>);
 static_assert(core::Vector<WithLayout<true>>);
 static_assert(not core::DistributedVector<WithLayout<true>>);
+static_assert(core::Vector<WithLayout<false, archetype::NamedFunctions<double>>>);
+static_assert(not core::DistributedVector<WithLayout<false, archetype::NamedFunctions<double>>>);
 
 template <class V>
 void write(V& vector, const std::array<double, 4>& numbers) {
