@@ -43,6 +43,18 @@ target_compile_definitions(ansatz_core INTERFACE
   ANSATZ_GLOBAL_INDEX_BITS=${ANSATZ_GLOBAL_INDEX_BITS}
   ANSATZ_LOCAL_INDEX_BITS=${ANSATZ_LOCAL_INDEX_BITS})
 
+# ansatz::derivatives, which code that calls ansatz/core/derivatives.hpp links to as well.
+#
+# It is separate because it loads the Enzyme plugin, which only works reliably with
+# optimization. Whatever links to ansatz::core alone can be built in any way.
+add_library(ansatz_derivatives INTERFACE)
+add_library(ansatz::derivatives ALIAS ansatz_derivatives)
+target_link_libraries(ansatz_derivatives INTERFACE ansatz::core ClangEnzymeFlags)
+if(CPP_CHECKS STREQUAL "analyze")
+  # clang-tidy takes Enzyme for a plugin of its static analyzer, and warns that it is not.
+  target_compile_options(ansatz_derivatives INTERFACE -Wno-analyzer-incompatible-plugin)
+endif()
+
 # Communication between processes, for <ansatz/core/mpi.hpp>. Nothing else needs MPI.
 option(ANSATZ_MPI "Provide ansatz::core_mpi, which needs MPI 3.0 or newer" OFF)
 if(ANSATZ_MPI)

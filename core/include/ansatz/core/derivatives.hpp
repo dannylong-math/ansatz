@@ -1,0 +1,147 @@
+/// @file
+/// Derivatives of functions that are evaluated at one point.
+///
+/// They are exact, not finite differences. Link to the CMake target `ansatz::derivatives` to use
+/// them, and build with `-O1` or higher. At `-O0` the compiler can crash, and at `-Os` second
+/// derivatives do not compile.
+///
+/// | Function | Result | Use it for |
+/// | --- | --- | --- |
+/// | `jvp(f, x, dx)` | \f$f(x)\f$ and \f$f'(x)\,dx\f$ | One direction, any number of results |
+/// | `gradient(f, x)` | \f$\nabla f(x)\f$ | One result, any number of inputs |
+///
+/// `f` is a lambda or another function object. It takes one number or a small array, and what it
+/// captures is held constant:
+///
+/// ```cpp
+/// // Derivative of the energy by temperature, at constant density.
+/// auto energy = [&](Real T) { return helmholtz(rho, T); };
+/// Real dT = core::gradient(energy, T);
+/// ```
+///
+/// For a second derivative, `f` takes a derivative itself. There, what the inner function
+/// captures does take part in the outer derivative:
+///
+/// ```cpp
+/// auto slope = [&](Real T) { return core::gradient(energy, T); };
+/// Real second = core::jvp(slope, T, Real(1)).derivative;
+/// ```
+///
+/// With `Simd`, each lane is a point of its own.
+///
+/// The compiler has to see the body of every function that `f` calls.
+#pragma once
+
+#include <ansatz/core/enzyme.hpp>
+#include <ansatz/core/simd.hpp>
+
+#include <concepts>
+#include <cstddef>
+#include <tuple>
+#include <type_traits>
+
+namespace ansatz::core {
+
+namespace detail {
+
+template <class T> inline constexpr bool is_simd = false;
+template <class T, int N> inline constexpr bool is_simd<Simd<T, N>> = true;
+
+} // namespace detail
+
+/// A number that kernels calculate with: `float`, `double` or a `Simd` of them.
+template <class T>
+concept Number = std::same_as<T, float> || std::same_as<T, double> || detail::is_simd<T>;
+
+/// A small array of numbers with a size known at compile time, such as `std::array<double, 3>`.
+///
+/// Another class qualifies if it holds nothing but its numbers, names their type `value_type`,
+/// has an `operator[]` and tells its size through `std::tuple_size`.
+template <class T>
+concept NumberArray =
+    Number<typename T::value_type> && std::is_trivially_copyable_v<T> &&
+    std::default_initializable<T> && (std::tuple_size<T>::value > 0) &&
+    sizeof(T) == std::tuple_size<T>::value * sizeof(typename T::value_type) &&
+    requires(T x) {
+      { x[std::size_t{0}] } -> std::same_as<typename T::value_type&>;
+    };
+
+namespace detail {
+
+template <class X> struct NumberIn;
+template <Number X> struct NumberIn<X> {
+  using type = X;
+};
+template <NumberArray X> struct NumberIn<X> {
+  using type = typename X::value_type;
+};
+
+template <class F, class X>
+using ValueAt = std::remove_cvref_t<std::invoke_result_t<const F&, const X&>>;
+
+} // namespace detail
+
+/// What a function at one point takes and returns: a number or a small array of them.
+template <class T>
+concept PointValue = Number<T> || NumberArray<T>;
+
+/// A function that can be differentiated at a point `X`.
+///
+/// It is a lambda or another function object, whose result is made of the same type of number as
+/// `X`. Wrap a plain function in a lambda: a pointer does not tell the compiler which function to
+/// differentiate.
+///
+/// @tparam F Type of the function.
+/// @tparam X Type of its argument.
+template <class F, class X>
+concept PointFunction =
+    PointValue<X> && std::is_class_v<F> && std::invocable<const F&, const X&> &&
+    PointValue<detail::ValueAt<F, X>> &&
+    std::same_as<typename detail::NumberIn<X>::type,
+                 typename detail::NumberIn<detail::ValueAt<F, X>>::type>;
+
+/// Value of a function and its derivative along a direction.
+/// @tparam Y Type of the function's result.
+template <PointValue Y> struct ValueAndDerivative {
+  /// Value \f$f(x)\f$.
+  Y value;
+
+  /// Derivative \f$f'(x)\,dx\f$.
+  Y derivative;
+};
+
+/// Value of `f` and its derivative along the direction `dx`.
+///
+/// It costs a small multiple of evaluating `f`, however many numbers `x` and the result have.
+///
+/// @param f Function of one argument. What it captures is held constant.
+/// @param x Point where to take the derivative.
+/// @param dx Direction. For a plain number, 1 gives the ordinary derivative.
+/// @return Value \f$f(x)\f$ and derivative \f$f'(x)\,dx\f$.
+template <class X, PointFunction<X> F>
+ANSATZ_FUNCTION ValueAndDerivative<detail::ValueAt<F, X>>
+jvp(const F& f, const X& x, const std::type_identity_t<X>& dx) {
+  ValueAndDerivative<detail::ValueAt<F, X>> result{};
+  detail::differentiate_forward(f, x, dx, result.value, result.derivative);
+  return result;
+}
+
+/// Derivatives of one number by each of the inputs.
+///
+/// It costs a small multiple of evaluating `f`, however many inputs there are.
+///
+/// @param f Function that returns one number. What it captures is held constant.
+/// @param x Point where to take the derivatives.
+/// @return Derivative by each number in `x`, in the same type as `x`.
+template <class X, PointFunction<X> F>
+  requires Number<detail::ValueAt<F, X>>
+ANSATZ_FUNCTION X gradient(const F& f, const X& x) {
+  using Y = detail::ValueAt<F, X>;
+  X derivatives{};
+  Y value{};
+  Y seed = 1;
+  detail::differentiate_reverse(f, x, derivatives, value, seed);
+  return derivatives;
+}
+
+} // namespace ansatz::core
