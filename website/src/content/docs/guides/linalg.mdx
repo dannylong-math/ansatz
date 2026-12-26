@@ -134,6 +134,25 @@ ghost entries, `r.combine_ghosts(core::Combine::add)` adds them to the values of
 Both have a form that does not wait, so that you can work while the messages travel. See
 `start_refresh_ghosts` of `ansatz::linalg::Vector`.
 
+## Passes over cells
+
+`ansatz::core::run_pass` does both by itself. It refreshes the ghost values of the vectors that it
+reads, and combines those of the vector that it writes. Kernels and calls are the same as on one
+rank. Here, the cells in a row exchange what they hold with their neighbors, also across the borders
+between ranks:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="pass" />
+
+If a kernel fails on one rank, only that rank knows. The pass has still sent all messages, but if
+that rank then leaves out the next pass, the others wait forever. So do not return early between
+passes. `and_also` runs the next one in any case, and keeps the first failure:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="passes" />
+
+At the end, all ranks have to agree. Here, a count of failures travels in the message of a norm. Only
+if there are any, `ansatz::core::agree_on_failure` sends another one, and every rank gets the same
+error code.
+
 ## Fewer messages
 
 On many ranks, waiting for sums takes much of the time. Every `dot` and every norm sends a message of

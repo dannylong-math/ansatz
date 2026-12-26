@@ -1,4 +1,5 @@
 #include <boost/ut.hpp>
+#include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/cell_batches.hpp>
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/communication.hpp>
@@ -7,7 +8,9 @@
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/mpi.hpp>
+#include <ansatz/core/result.hpp>
 #include <ansatz/core/run_pass.hpp>
+#include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/linalg/ghosts.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/cartesian.hpp>
@@ -23,6 +26,7 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -313,6 +317,39 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       const double want = cells * wave(static_cast<core::GlobalIndex>(2 * node));
       expect(approx(got[2 * node], want, tolerance)) << "node" << node;
     }
+  };
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::agree_on_failure") /
+      "all ranks learn of a failure with the message of a norm"_test = [] {
+    const Grid<RecordingCommunication<Mpi>> grid(tiny);  // some ranks have nothing that can fail
+    auto& log = *grid.context().communication().log;
+    log.reductions.clear();
+    const auto norm_after_two_passes = [&](double first_value) -> core::Result<double, EvaluationError> {
+      const auto u = grid.on_nodes([&](core::GlobalIndex i) { return i == 0 ? first_value : 2.0; });
+      auto out = grid.on_nodes(zero);
+      const auto pass = [&] {
+        return core::run_pass(grid.context(), grid.batches<1>(), CopyPositive(),
+                              std::tuple{core::gather_from(u, FirstValue{PerCell()})},
+                              core::scatter_into<Combine::add>(out, FirstValue{grid.before()}));
+      };
+      auto result = pass().and_also(pass);
+      const auto [norm, failures] =
+          core::sum_over_ranks(grid.context(), out.local_norm(), core::local_count(!result));
+      if (failures == 0) return norm;
+      return core::agree_on_failure(grid.context(), std::move(result)).error();
+    };
+
+    using Sizes = std::vector<std::size_t>;
+    const auto good = norm_after_two_passes(1.5);
+    expect(static_cast<bool>(good)) << fatal;
+    expect(that % good.value() == 5.0);  // 2 x 1.5 and 2 x 2
+    expect(that % log.reductions == Sizes{2});
+
+    log.reductions.clear();
+    const auto bad = norm_after_two_passes(-1);
+    expect(not bad) << fatal;
+    expect(bad.error().error_code == EvaluationError::invalid_state);
+    expect(that % log.reductions == Sizes{2, 1});
   };
 };
 }  // namespace

@@ -364,8 +364,8 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 ///
 /// @warning Only the ranks on which a kernel failed return a failure. The others took part in all
 /// messages and return a success. A rank that then leaves out the next pass lets them wait
-/// forever, so let all ranks agree first. To do so without a message of its own, give
-/// `local_count(!result)` to a sum that is needed anyway, see `sum_over_ranks`.
+/// forever. So do not return early, and do not use `and_then`: `Result::and_also` runs the next
+/// pass also after a failure. At the end, let all ranks agree, see `agree_on_failure`.
 ///
 /// @param context Where to run.
 /// @param batches The cells, as a `CellBatchList` such as `CellBatches`.
