@@ -58,7 +58,7 @@ const suite<"vector"> vector_suite = [] {
   tag("fn:ansatz::linalg::Layout::create_vector") / "registers the vector with its lifetime"_test = [] {
     const core::Context context;
     core::MemoryRegistry registry(context);
-    const linalg::Layout layout(registry.create_layout({.owned = 4}));
+    const linalg::Layout layout(registry.create_layout({.owned = 4}, {.headroom = 0}));
     const auto u = layout.create_vector<double>(Lifetime::persistent);
     {
       const auto work = layout.create_vector<float>(Lifetime::scratch);
@@ -67,13 +67,13 @@ const suite<"vector"> vector_suite = [] {
       expect(that % clients[0].persistent == 32U);
       expect(that % clients[0].scratch == 16U);
     }
-    expect(that % registry.report().bytes() == 32U) << "work is gone";
+    expect(that % registry.report().bytes() == 64U) << "work is gone, u and its spare are left";
   };
 
   tag("fn:ansatz::linalg::Vector") / "a move hands over the memory without allocating"_test = [] {
     const core::Context context{RecordingBackend()};
     core::MemoryRegistry registry(context);
-    const linalg::Layout layout(registry.create_layout({.owned = 2}));
+    const linalg::Layout layout(registry.create_layout({.owned = 2}, {.headroom = 0}));
     auto u = layout.create_vector<double>(Lifetime::persistent);
     auto target = layout.create_vector<double>(Lifetime::persistent);
     registry.allocate();
@@ -85,8 +85,8 @@ const suite<"vector"> vector_suite = [] {
     expect(target.values().data() == memory);
     expect(target.layout() == layout);
     expect(that % copy_of(std::as_const(target).values()) == std::vector{0.0, 3.0});
-    expect(that % context.backend().log->allocated.size() == 2U);
-    expect(that % registry.report().bytes() == 16U) << "the old memory of target is released";
+    expect(that % context.backend().log->allocated.size() == 3U) << "two vectors and a spare";
+    expect(that % registry.report().bytes() == 32U) << "the old memory of target is released";
   };
 
   tag("fn:ansatz::linalg::Vector::operator=") / "copies the owned values only"_test = [] {
@@ -104,7 +104,7 @@ const suite<"vector"> vector_suite = [] {
     const auto& same = v;
     v = same;
     expect(that % copy_of(std::as_const(v).values()) == std::vector{1.0, 2.0, 0.0});
-    expect(that % context.backend().log->allocated.size() == 2U);
+    expect(that % context.backend().log->allocated.size() == 3U) << "two vectors and a spare";
   };
 
   tag("fn:ansatz::linalg::Vector::operator=") / "another layout is caught"_test = [] {

@@ -65,9 +65,10 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
     for (double& value : u.owned_values()) value = 1.0;
     //! [allocate]
     expect(that % to_string(report) ==
-           std::string{"15.3 MiB in total\n"
-                       "  (no client): 3.8 MiB persistent, 0.0 MiB scratch, arrays: 1\n"
-                       "  stepper: 0.0 MiB persistent, 11.4 MiB scratch, arrays: 3"});
+           std::string{"22.9 MiB in total\n"
+                       "  (no client): 4.6 MiB persistent, 0.0 MiB scratch, arrays: 1\n"
+                       "  stepper: 0.0 MiB persistent, 13.7 MiB scratch, arrays: 3\n"
+                       "  spare arrays for changes of size: 4.6 MiB"});
     expect(that % u.values().back() == 1.0);
   };
 
