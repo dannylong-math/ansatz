@@ -60,6 +60,45 @@ struct CircleAndHyperbola {
   Pair setup{};  // the state of the last jvp_setup, which jvp uses
 };
 
+// u^3 = b for each entry.
+struct Cubes {
+  template <class V>
+  Evaluation residual(const V& u, V& out) {
+    for (std::size_t i = 0; i < b.size(); ++i) {
+      const double x = u.owned_values()[i];
+      out.owned_values()[i] = x * x * x - b[i];
+    }
+    return ansatz::core::ok();
+  }
+  template <class V>
+  Evaluation jvp_setup(const V& u) {
+    for (std::size_t i = 0; i < b.size(); ++i) {
+      slope[i] = 3 * u.owned_values()[i] * u.owned_values()[i];
+    }
+    return ansatz::core::ok();
+  }
+  template <class V>
+  Evaluation jvp(const V& /*u*/, const V& v, V& out) {
+    for (std::size_t i = 0; i < b.size(); ++i) { out.owned_values()[i] = slope[i] * v.owned_values()[i]; }
+    return ansatz::core::ok();
+  }
+
+  std::vector<double> b;
+  std::vector<double> slope = std::vector<double>(b.size());
+};
+
+// Also solves the linear systems exactly.
+struct PreconditionedCubes : Cubes {
+  template <class V>
+  Evaluation precondition(const V& r, V& z) {
+    for (std::size_t i = 0; i < b.size(); ++i) { z.owned_values()[i] = r.owned_values()[i] / slope[i]; }
+    ++preconditioned;
+    return ansatz::core::ok();
+  }
+
+  int preconditioned = 0;  // how often it was called
+};
+
 // A state on one rank, a Newton solver for it, and GMRES for its linear systems.
 template <class T = double>
 struct Newton {
