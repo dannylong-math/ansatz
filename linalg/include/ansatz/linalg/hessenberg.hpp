@@ -51,6 +51,11 @@ public:
     return true;
   }
 
+  // The norm of the residual if this column was added.
+  [[nodiscard]] double residual_norm_with(std::span<const double> column) {
+    return std::abs(rotate(column).s * rotated_[size_]);
+  }
+
   // Computes y, with one number for each column.
   // TODO(blas): trsv.
   void solve(std::span<double> y) const {
@@ -69,7 +74,7 @@ private:
   };
 
   // Applies all rotations to a column, and one more that makes its last number 0. The result is
-  // stored behind the last column, and does not count until `size_` grows. Returns the new rotation.
+  // stored behind the last column. Returns the new rotation.
   // TODO(blas): rot and rotg.
   Rotation rotate(std::span<const double> column) {
     assert(size_ + 1 < rows_ && column.size() == size_ + 2);

@@ -36,6 +36,19 @@
 
 namespace ansatz::linalg {
 
+/// How `Gmres` makes a new vector orthogonal to those in its basis.
+///
+/// Both forms use the classical Gram-Schmidt method, and apply it twice to each vector. Once is
+/// not enough, as the rounding errors would grow from one iteration to the next.
+enum class Orthogonalization : std::uint8_t {
+  /// Twice in a row. Each iteration sends two messages.
+  repeated,
+  /// The second time together with the first time for the next vector. Each iteration sends one
+  /// message, and each cycle one more at its end. This saves time on many ranks. It needs one more
+  /// vector, and a little more work for each iteration.
+  delayed,
+};
+
 /// The options of `Gmres`.
 struct GmresSettings {
   /// Most iterations before the method starts again from what it has reached. The memory grows with
@@ -51,6 +64,8 @@ struct GmresSettings {
   /// iterative method itself. It takes one more vector for each iteration before a restart, but the
   /// preconditioner is applied once less in each cycle.
   bool flexible = true;
+  /// How new vectors for the basis are made, which decides how many messages are sent.
+  Orthogonalization orthogonalization = Orthogonalization::repeated;
 };
 
 /// Solves \f$A x = b\f$ with the generalized minimal residual method (GMRES).
@@ -66,7 +81,7 @@ struct GmresSettings {
 /// the preconditioner is always the same linear operator.
 ///
 /// Apart from those of the operator and the preconditioner, each iteration sends two messages,
-/// whatever the number of vectors.
+/// whatever the number of vectors, or only one with `Orthogonalization::delayed`.
 ///
 /// Norms are sums of squares. One below about 1e-162 counts as 0, and one above 1e154 as infinite.
 ///
@@ -91,7 +106,7 @@ public:
   /// @throws core::FatalError if a number of iterations is not positive.
   Gmres(const GmresSettings& settings, const layout_type& layout)
       : settings_(checked(settings)), layout_(layout), least_squares_(settings.restart),
-        numbers_(static_cast<std::size_t>(settings.restart) + 1),
+        numbers_(2 * static_cast<std::size_t>(settings.restart) + 4),
         columns_(static_cast<std::size_t>(settings.restart) *
                  (static_cast<std::size_t>(settings.restart) + 1)) {}
 
@@ -108,7 +123,11 @@ public:
                 .directions = create_directions(),
                 .w = create(),
                 .input = create(),
-                .correction = create()});
+                .correction = create(),
+                .product = nullptr});
+    if (settings_.orthogonalization == Orthogonalization::delayed) {
+      storage_->product = std::make_unique<V>(create());
+    }
   }
 
   /// Solves \f$A x = b\f$ without a preconditioner. All ranks call it together.
@@ -186,6 +205,7 @@ private:
     V w;          ///< The residual at the start of a cycle, then the next vector for the basis.
     V input;      ///< What the preconditioner is applied to.
     V correction; ///< What the operator is applied to. After a cycle, the new solution.
+    std::unique_ptr<V> product; ///< What the operator returns, if `w` is still needed.
   };
 
   /// How far the iterations up to a restart are.
@@ -239,7 +259,9 @@ private:
 
     while (norm > tolerance) {
       // In each cycle, the residual of x is in storage_->w at the start.
-      const auto cycle = run_cycle(problem, norm, tolerance);
+      const auto cycle = settings_.orthogonalization == Orthogonalization::delayed
+                             ? run_delayed_cycle(problem, norm, tolerance)
+                             : run_cycle(problem, norm, tolerance);
       statistics_.residual_norm = norm; // that of x, which has not changed yet
       if (!cycle) return core::Failure(cycle.error());
       V& next = storage_->correction;
@@ -299,6 +321,127 @@ private:
       basis.set(static_cast<int>(k) + 1, 1 / length.value(), w);
     }
     return CycleState::done;
+  }
+
+  /// Does the same as `run_cycle` with one message for each iteration.
+  ///
+  /// The operator is applied to a vector that was made orthogonal once, the candidate. The message
+  /// with the products of the result also carries those for the second time of the candidate. The
+  /// operator is linear, so what the second time changes can be corrected in its result as well.
+  ///
+  /// This is the method DCGS2 of Bielich, Langou, Thomas, Swirydowicz, Yamazaki and Boman,
+  /// "Low-synch Gram-Schmidt with delayed reorthogonalization for Krylov solvers", 2022.
+  ///
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
+  /// @param norm Norm of the residual, which is in `storage_->w`.
+  /// @param tolerance Largest norm of the residual.
+  /// @return How it ended.
+  template <class A, class P>
+  core::Result<CycleState, LinearSolveError>
+  run_delayed_cycle(const Problem<A, P>& problem, double norm, double tolerance) {
+    V& w = storage_->w; // the candidate, with a length of about 1
+    V& product = *storage_->product;
+    Basis& basis = storage_->basis;
+    w.scale(static_cast<typename V::value_type>(1 / norm));
+    least_squares_.start(norm);
+    const int remaining = settings_.max_iterations - statistics_.step;
+    is_cut_short_ = remaining < settings_.restart;
+    const auto columns = static_cast<std::size_t>(std::min(settings_.restart, remaining));
+    bool is_step_open = false; // whether the last column still lacks what the second time finds
+    double product_length = 0; // of the operator applied to the last vector
+
+    for (std::size_t k = 0; k < columns; ++k) {
+      // Products of the first k vectors with w and with the result, then those of these two.
+      Evaluation evaluated = apply(problem, k, std::as_const(w), product);
+      const std::span shares = std::span(numbers_).first(k);
+      basis.local_multi_dot(w, shares);
+      basis.local_multi_dot(product, std::span(numbers_).subspan(k, k));
+      numbers_[2 * k] = w.local_dot(product).numbers[0];
+      numbers_[2 * k + 1] = w.local_norm().numbers[0];
+      numbers_[2 * k + 2] = product.local_norm().numbers[0];
+      if (sum_over_ranks(2 * k + 3, evaluated ? 0 : 1) > 0) return failed(std::move(evaluated));
+      const double product_squares = numbers_[2 * k + 2];
+      if (!std::isfinite(product_squares + numbers_[2 * k + 1])) return not_finite();
+
+      // The second time for the candidate, which becomes vector k.
+      const double length = remaining_length(shares, numbers_[2 * k + 1]);
+      if (is_step_open) {
+        close_step(k - 1, shares, length, product_length);
+        const CycleState state = finish_step(k - 1, tolerance);
+        if (state != CycleState::running) return state;
+      }
+      const std::span products = std::span(numbers_).subspan(k, k + 1);
+      for (std::size_t j = 0; j < k; ++j) products[k] -= shares[j] * products[j];
+      products[k] /= length;
+      const std::span next = column(k);
+      for (std::size_t i = 0; i <= k; ++i) {
+        double sum = products[i];
+        for (std::size_t j = i == 0 ? 0 : i - 1; j < k; ++j) sum -= column(j)[i] * shares[j];
+        next[i] = sum / length;
+      }
+      for (double& share : shares) share = -share;
+      w.add_scaled_basis(shares, basis);
+      basis.set(static_cast<int>(k), 1 / length, w);
+      if (detail::is_preconditioner<P> && settings_.flexible) {
+        V& direction = storage_->correction;
+        direction.add_scaled_basis(shares, *storage_->directions);
+        storage_->directions->set(static_cast<int>(k), 1 / length, direction);
+      }
+
+      // The first time for the result, which becomes the next candidate. Its length follows from
+      // Pythagoras. If little is left, that is too inexact, but any similar number will do.
+      double rest = product_squares;
+      for (double& number : products) {
+        rest -= number * number;
+        number = -number;
+      }
+      product.add_scaled_basis(products, basis);
+      const bool is_little = rest <= rounding * product_squares;
+      const double candidate_length = std::sqrt(is_little ? rounding * product_squares : rest);
+      next[k + 1] = candidate_length / length;
+      product_length = std::sqrt(product_squares) / length;
+      w = static_cast<typename V::value_type>(
+              candidate_length > 0 ? 1 / candidate_length : 0.0) * product;
+      is_step_open = true;
+
+      // At what seems to be the end, the second time does not wait for another result.
+      const bool is_last = k + 1 == columns || is_little ||
+                           least_squares_.residual_norm_with(next) <= tolerance;
+      if (!is_last) continue;
+      const std::span last_shares = std::span(numbers_).first(k + 1);
+      basis.local_multi_dot(w, last_shares);
+      const double squares = sum_over_ranks(k + 1, w.local_norm().numbers[0]);
+      close_step(k, last_shares, remaining_length(last_shares, squares), product_length);
+      is_step_open = false;
+      const CycleState state = finish_step(k, tolerance);
+      if (state != CycleState::running) return state;
+    }
+    return CycleState::done;
+  }
+
+  /// The length of a vector without its shares in the basis.
+  ///
+  /// @param shares Its products with the vectors of the basis.
+  /// @param squares The square of its length.
+  /// @return The length that is left, by Pythagoras.
+  static double remaining_length(std::span<const double> shares, double squares) {
+    for (const double share : shares) squares -= share * share;
+    return std::sqrt(std::max(squares, 0.0));
+  }
+
+  /// Adds to a column what the second time found.
+  ///
+  /// @param k The number of the column. Its last number is what the candidate was divided by.
+  /// @param shares The products of the candidate with the vectors of the basis.
+  /// @param length What is left of the candidate.
+  /// @param product_length Length of what the operator returned for this column.
+  void close_step(std::size_t k, std::span<const double> shares, double length,
+                  double product_length) {
+    const std::span numbers = column(k);
+    const double factor = numbers[k + 1];
+    for (std::size_t j = 0; j <= k; ++j) numbers[j] += factor * shares[j];
+    const double rest = factor * length;
+    numbers[k + 1] = rest <= rounding * product_length ? 0 : rest;
   }
 
   /// Uses a column that is complete.
