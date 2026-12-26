@@ -2,11 +2,14 @@
 #pragma once
 
 #include <ansatz/core/communication.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -34,8 +37,11 @@ class RecordingCommunication {
   }
   template <class R>
   void max(R&& numbers) const {
-    record(numbers);
-    ++log->waited_for;
+    // Only builds with assertions send these.
+    if constexpr (not std::same_as<std::remove_cvref_t<R>, ansatz::core::detail::StepNumbers>) {
+      record(numbers);
+      ++log->waited_for;
+    }
     communication_.max(std::forward<R>(numbers));
   }
   template <class R>
