@@ -3,6 +3,7 @@
 #pragma once
 
 #include <ansatz/core/error.hpp>
+#include <ansatz/nonlin/nonlinear_solver.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -93,6 +94,27 @@ struct NewtonSettings {
   /// How many steps in one solve may be too short by `curvature` because the residual is too large
   /// after each longer one. With more, the solve fails with `SolveError::line_search_failed`.
   int max_short_steps = 10;
+};
+
+/// The times at which KINSOL sets up a preconditioner, as a schedule for
+/// `NewtonSolver::set_refresh_schedule`.
+struct RefreshIfOutdated {
+  int max_age = 10; ///< Largest number of steps with the same preconditioner.
+  /// It is also due after a step whose `NonlinearSolveStatistics::relative_step` is larger.
+  double max_relative_step = 1.5;
+  /// Whether it is due at the start of each solve. Turn it off if the equations of several solves
+  /// are similar, as in the steps of a simulation. `NewtonSolver::refresh_preconditioner` asks for a
+  /// setup when this is no longer so.
+  bool at_start = true;
+
+  /// Whether to set up the preconditioner before the next step.
+  ///
+  /// @param statistics The progress of the solver.
+  /// @return Whether it is due.
+  [[nodiscard]] bool is_due(const NonlinearSolveStatistics& statistics) const {
+    return (at_start && statistics.step == 0) || statistics.preconditioner_age >= max_age ||
+           statistics.relative_step > max_relative_step;
+  }
 };
 
 namespace detail {

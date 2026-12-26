@@ -46,6 +46,24 @@ struct Equation {
 
   const kinsol::Problem& problem;
   int residuals = 0;  // how often it was computed
+  std::vector<double> diagonal{};
+  int setups = 0;  // of the preconditioner
+};
+
+// Divides by the diagonal of the Jacobian at the last setup.
+struct PreconditionedEquation : Equation {
+  Evaluation precondition_setup(const Vector& u) {
+    ++setups;
+    diagonal.resize(u.owned_values().size());
+    problem.jacobian_diagonal(u.owned_values(), diagonal);
+    return core::ok();
+  }
+  Evaluation precondition(const Vector& r, Vector& z) const {
+    for (std::size_t i = 0; i != diagonal.size(); ++i) {
+      z.owned_values()[i] = r.owned_values()[i] / diagonal[i];
+    }
+    return core::ok();
+  }
 };
 
 // GMRES, which notes each solve.
@@ -55,7 +73,7 @@ struct RecordingGmres {
     double tolerance;
     linalg::LinearSolveStatistics statistics;
     bool converged;
-    int residuals_before;  // of the equation
+    int setups;  // of the preconditioner so far
   };
 
   Status solve(auto& a, const Vector& b, Vector& x, double tolerance, const Vector* scale) {
@@ -65,7 +83,7 @@ struct RecordingGmres {
     return record(tolerance, gmres.solve(a, p, b, x, tolerance, scale));
   }
   Status record(double tolerance, Status solved) {
-    solves.push_back({tolerance, gmres.last_statistics(), bool(solved), equation.residuals});
+    solves.push_back({tolerance, gmres.last_statistics(), bool(solved), equation.setups});
     return solved;
   }
   [[nodiscard]] const auto& last_statistics() const { return gmres.last_statistics(); }
@@ -98,6 +116,7 @@ struct Outcome {
   nonlin::NonlinearSolveStatistics last;
   std::vector<RecordingGmres::Solve> linear_solves;
   int residual_evaluations = 0;
+  int setups = 0;
   bool is_solved = false;
   SolveError error{};
 };
@@ -119,7 +138,7 @@ Outcome solve(const kinsol::Run& run, int failing_residual = 0) {
                  .start_from_zero = true});
   nonlin::NewtonSolver solver(settings_for(run.settings), newton.layout);
   newton.registry.connect(solver);
-  Equation equation{.problem = *problem};
+  PreconditionedEquation equation{{.problem = *problem}};
   RecordingGmres gmres{.gmres = newton.gmres, .equation = equation};
   solver.add_linear_solver(gmres);
   Outcome outcome;
@@ -130,15 +149,20 @@ Outcome solve(const kinsol::Run& run, int failing_residual = 0) {
   auto residual_scale = newton.create();
   Newton<>::set(unknown_scale, start.unknown_scale);
   Newton<>::set(residual_scale, start.residual_scale);
-  FailsAt<Equation&> with_failure{
-      .equation = equation, .function = Function::residual, .failing_call = failing_residual};
-  const auto result =
-      solver.solve(with_failure, newton.u, {.unknowns = &unknown_scale, .residual = &residual_scale});
+  const auto solve_equation = [&]<class E>(E& any_equation) {
+    FailsAt<E&> with_failure{
+        .equation = any_equation, .function = Function::residual, .failing_call = failing_residual};
+    return solver.solve(with_failure, newton.u,
+                        {.unknowns = &unknown_scale, .residual = &residual_scale});
+  };
+  const auto result = run.settings.precondition ? solve_equation(equation)
+                                                : solve_equation(static_cast<Equation&>(equation));
   outcome.is_solved = bool(result);
   if (not result) { outcome.error = result.error().error_code; }
   outcome.last = solver.last_statistics();
   outcome.linear_solves = gmres.solves;
   outcome.residual_evaluations = equation.residuals;
+  outcome.setups = equation.setups;
   return outcome;
 }
 
@@ -167,6 +191,8 @@ void expect_same_iterations(const Outcome& got, const kinsol::Run& run, std::siz
     expect(approx(linear.tolerance / before.residual_norm / expected.linear_tolerance, 1.0, forcing_accuracy))
         << where;
     expect(that % linear.statistics.step == expected.linear_iterations) << where;
+    const int setups_before = i == 0 ? 0 : got.linear_solves[i - 1].setups;
+    expect(that % (linear.setups > setups_before) == expected.setup) << where;
     expect(that % linear.converged == expected.linear_converged) << where;
     if (expected.step_factor > 0) {
       expect(that % got.states.size() > number) << where << fatal;
@@ -199,6 +225,7 @@ void expect_same_run(std::string_view name, int saved_residuals = 0) {
   expect_same_iterations(got, run, run.iterations.size());
   expect_same_result(got, run);
   expect(that % got.residual_evaluations == run.residual_evaluations - saved_residuals) << name;
+  expect(that % got.setups == run.preconditioner_setups) << name;
 }
 
 const suite<"newton solver and KINSOL"> newton_solver_kinsol_suite = [] {
@@ -263,6 +290,31 @@ const suite<"newton solver and KINSOL"> newton_solver_kinsol_suite = [] {
     expect(not got.is_solved);
     expect(that % got.error == SolveError::line_search_failed);
     expect_same_iterations(got, run, 6);
+    expect(approx(got.last.residual_norm, run.final_residual_norm, accuracy * run.final_residual_norm));
+    expect(approx(got.last.residual_max, run.final_residual_max, accuracy * run.final_residual_max));
+  };
+
+  tag("fn:ansatz::nonlin::RefreshIfOutdated") / "sets up the preconditioner when KINSOL does"_test = [] {
+    expect_same_run("bratu_preconditioned");      // after 10 iterations
+    expect_same_run("logarithm_preconditioned");  // after large steps
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a stuck search is repeated with a new preconditioner"_test = [] {
+    expect_same_run("freudenstein_roth_retry");
+
+    // The steps get tiny near a singular Jacobian. From the eighth on, their lengths follow from
+    // differences of f that are close to rounding errors, so only the first digits are the same. In
+    // the tenth, f = 30 has to fall by about 1e-14. KINSOL finds no such step, sets up the
+    // preconditioner, and gets stuck again. We find two more steps, shorter than 1e-7, so the
+    // preconditioner is also set up once because of its age. Then we get stuck in the same way.
+    const kinsol::Run& run = find_run("freudenstein_roth_preconditioned");
+    const Outcome got = solve(run);
+    expect(that % got.error == SolveError::line_search_failed);
+    expect_same_iterations(got, run, 7);
+    expect(that % got.linear_solves[8].setups == 1);
+    const std::size_t solves = got.linear_solves.size();
+    expect(that % (got.linear_solves[solves - 1].setups - got.linear_solves[solves - 2].setups) == 1)
+        << "the last iteration is repeated";
     expect(approx(got.last.residual_norm, run.final_residual_norm, accuracy * run.final_residual_norm));
     expect(approx(got.last.residual_max, run.final_residual_max, accuracy * run.final_residual_max));
   };

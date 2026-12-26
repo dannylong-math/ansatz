@@ -624,6 +624,143 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(result.error().message.contains("no density")) << result.error().message;
   };
 
+  tag("fn:ansatz::nonlin::NewtonSolver::set_refresh_schedule") / "decides when to set up the preconditioner"_test = [] {
+    Newton newton({1.0, 1.0});
+    LaggedCubes equation{Cubes{.b = {1, 1e3}}};
+    newton.solver.set_refresh_schedule(core::Always());
+    std::vector<int> ages;
+    newton.solver.add_monitor(
+        [&](const nonlin::NonlinearSolveStatistics& statistics) { ages.push_back(statistics.preconditioner_age); });
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % statistics.step > 3);
+    expect(that % equation.setups == statistics.step);
+    expect(that % statistics.preconditioner_setups == statistics.step);
+    expect(that % statistics.linear_iterations == statistics.step) << "it is the exact inverse";
+    expect(that % ages.back() == 1);
+
+    newton.set(newton.u, {1, 1});
+    equation.setups = 0;
+    newton.solver.set_refresh_schedule(core::EverySteps(3));
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    expect(that % equation.setups == (statistics.step + 2) / 3);
+  };
+
+  tag("fn:ansatz::nonlin::RefreshIfOutdated") / "is due for the first step, and after many or large ones"_test = [] {
+    nonlin::RefreshIfOutdated schedule;
+    expect(schedule.is_due({.step = 0}));
+    expect(not schedule.is_due({.step = 1, .preconditioner_age = 9, .relative_step = 1.5}));
+    expect(schedule.is_due({.step = 1, .preconditioner_age = 10}));
+    expect(schedule.is_due({.step = 1, .relative_step = 1.6}));
+    const nonlin::RefreshIfOutdated other{.max_age = 2, .max_relative_step = 0.5, .at_start = false};
+    expect(not other.is_due({.step = 0, .preconditioner_age = 1}));
+    expect(other.is_due({.step = 0, .preconditioner_age = 2}));
+    expect(other.is_due({.step = 1, .relative_step = 0.6}));
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::refresh_preconditioner") / "is needed if solves do not start with it"_test = [] {
+    Newton newton({9.0});
+    LaggedCubes equation{Cubes{.b = {1e3}}};
+    newton.solver.set_refresh_schedule(nonlin::RefreshIfOutdated{.at_start = false});
+    const auto setups = [&](double guess) {
+      equation.setups = 0;
+      newton.set(newton.u, {guess});
+      expect(bool(newton.solver.solve(equation, newton.u)));
+      expect(that % newton.solver.last_statistics().preconditioner_setups == equation.setups);
+      return equation.setups;
+    };
+    expect(that % setups(9) == 1) << "there is none yet";
+    expect(that % newton.solver.last_statistics().preconditioner_age == newton.solver.last_statistics().step);
+    const int age = newton.solver.last_statistics().preconditioner_age;
+    expect(that % setups(9.9) == 0);
+    expect(that % newton.solver.last_statistics().preconditioner_age ==
+           age + newton.solver.last_statistics().step) << "it goes on with the next solve";
+    newton.solver.refresh_preconditioner();
+    expect(that % setups(9.8) == 1);
+    expect(that % equation.prepared_at == 9.8);
+    expect(that % setups(9.9) == 0) << "only once";
+    newton.solver.after_resize();
+    expect(that % setups(9.8) == 1) << "the registry calls it";
+
+    newton.solver.set_refresh_schedule(core::Always());
+    equation.is_broken = true;
+    newton.set(newton.u, {9});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::evaluation_failed);
+    equation.is_broken = false;
+    newton.solver.set_refresh_schedule(nonlin::RefreshIfOutdated{.at_start = false});
+    expect(that % setups(9) == 1) << "as the last setup failed";
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a failure with an old preconditioner is not the end"_test = [] {
+    // The preconditioner reports a failure unless it was set up at the current state.
+    struct OnlyIfNew : LaggedCubes {
+      using Vector = linalg::Vector<double>;
+      Evaluation precondition(const Vector& r, Vector& z) {
+        LaggedCubes::precondition(r, z).ignore();
+        if (old_slope == slope) { return core::ok(); }
+        return core::recoverable(core::EvaluationError::invalid_state, "too old");
+      }
+    } equation{{Cubes{.b = {1e3}}}};
+    Newton newton({9.0});
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % statistics.step > 1);
+    expect(that % equation.setups == statistics.step);
+    expect(that % statistics.linear_iterations == statistics.step);
+
+    equation.setups = 0;
+    equation.is_broken = true;
+    newton.set(newton.u, {9});
+    const auto result = newton.solver.solve(equation, newton.u);
+    expect_error(result, SolveError::evaluation_failed);
+    expect(result.error().message.contains("no setup")) << result.error().message;
+    equation.is_broken = false;
+    expect(bool(newton.solver.solve(equation, newton.u))) << "the next solve sets it up";
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "an old preconditioner stays if no state has a residual"_test = [] {
+    struct OnlyAtGuess : LaggedCubes {
+      using Vector = linalg::Vector<double>;
+      Evaluation residual(const Vector& u, Vector& out) {
+        if (u.owned_values()[0] == only) { return LaggedCubes::residual(u, out); }
+        return core::recoverable(core::EvaluationError::invalid_state, "outside");
+      }
+      double only = 9;
+    } equation{{Cubes{.b = {1e3}}}};
+    Newton newton({9.0});
+    newton.solver.set_refresh_schedule(nonlin::RefreshIfOutdated{.at_start = false});
+    for (const int setups : {1, 0}) {  // the preconditioner is old in the second solve
+      const auto result = newton.solver.solve(equation, newton.u);
+      expect_error(result, SolveError::line_search_failed);
+      expect(result.error().message.contains("outside")) << result.error().message;
+      expect(that % newton.solver.last_statistics().preconditioner_setups == setups);
+      expect(that % newton.solver.last_statistics().residual_evaluations == 6);
+    }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a tiny step with an old preconditioner is not the end"_test = [] {
+    struct Lagged : NoSolution {
+      using Vector = linalg::Vector<double>;
+      Evaluation precondition_setup(const Vector& /*u*/) {
+        ++setups;
+        return core::ok();
+      }
+      Evaluation precondition(const Vector& r, Vector& z) {
+        z = r;
+        return core::ok();
+      }
+      int setups = 0;
+    } equation;
+    Newton newton({0.0}, {.step_tolerance = 0.5});
+    newton.solver.set_refresh_schedule(nonlin::RefreshIfOutdated{.at_start = false});
+    for (const int steps : {1, 2}) {  // the preconditioner is old in the second solve
+      newton.set(newton.u, {0});
+      expect_error(newton.solver.solve(equation, newton.u), SolveError::step_too_small);
+      expect(that % newton.solver.last_statistics().step == steps);
+      expect(that % equation.setups == steps);
+    }
+  };
+
   tag("fn:ansatz::nonlin::NewtonSolver::add_monitor") / "monitors see every step"_test = [] {
     Newton newton({5.0, 2.0});
     std::vector<nonlin::NonlinearSolveStatistics> seen;
