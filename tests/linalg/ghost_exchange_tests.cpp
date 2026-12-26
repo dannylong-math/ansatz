@@ -212,5 +212,21 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     v.refresh_ghosts();
     expect(that % v.values()[0] == 3.0);
   };
+
+  tag("fn:ansatz::linalg::Vector::reset_ghosts") / "old ghost values count no more"_test = [] {
+    const Ring ring(false);
+    auto v = ring.create_vector<double>();
+    fill(ring, v, number, other_number);
+    v.reset_ghosts(Combine::add);
+    expect_values(ring, v, number, zero);
+    v.combine_ghosts(Combine::add);
+    expect_values(ring, v, number, zero);
+
+    fill(ring, v, number, other_number);
+    v.reset_ghosts(Combine::max);
+    v.combine_ghosts(Combine::max);
+    const auto lowest = [](int, int) { return -std::numeric_limits<double>::infinity(); };
+    expect_values(ring, v, number, lowest);
+  };
 };
 }  // namespace

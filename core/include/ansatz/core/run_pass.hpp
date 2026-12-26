@@ -22,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <source_location>
 #include <span>
 #include <string>
@@ -102,7 +101,7 @@ struct ScatterLoop {
   template <int Lanes>
   [[nodiscard]] static ANSATZ_FUNCTION LocalValues<T, Lanes, Map> neutral() {
     LocalValues<T, Lanes, Map> local;
-    local.fill(combine == Combine::add ? T(0) : -std::numeric_limits<T>::infinity());
+    local.fill(neutral_value<T>(combine));
     return local;
   }
 
