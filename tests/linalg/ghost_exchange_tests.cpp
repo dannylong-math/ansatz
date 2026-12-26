@@ -47,8 +47,11 @@ constexpr std::array setups{
     // Ranks 0 and 2 are on one of two nodes, and 1 and 3 on the other.
     Setup{false, Sharing::shared_copy, 2},
     Setup{true, Sharing::shared_copy, 2},
+    // Passes read these ghost values in place, but anybody else gets copies.
+    Setup{false, Sharing::in_place},
+    Setup{true, Sharing::in_place, 2},
 };
-constexpr std::array setups_without_empty_ranks{setups[0], setups[2], setups[4]};
+constexpr std::array setups_without_empty_ranks{setups[0], setups[2], setups[4], setups[6]};
 Ring create_ring(const Setup& setup) {
   return Ring(setup.some_ranks_empty, setup.sharing, setup.nodes);
 }

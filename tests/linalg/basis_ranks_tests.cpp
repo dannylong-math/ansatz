@@ -73,7 +73,7 @@ const suite<"basis on several ranks"> basis_ranks_suite = [] {
       expect(that % basis[0].values()[place] == 0.0F) << "the others are left alone, i=" << i;
       expect(that % basis[2].values()[place] == 0.0F) << "the others are left alone, i=" << i;
     }
-  } | std::array{core::Sharing::messages, core::Sharing::shared_copy};
+  } | std::array{core::Sharing::messages, core::Sharing::shared_copy, core::Sharing::in_place};
 
   tag("fn:ansatz::linalg::Basis::multi_dot") / "sends one message for any number of vectors"_test =
       [](std::size_t count) {

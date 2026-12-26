@@ -74,8 +74,8 @@ concept Neighbors = std::ranges::forward_range<R> &&
 ///   `static`, because the handler of uncaught errors calls it, which knows no object.
 ///
 /// A communication may also have `node_ranks(which)`, through which ranks on the same computer use
-/// memory together, as `comm::Mpi` does. Without it, `Sharing::shared_copy` means the same as
-/// `Sharing::messages`.
+/// memory together, as `comm::Mpi` does. Without it, all strategies mean the same
+/// as `Sharing::messages`.
 ///
 /// Each function that starts something returns an object whose `wait()` returns once it is done.
 /// Its destructor waits as well. Until then, the caller neither changes nor reads the numbers and

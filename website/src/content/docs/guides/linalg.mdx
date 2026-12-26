@@ -218,11 +218,18 @@ copy ghost values directly from each other's memory. This is a setting of the la
 
 <CppSnippet file="guides/linalg_mpi_tests.cpp" tag="sharing" />
 
-The results are the same, bit by bit, and nothing else in the program changes. Which is faster
-depends on the computer, so try both. Vectors are then in shared memory:
+With `core::Sharing::in_place`, passes over cells do not even copy them. They read each ghost value
+in the memory of its owner, see [passes over cells](#passes-over-cells). `refresh_ghosts()` still
+copies, for loops of your own.
+
+The results are the same, bit by bit, and nothing else in the program changes. Which is fastest
+depends on the computer, so try all. Vectors are then in shared memory:
 
 - Do not change a vector between `start_refresh_ghosts` and `wait()`. Other ranks may still read it,
   and would get the new values. Builds with assertions stop with an error, for every setting.
+- Get `values()` anew after each pass before you change them. With `in_place`, the call waits until
+  the other ranks have read the vector. So do all functions that change it, and in this case ranks
+  wait nowhere else. Builds with assertions find changes that did not wait.
 - There is less of it: on Linux, half of the memory by default, and often only 64 MiB in a
   container. `allocate()` checks this. In Docker, `--shm-size` sets it.
 - Creating and destroying a vector are steps that all ranks take together, in the same order.

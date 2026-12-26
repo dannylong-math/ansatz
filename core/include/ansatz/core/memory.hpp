@@ -68,6 +68,9 @@ enum class Sharing : std::uint8_t {
   messages, ///< They are sent like those between computers. Each rank has memory of its own.
   /// Each rank copies them from the memory of the other one, which all ranks of a computer share.
   shared_copy,
+  /// Passes read them in the memory of the other one, without a copy. A rank that changes a vector
+  /// first waits until the others have read it. Outside of passes, `refresh_ghosts` still copies.
+  in_place,
 };
 
 /// Settings of a layout. They are the same on all ranks.
@@ -311,6 +314,7 @@ struct LayoutState {
   double headroom;
   LocalIndex capacity; // in values, for each of its arrays
   NodeParts parts;
+  bool reads_in_place; // passes read ghost values where their owners have them
   std::tuple<SpareArray<float, B>, SpareArray<double, B>> spares{};
   bool is_transferring = false; // its arrays are being converted, and must not be used
 
@@ -516,6 +520,18 @@ struct NodeAccess {
     return layout.state().parts.node.get();
   }
 
+  // Where they have their values in these arrays.
+  template <Backend B, Communication C>
+  [[nodiscard]] static const NodeParts& parts(const Layout<B, C>& layout) {
+    return layout.state().parts;
+  }
+
+  // Whether passes read ghost values where their owners have them.
+  template <Backend B, Communication C>
+  [[nodiscard]] static bool reads_in_place(const Layout<B, C>& layout) {
+    return layout.state().reads_in_place;
+  }
+
   // The other ranks that read the values of an array where they are.
   template <RealNumber T, Backend B, Communication C>
   [[nodiscard]] static ArrayReaders& readers(const Array<T, B, C>& array) {
@@ -556,8 +572,8 @@ public:
   /// Get them anew for each loop instead of keeping them, as a change of the layout's size
   /// replaces the memory.
   ///
-  /// If other ranks read them in shared memory, it first waits until they have ended. This is why
-  /// values that were kept from before must not be changed then. The `const` form never waits.
+  /// With `Sharing::in_place`, it first waits until no other rank reads them anymore. This is why
+  /// values that were kept from before a pass must not be changed. The `const` form never waits.
   ///
   /// @return The values, all 0 after the allocation.
   /// @pre `MemoryRegistry::allocate` was called, and the array was not moved from.
@@ -759,8 +775,9 @@ public:
     });
     auto parts = detail::divide_among_ranks(std::move(node), capacity, problem);
     if (parts.node != nullptr) fail_together(problem);
+    const bool in_place = parts.node != nullptr && options.sharing == Sharing::in_place;
     return Layout<B, C>(std::make_shared<LayoutState>(this, shape, options.headroom, capacity,
-                                                      std::move(parts)));
+                                                      std::move(parts), in_place));
   }
 
   /// Lets an object create its arrays, which the report then lists under its name.
