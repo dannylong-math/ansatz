@@ -22,11 +22,14 @@
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector.hpp>
+#include <ansatz/nonlin/newton_settings.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <concepts>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -35,24 +38,6 @@
 #include <utility>
 
 namespace ansatz::nonlin {
-
-/// The options of `NewtonSolver`. The defaults of both tolerances are meant for `double`, so set
-/// larger ones for vectors of `float`.
-struct NewtonSettings {
-  /// Largest entry of the scaled residual that counts as solved. The default is the cube root of
-  /// the rounding error of `double`.
-  double residual_tolerance = 6.055454452393343e-06;
-  /// Largest step after which the solver gives up with `SolveError::step_too_small`, unless the
-  /// residual is small. The default is the square of the other one.
-  ///
-  /// It is compared with `NonlinearSolveStatistics::relative_step`, so 1e-10 means that no unknown
-  /// changed by more than that fraction of its size, or of its typical size if it is close to 0.
-  double step_tolerance = 3.666852862501022e-11;
-  int max_iterations = 200; ///< Most steps in one solve.
-  /// How accurately the linear system of each step is solved: the largest norm of its residual, as
-  /// a fraction of the norm of the residual of the equation. Both norms are scaled 2-norms.
-  double forcing_constant = 0.1;
-};
 
 /// What makes the entries of vectors comparable if they have different units.
 ///
@@ -92,7 +77,9 @@ template <class V> struct LinearSystem {
   V& x;
   double tolerance;
   const V* scale;
-  int iterations = 0; // set by the solver
+  // Set by the solver.
+  int iterations = 0;
+  bool has_progress = false; // whether x is better than 0
 };
 
 } // namespace detail
@@ -127,18 +114,9 @@ public:
   ///
   /// @param settings The options.
   /// @param layout Size of the vectors.
-  /// @throws core::FatalError if a tolerance is negative or NaN, if the number of iterations is not
-  ///   positive, or if the forcing constant is not between 0 and 1.
+  /// @throws core::FatalError if an option is outside of the range in its description.
   NewtonSolver(const NewtonSettings& settings, const layout_type& layout)
-      : settings_(settings), layout_(layout) {
-    if (!(settings.residual_tolerance >= 0) || !(settings.step_tolerance >= 0)) {
-      core::fatal("the tolerances of Newton's method have to be 0 or positive");
-    }
-    if (settings.max_iterations < 1) core::fatal("Newton's method needs at least one iteration");
-    if (!(settings.forcing_constant > 0 && settings.forcing_constant < 1)) {
-      core::fatal("the forcing constant of Newton's method has to be between 0 and 1");
-    }
-  }
+      : settings_(detail::checked(settings)), layout_(layout) {}
 
   /// Sets what solves the linear system of each step.
   ///
@@ -156,7 +134,9 @@ public:
                                        system.scale)
                         : solver.solve(system.jacobian, *system.preconditioner, system.b, system.x,
                                        system.tolerance, system.scale);
-      system.iterations = static_cast<int>(solver.last_statistics().step);
+      const auto& statistics = solver.last_statistics();
+      system.iterations = static_cast<int>(statistics.step);
+      system.has_progress = statistics.residual_norm < statistics.initial_residual_norm;
       return std::move(result).transform_error(
           [](auto /*error*/) { return SolveError::linear_solve_failed; });
     };
@@ -216,7 +196,9 @@ public:
     if (auto evaluated = evaluate(equation, u, scales); !evaluated) return evaluated;
     monitors_.notify(statistics_);
 
-    while (!(statistics_.residual_max <= settings_.residual_tolerance)) {
+    double tolerance = settings_.guess_tolerance * settings_.residual_tolerance;
+    while (!(statistics_.residual_max <= tolerance)) {
+      tolerance = settings_.residual_tolerance;
       if (statistics_.step > 0 && statistics_.relative_step <= settings_.step_tolerance) {
         return failure(SolveError::step_too_small, "makes no progress");
       }
@@ -284,7 +266,7 @@ private:
   /// @param equation The equation.
   /// @param u The state, whose residual is in `storage_->residual`.
   /// @param scale Scale of the residual, or null.
-  /// @return Whether it succeeded, the same on all ranks.
+  /// @return Whether there is a step, the same on all ranks.
   template <class E>
   core::Result<void, SolveError> compute_step(E& equation, const V& u, const V* scale) {
     if (auto prepared = agree(equation.jvp_setup(u)); !prepared) return prepared;
@@ -299,26 +281,33 @@ private:
       };
     }
     storage_->step.zero();
+    constexpr double rounding = std::numeric_limits<double>::epsilon();
     detail::LinearSystem<V> system{
         .jacobian = jacobian,
         .preconditioner = preconditioner.function ? &preconditioner : nullptr,
         .b = storage_->residual,
         .x = storage_->step,
-        .tolerance = settings_.forcing_constant * statistics_.residual_norm,
+        .tolerance = std::max((settings_.forcing_constant + rounding) * statistics_.residual_norm,
+                              settings_.min_linear_tolerance * settings_.residual_tolerance),
         .scale = scale};
     core::Result<void, SolveError> solved = solve_linear_(system);
     statistics_.linear_iterations += system.iterations;
     statistics_.jvp_evaluations += jacobian.applications;
-    if (solved) return solved;
-
-    // Only the rank on which the equation failed knows that this was the reason.
-    const auto [failures] = core::sum_over_ranks(
-        layout_.context(), core::local_count(jacobian.has_failed || preconditioner.has_failed));
-    core::Failure<SolveError> failure = std::move(solved).error();
-    failure.message = "the linear system of step " + std::to_string(statistics_.step + 1) +
-                      " of Newton's method was not solved: " + failure.message;
-    if (failures > 0) failure.error_code = SolveError::evaluation_failed;
-    return failure;
+    if (!solved) {
+      // Only the rank on which the equation failed knows that this was the reason.
+      const auto [failures] = core::sum_over_ranks(
+          layout_.context(), core::local_count(jacobian.has_failed || preconditioner.has_failed));
+      const bool is_good_enough =
+          failures == 0 && system.has_progress && !settings_.require_linear_tolerance;
+      if (!is_good_enough) {
+        core::Failure<SolveError> failure = std::move(solved).error();
+        failure.message = "the linear system of step " + std::to_string(statistics_.step + 1) +
+                          " of Newton's method was not solved: " + failure.message;
+        if (failures > 0) failure.error_code = SolveError::evaluation_failed;
+        return failure;
+      }
+    }
+    return core::ok();
   }
 
   /// The largest entry of a step relative to that of the state. It uses `storage_->trial`.
