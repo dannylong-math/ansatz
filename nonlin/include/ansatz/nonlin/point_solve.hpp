@@ -21,7 +21,8 @@ enum class [[nodiscard]] PointSolveError : std::uint8_t {
   none,                ///< No failure. Never to be passed to `recoverable`.
   invalid_bounds,      ///< A bound is infinite or NaN, or the lower one is above the upper one.
   no_sign_change,      ///< The function has the same sign at both bounds.
-  undefined_value,     ///< The function returned NaN.
+  undefined_value,     ///< The function returned NaN, or in `solve_newton` infinity.
+  singular_jacobian,   ///< The Jacobian is singular, or so nearly that the step is infinite.
   too_many_iterations, ///< The solution was not found within the allowed number of iterations.
 };
 
