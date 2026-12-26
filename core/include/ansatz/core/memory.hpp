@@ -281,6 +281,28 @@ struct SpareArray {
   [[nodiscard]] bool is_missing() const noexcept { return users > 0 && !memory.is_allocated(); }
 };
 
+// The other ranks that may still read the values of an array where they are.
+class ArrayReaders {
+public:
+  // Takes over a read that this rank has ended. `check` is called once all others have as well.
+  void add(std::unique_ptr<SharedRead> read, std::function<void()> check) {
+    read_ = std::move(read);
+    check_ = std::move(check);
+  }
+
+  // Returns once this rank can write.
+  void wait() {
+    if (read_ == nullptr) return;
+    read_->wait_for_readers();
+    read_.reset();
+    if (const auto check = std::exchange(check_, nullptr)) check();
+  }
+
+private:
+  std::unique_ptr<SharedRead> read_;
+  std::function<void()> check_;
+};
+
 // What all copies of a layout share.
 template <Backend B, Communication C>
 struct LayoutState {
@@ -358,6 +380,8 @@ public:
   [[nodiscard]] virtual bool is_allocated() const noexcept = 0;
   virtual void allocate(const B& backend) = 0;
   virtual void release() noexcept = 0;
+  // Returns once no other rank reads its values anymore.
+  virtual void wait_for_readers() const = 0;
 
 private:
   std::shared_ptr<LayoutState<B, C>> layout_;
@@ -380,7 +404,7 @@ public:
   // converted one at a time.
   TypedArrayRecord(std::shared_ptr<LayoutState<B, C>> layout, Lifetime lifetime,
                    std::size_t arrays = 1)
-      : ArrayRecord<B, C>(std::move(layout), lifetime), arrays_(arrays) {
+      : ArrayRecord<B, C>(std::move(layout), lifetime), arrays_(arrays), readers_(arrays) {
     assert(arrays == 1 || lifetime == Lifetime::scratch);
     if (lifetime == Lifetime::persistent) ++spare().users;
   }
@@ -390,6 +414,7 @@ public:
     // Not if an exception ends it, as the memory then stays, see SharedMemory.
     const bool is_shared = this->layout().parts.node != nullptr && is_allocated();
     if (is_shared && std::uncaught_exceptions() == 0) {
+      TypedArrayRecord::wait_for_readers();
       this->layout().registry->check_end_in_step(*this);
     }
     if (this->lifetime() == Lifetime::persistent && --spare().users == 0) spare().memory.release();
@@ -403,6 +428,12 @@ public:
     memory_.allocate(backend, this->layout().capacity, this->layout().parts, arrays_);
   }
   void release() noexcept override { memory_.release(); }
+
+  void wait_for_readers() const override {
+    for (ArrayReaders& readers : readers_) readers.wait();
+  }
+  // Those of one of the arrays. They can change although others only see a const record.
+  [[nodiscard]] ArrayReaders& readers(std::size_t array) const { return readers_[array]; }
 
   // Converts the values into the spare array, which then holds the old ones. Allocates nothing,
   // unless an earlier resize failed and left no spare.
@@ -458,6 +489,7 @@ private:
 
   ArrayMemory<T, B> memory_;
   std::size_t arrays_;
+  mutable std::vector<ArrayReaders> readers_; // for each of the arrays
 };
 
 // The values of an array, and those of other ranks on the node, if they share memory. Valid as long
@@ -482,6 +514,12 @@ struct NodeAccess {
   template <Backend B, Communication C>
   [[nodiscard]] static const NodeRanks* node(const Layout<B, C>& layout) {
     return layout.state().parts.node.get();
+  }
+
+  // The other ranks that read the values of an array where they are.
+  template <RealNumber T, Backend B, Communication C>
+  [[nodiscard]] static ArrayReaders& readers(const Array<T, B, C>& array) {
+    return array.record().readers(array.place_);
   }
 
   // Values that can be written although the array is const: ghost values are copies, which may be
@@ -518,9 +556,15 @@ public:
   /// Get them anew for each loop instead of keeping them, as a change of the layout's size
   /// replaces the memory.
   ///
+  /// If other ranks read them in shared memory, it first waits until they have ended. This is why
+  /// values that were kept from before must not be changed then. The `const` form never waits.
+  ///
   /// @return The values, all 0 after the allocation.
   /// @pre `MemoryRegistry::allocate` was called, and the array was not moved from.
-  [[nodiscard]] std::span<T> values() { return {record().data(place_), size()}; }
+  [[nodiscard]] std::span<T> values() {
+    record().readers(place_).wait();
+    return {record().data(place_), size()};
+  }
 
   /// All values, to read only.
   ///
@@ -841,6 +885,10 @@ public:
     assert(!is_transferring_ && "a layout was resized during a transfer");
     LayoutState& state = *layout.state_;
     if (state.parts.node != nullptr) check_in_step();
+    // The old memory of one array can become the new one of another.
+    for (const Record* record : records_) {
+      if (is_over(state, *record)) record->wait_for_readers();
+    }
     const bool is_shared = state.parts.node != nullptr;
     std::string problem;
     const LocalIndex count =
