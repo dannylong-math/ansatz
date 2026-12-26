@@ -155,7 +155,7 @@ endif()
 ansatz_test(agree_on_failure_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(communication_tests.cpp LIBRARIES ansatz::core)
-ansatz_test(conformance_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(conformance_tests.cpp LIBRARIES ansatz::eos ansatz::linalg)
 ansatz_test(cell_batches_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
@@ -174,6 +174,7 @@ ansatz_test(stated_derivatives_enzyme_native_tests.cpp DERIVATIVES
 set_source_files_properties(derivatives_native_tests.cpp ideal_gas_derivatives_native_tests.cpp
                             stated_derivatives_enzyme_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
+ansatz_test(eos/constant_heat_capacity_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/properties_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)
