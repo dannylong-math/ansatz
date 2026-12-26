@@ -156,6 +156,36 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     expect(that % backend.log->copies == 1) << "a backend may not copy memory to itself";
   };
 
+  tag("fn:ansatz::linalg::Vector::copy") / "converts between float and double"_test = [] {
+    const RecordingBackend backend;
+    Vectors<double, RecordingBackend> v({.owned = 3, .ghost = 1}, backend);
+    auto single = v.layout.create_vector<float>(Lifetime::scratch);
+    std::ranges::copy(std::array{0.1, -2.5, 1e300, 7.0}, v.x.values().begin());
+    single = v.x;
+    expect(that % single.values()[0] == 0.1F) << "rounded";
+    expect(that % single.values()[1] == -2.5F);
+    expect(that % single.values()[2] == std::numeric_limits<float>::infinity());
+    expect(that % single.values()[3] == 0.0F) << "ghost values are not copied";
+    expect(that % backend.log->finished_loops == backend.log->loops) << "it was waited for";
+
+    single.values()[2] = 3.0F;
+    v.y.values()[3] = 5.0;
+    v.y.copy(single);
+    expect(that % v.y.values()[0] == double{0.1F});
+    expect(that % v.y.values()[1] == -2.5);
+    expect(that % v.y.values()[2] == 3.0);
+    expect(that % v.y.values()[3] == 5.0) << "ghost values are not changed";
+  };
+
+  tag("fn:ansatz::linalg::Vector::copy") /
+      "another layout is caught, also in another precision"_test = [] {
+    expect_asserts("different layouts", [] {
+      Vectors<double> v({.owned = 2});
+      const linalg::Layout other(v.registry.create_layout({.owned = 2}));
+      v.y = other.create_vector<float>(Lifetime::scratch);
+    });
+  };
+
   tag("fn:ansatz::linalg::Vector::weighted_max_norm") /
       "a NaN is not lost"_test = [](std::size_t i) {
     Vectors<double> v({.owned = 3});
