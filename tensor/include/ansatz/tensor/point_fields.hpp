@@ -92,9 +92,154 @@ concept TargetSet = detail::is_target_set<std::remove_const_t<T>>;
 
 } // namespace eval
 
+namespace detail {
+
+// Parts of a field at one point, in a single array, as `core::PointValue` asks for.
+template <core::Number Real, int Dimension, int Components, auto Parts> class PointNumbers {
+public:
+  using value_type = Real;
+
+  ANSATZ_FUNCTION static constexpr std::size_t size() { return divergence_place + has_divergence; }
+
+  ANSATZ_FUNCTION constexpr Real& operator[](std::size_t i) {
+    assert(i < size());
+    return numbers_[i];
+  }
+  ANSATZ_FUNCTION constexpr const Real& operator[](std::size_t i) const {
+    assert(i < size());
+    return numbers_[i];
+  }
+
+protected:
+  static constexpr auto component_count = static_cast<std::size_t>(Components);
+  static constexpr auto dimension = static_cast<std::size_t>(Dimension);
+  static constexpr std::size_t has_divergence = Parts.contains(eval::divergence) ? 1 : 0;
+
+  // The values come first, then the gradient row by row, then the divergence.
+  static constexpr std::size_t gradient_place = Parts.contains(eval::value) ? component_count : 0;
+  static constexpr std::size_t divergence_place =
+      gradient_place + (Parts.contains(eval::gradient) ? component_count * dimension : 0);
+
+private:
+  std::array<Real, divergence_place + has_divergence> numbers_{};
+};
+
+} // namespace detail
+
+/// What a function at one point works with: the parts of a field that were evaluated there.
+///
+/// It is a copy, so storing a result does not change it. It is also a small array of numbers, a
+/// `core::PointValue`, so `ansatz::core::jvp` can take the derivative of the function by all parts
+/// together.
+///
+/// @tparam Real Type of the numbers.
+/// @tparam Dimension Number of directions.
+/// @tparam Components Number of components of the field.
+/// @tparam Read The parts, an `ansatz::tensor::eval::Targets`.
+template <core::Number Real, int Dimension, int Components, eval::TargetSet auto Read>
+class PointInput : public detail::PointNumbers<Real, Dimension, Components, Read> {
+  using Numbers = detail::PointNumbers<Real, Dimension, Components, Read>; ///< Holds the numbers.
+  using Numbers::component_count;
+  using Numbers::dimension;
+
+public:
+  /// The values of all components.
+  /// @return One number for each component.
+  [[nodiscard]] ANSATZ_FUNCTION constexpr linalg::SmallVector<Real, Components> value() const
+    requires(decltype(Read)::contains(eval::value))
+  {
+    linalg::SmallVector<Real, Components> result;
+    for (std::size_t c = 0; c < component_count; ++c) result[c] = (*this)[c];
+    return result;
+  }
+
+  /// The derivatives of all components by the physical coordinates.
+  /// @return One row for each component and one column for each direction.
+  [[nodiscard]] ANSATZ_FUNCTION constexpr linalg::SmallMatrix<Real, Components, Dimension>
+  gradient() const
+    requires(decltype(Read)::contains(eval::gradient))
+  {
+    linalg::SmallMatrix<Real, Components, Dimension> result;
+    for (std::size_t c = 0; c < component_count; ++c) {
+      for (std::size_t d = 0; d < dimension; ++d) {
+        result[c, d] = (*this)[Numbers::gradient_place + c * dimension + d];
+      }
+    }
+    return result;
+  }
+
+  /// The divergence.
+  /// @return The sum of the diagonal of the gradient.
+  [[nodiscard]] ANSATZ_FUNCTION constexpr Real divergence() const
+    requires(decltype(Read)::contains(eval::divergence))
+  {
+    return (*this)[Numbers::divergence_place];
+  }
+};
+
+/// What a function at one point returns: what the test functions are multiplied with there.
+///
+/// All of it is 0 until it is set, so what a function leaves out adds nothing to the integral. Like
+/// `ansatz::tensor::PointInput`, it is a `core::PointValue`.
+///
+/// @tparam Real Type of the numbers.
+/// @tparam Dimension Number of directions.
+/// @tparam Components Number of components of the field.
+/// @tparam Write The parts of the test functions, an `ansatz::tensor::eval::Targets`.
+template <core::Number Real, int Dimension, int Components, eval::TargetSet auto Write>
+class PointOutput : public detail::PointNumbers<Real, Dimension, Components, Write> {
+  using Numbers = detail::PointNumbers<Real, Dimension, Components, Write>; ///< Holds the numbers.
+  using Numbers::component_count;
+  using Numbers::dimension;
+
+public:
+  /// Sets what the test functions are multiplied with.
+  /// @param source One number for each component.
+  ANSATZ_FUNCTION constexpr void set_source(const linalg::SmallVector<Real, Components>& source)
+    requires(decltype(Write)::contains(eval::value))
+  {
+    for (std::size_t c = 0; c < component_count; ++c) (*this)[c] = source[c];
+  }
+
+  /// Sets what the gradients of the test functions are multiplied with.
+  /// @param flux One row for each component and one column for each direction.
+  ANSATZ_FUNCTION constexpr void
+  set_flux(const linalg::SmallMatrix<Real, Components, Dimension>& flux)
+    requires(decltype(Write)::contains(eval::gradient))
+  {
+    for (std::size_t c = 0; c < component_count; ++c) {
+      for (std::size_t d = 0; d < dimension; ++d) {
+        (*this)[Numbers::gradient_place + c * dimension + d] = flux[c, d];
+      }
+    }
+  }
+
+  /// Sets what the divergence of the test functions is multiplied with.
+  /// @param pressure The number.
+  ANSATZ_FUNCTION constexpr void set_pressure(const Real& pressure)
+    requires(decltype(Write)::contains(eval::divergence))
+  {
+    (*this)[Numbers::divergence_place] = pressure;
+  }
+};
+
 /// Parts of a field at the points of a cell, and what is integrated afterwards.
 ///
-/// An evaluator fills it, and a function that works at one point reads it and stores its results:
+/// An evaluator fills it. A function that works at one point then takes what was evaluated there,
+/// and returns what to integrate:
+///
+/// ```cpp
+/// using Fields = Evaluator::Fields<eval::value + eval::gradient>;
+/// evaluator.for_each_point(fields, [&](const Fields::Input& in) {
+///   Fields::Output out;
+///   out.set_flux(outer(in.value(), velocity) - diffusivity * in.gradient());
+///   out.set_source(source(in.value()));
+///   return out;
+/// });
+/// ```
+///
+/// The other way is to read and store with the number of a point, for example if a function needs
+/// several fields:
 ///
 /// ```cpp
 /// evaluator.for_each_point([&](std::size_t q) {
@@ -105,9 +250,10 @@ concept TargetSet = detail::is_target_set<std::remove_const_t<T>>;
 /// });
 /// ```
 ///
-/// @warning What is stored replaces what was read: `set_source` overwrites `value` at that point,
-/// `set_flux` the gradient and `set_pressure` the divergence. This keeps the memory small. So read
-/// all that a point needs before storing anything there.
+/// @warning In this second way, what is stored replaces what was read: `set_source` overwrites
+/// `value` at that point, `set_flux` the gradient and `set_pressure` the divergence. This keeps the
+/// memory small. So read all that a point needs before storing anything there, and store something
+/// for each part that is integrated.
 ///
 /// It is large for many points and components, for example 80 kB for 5 components at 512 points in
 /// `double`. It can be part of the scratch memory of a kernel, see `ansatz::core::KernelScratch`.
@@ -127,6 +273,31 @@ public:
   static constexpr auto read_targets = Read;    ///< What can be read.
   static constexpr auto write_targets = Write;  ///< What can be stored.
   static constexpr auto targets = Read + Write; ///< What can be read or stored.
+
+  /// All that can be read at one point.
+  using Input = PointInput<Real, Dimension, Components, Read>;
+
+  /// All that can be stored at one point.
+  using Output = PointOutput<Real, Dimension, Components, Write>;
+
+  /// Copies all that can be read at a point.
+  /// @param q Number of the point.
+  /// @return The copy.
+  [[nodiscard]] ANSATZ_FUNCTION constexpr Input read(std::size_t q) const {
+    assert(q < point_count);
+    Input in;
+    copy_point<Read>(*this, q, [&](std::size_t i, const Real& stored) { in[i] = stored; });
+    return in;
+  }
+
+  /// Stores all that is integrated at a point, also the parts that are 0.
+  /// @param q Number of the point.
+  /// @param out What to store.
+  /// @post What could be read at the point is overwritten, if it shares memory with this.
+  ANSATZ_FUNCTION constexpr void store(std::size_t q, const Output& out) {
+    assert(q < point_count);
+    copy_point<Write>(*this, q, [&](std::size_t i, Real& stored) { stored = out[i]; });
+  }
 
   /// The values of all components.
   /// @param q Number of the point.
@@ -248,6 +419,27 @@ private:
   static constexpr auto point_count = static_cast<std::size_t>(Points);         ///< `Points`.
   static constexpr auto component_count = static_cast<std::size_t>(Components); ///< `Components`.
   static constexpr auto dimension = static_cast<std::size_t>(Dimension);        ///< `Dimension`.
+
+  /// Goes through the numbers of a point, in the order of `PointInput` and `PointOutput`.
+  /// @tparam Parts The parts to go through.
+  /// @param self The fields.
+  /// @param q Number of the point.
+  /// @param copy Called with the place in that order, and the number.
+  template <auto Parts, class Self, class Copy>
+  ANSATZ_FUNCTION static constexpr void copy_point(Self& self, std::size_t q, const Copy& copy) {
+    std::size_t i = 0;
+    if constexpr (Parts.contains(eval::value)) {
+      for (std::size_t c = 0; c < component_count; ++c) {
+        copy(i++, self.values_[c * point_count + q]);
+      }
+    }
+    if constexpr (Parts.contains(eval::gradient)) {
+      for (std::size_t k = 0; k < component_count * dimension; ++k) {
+        copy(i++, self.derivatives_[k * point_count + q]);
+      }
+    }
+    if constexpr (Parts.contains(eval::divergence)) copy(i, self.divergences_[q]);
+  }
 
   /// Where the derivatives of one component along one direction start.
   /// @param c The component.
