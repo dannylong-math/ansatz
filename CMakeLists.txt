@@ -38,12 +38,13 @@ endif()
 add_subdirectory(core)
 add_subdirectory(linalg)
 add_subdirectory(mesh)
+add_subdirectory(phys)
 
 # Everything together, with derivatives.
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
 target_link_libraries(ansatz INTERFACE
-  ansatz::core ansatz::derivatives ansatz::linalg ansatz::mesh)
+  ansatz::core ansatz::derivatives ansatz::linalg ansatz::mesh ansatz::phys)
 
 if(PROJECT_IS_TOP_LEVEL)
   enable_testing()
