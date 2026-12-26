@@ -1,0 +1,67 @@
+/// @file
+/// The functions that an application gives to a time stepper.
+///
+/// They all follow the same rules:
+///
+/// - Inputs come first and are `const`, outputs come last.
+/// - Data beyond the arguments belongs to the function object, for example in the captures of a
+///   lambda.
+/// - They return an `ansatz::ode::EvaluationResult`: `ansatz::core::ok()`, or
+///   `ansatz::core::recoverable(...)` if they could not compute the output. For a problem that no
+///   smaller step can solve, they call `ansatz::core::fatal`.
+///
+/// All ranks call them together. A failure on one rank is not known to the others until the stepper
+/// tells them, so a function that communicates must do all of its communication also after a
+/// failure, and then return the first one. Otherwise the other ranks wait forever.
+/// `ansatz::core::Result::and_also` joins two steps in this way.
+#pragma once
+
+#include <ansatz/core/error.hpp>
+#include <ansatz/core/result.hpp>
+#include <ansatz/core/vector.hpp>
+
+#include <concepts>
+
+namespace ansatz::ode {
+
+/// What a function given to a time stepper returns.
+using EvaluationResult = core::Result<void, core::EvaluationError>;
+
+/// Computes the time derivative of the state: \f$\dot u = R(t, u)\f$.
+///
+/// For a time `t` and vectors `u` and `u_dot`, `residual(t, u, u_dot)` reads `u` and writes
+/// `u_dot`. If it needs ghost values of `u`, it refreshes them itself, which works for a `const`
+/// vector.
+///
+/// ```cpp
+/// // u' = -k u
+/// const auto decay = [k](double, const Vector& u, Vector& u_dot) -> ode::EvaluationResult {
+///   u_dot += -k * u; // u_dot is 0 before the call, see ode::Accumulate
+///   return core::ok();
+/// };
+/// ```
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept ExplicitResidual =
+    core::DistributedVector<V> && requires(F& residual, Time t, const V& u, V& u_dot) {
+      { residual(t, u, u_dot) } -> std::same_as<EvaluationResult>;
+    };
+
+/// Says that a function adds to its output, which is therefore set to 0 before each call.
+///
+/// This holds for the entries that a rank owns. Ghost entries are left as they are.
+struct Accumulate {};
+
+/// Says that a function sets every entry of its output, which saves setting it to 0 before.
+///
+/// The output holds arbitrary numbers before the call.
+struct Overwrite {};
+
+/// What a function does with its output: `Accumulate` or `Overwrite`.
+template <class T>
+concept OutputMode = std::same_as<T, Accumulate> || std::same_as<T, Overwrite>;
+
+} // namespace ansatz::ode
