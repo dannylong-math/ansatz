@@ -2,6 +2,7 @@
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/gmres.hpp>
 
 #include "../allocation_counter.hpp"
@@ -12,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <source_location>
 #include <tuple>
@@ -568,6 +570,32 @@ const suite<"gmres"> gmres_suite = [] {
     expect(that % statistics[0].operator_applications == statistics[1].operator_applications);
     for (std::size_t i = 0; i < 50; ++i) { expect(approx(solutions[0][i], solutions[1][i], 1e-12)); }
   };
+
+  tag("fn:ansatz::linalg::Gmres::add_monitor") / "monitors see every step"_test =
+      [](Orthogonalization orthogonalization) {
+    System system(50);
+    linalg::Gmres solver({.restart = 7, .orthogonalization = orthogonalization}, system.layout);
+    system.connect(solver);
+    std::vector<int> steps;
+    std::vector<double> residuals;
+    int calls = 0;
+    solver
+        .add_monitor([&](const linalg::LinearSolveStatistics& statistics) {
+          steps.push_back(statistics.step);
+          residuals.push_back(statistics.residual_norm);
+        })
+        .add_monitor([&](const linalg::LinearSolveStatistics&) { ++calls; }, core::EverySteps(10));
+    std::ranges::fill(system.b.values(), 1.0);
+    Matrix a = transport(50);
+    expect(bool(solver.solve(a, system.b, system.x, 1e-10)));
+    const auto& statistics = solver.last_statistics();
+    expect(that % steps.size() == static_cast<std::size_t>(statistics.step) + 1) << fatal;
+    for (std::size_t i = 0; i < steps.size(); ++i) { expect(that % steps[i] == static_cast<int>(i)); }
+    expect(that % calls == statistics.step / 10 + 1);
+    expect(approx(residuals.front(), std::sqrt(50.0), 1e-13)) << "the first one is that of the guess";
+    expect(std::ranges::is_sorted(residuals, std::greater<>())) << "GMRES never gets worse";
+    expect(approx(residuals.back(), statistics.residual_norm, 1e-14)) << "it was right";
+  } | methods;
 
   tag("fn:ansatz::linalg::Gmres") / "vectors of float"_test = [] {
     System<float> system(20);
