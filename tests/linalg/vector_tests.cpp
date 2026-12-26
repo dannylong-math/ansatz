@@ -107,6 +107,23 @@ const suite<"vector"> vector_suite = [] {
     expect(that % context.backend().log->allocated.size() == 3U) << "two vectors and a spare";
   };
 
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "vectors follow the size of their layout"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 2, .ghost = 1}));
+    auto u = layout.create_vector<double>(Lifetime::persistent);
+    auto v = layout.create_vector<double>(Lifetime::scratch);
+    registry.allocate();
+    std::ranges::copy(std::vector{1.0, 2.0, 3.0}, u.values().begin());
+    registry.resize(layout, {.owned = 7, .ghost = 2}, []<class T>(std::span<const T> from, std::span<T> to) {
+      std::ranges::copy(from, to.begin());
+    });
+    expect(that % copy_of(std::as_const(u).values()) == std::vector{1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+    expect(that % u.owned_values().size() == 7U);
+    v = u;
+    expect(that % copy_of(std::as_const(v).values()) == copy_of(std::as_const(u).values()));
+  };
+
   tag("fn:ansatz::linalg::Vector::operator=") / "another layout is caught"_test = [] {
     expect_asserts("different layouts", [] {
       const core::Context context;

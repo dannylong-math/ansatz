@@ -23,6 +23,7 @@ struct RecordingBackend {
     int finished_loops = 0;                                            // how many were waited for
     int copies = 0;                                                    // how many were started
     int finished_copies = 0;                                           // how many were waited for
+    bool released_in_use = false;                                      // while loops may still run
     std::optional<std::size_t> available;                              // in bytes, if known
   };
   std::shared_ptr<Log> log = std::make_shared<Log>();
@@ -36,6 +37,7 @@ struct RecordingBackend {
     std::size_t bytes = 0;
     void operator()(T* numbers) const {
       log->live -= bytes;
+      if (log->finished_loops != log->loops) { log->released_in_use = true; }
       ansatz::core::backend::Serial::Free<T>()(numbers);
     }
   };

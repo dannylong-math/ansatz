@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -181,14 +183,71 @@ const suite<"resize"> resize_suite = [] {
     expect(that % log.allocated.size() == allocations);
   };
 
-  tag("fn:ansatz::core::MemoryRegistry::resize") / "more than the room to grow is an error"_test = [] {
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "beyond it, arrays get memory with new room to grow"_test = [] {
     const core::Context context{RecordingBackend()};
     Registry registry(context);
     const core::Layout layout = registry.create_layout({.owned = 10});
-    const auto u = layout.create_array<double>(Lifetime::persistent);
+    auto u = layout.create_array<double>(Lifetime::persistent);
+    auto old = layout.create_array<float>(Lifetime::persistent);
+    auto work = layout.create_array<double>(Lifetime::scratch);
     registry.allocate();
-    expect(throws<core::FatalError>([&] { registry.resize(layout, {.owned = 13}, keep_first); }));
-    expect(that % u.values().size() == 10U);
+    number(u, 0);
+    number(old, 100);
+    number(work, 5);
+
+    registry.resize(layout, {.owned = 13}, keep_first);
+    expect(that % copy_of(u) == std::vector<double>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1});
+    expect(that % copy_of(old) == std::vector<float>{100, 101, 102, 103, 104, 105, 106, 107, 108, 109, -1, -1, -1});
+    expect(that % copy_of(work) == std::vector<double>(13, 0.0)) << "scratch arrays lose their contents";
+    const auto& log = *context.backend().log;
+    expect(that % log.live == 16U * (8 + 4 + 8 + 8 + 4)) << "13 numbers and room for 3 more, with spares";
+    expect(that % registry.report().bytes() == log.live);
+
+    const std::size_t allocations = log.allocated.size();
+    registry.resize(layout, {.owned = 16}, keep_first);
+    expect(that % log.allocated.size() == allocations) << "the new room is used";
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "never needs more memory at once than afterwards"_test = [] {
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 100}, {.headroom = 0});
+    std::vector<Array> arrays;
+    arrays.reserve(8);
+    for (int i = 0; i < 8; ++i) {
+      arrays.push_back(layout.create_array<double>(i < 5 ? Lifetime::persistent : Lifetime::scratch));
+    }
+    registry.allocate();
+    const auto& log = *context.backend().log;
+    expect(that % log.peak == 7200U) << "8 arrays and a spare";
+    registry.resize(layout, {.owned = 101}, keep_first);
+    expect(that % log.live == 7272U);
+    expect(that % log.peak == 7272U) << "a second set of arrays would need twice as much";
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "too little memory is noticed before anything changes"_test = [] {
+    const core::Context context{RecordingBackend()};
+    auto& log = *context.backend().log;
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 2}, {.headroom = 0});
+    auto u = layout.create_array<double>(Lifetime::persistent);
+    auto work = layout.create_array<double>(Lifetime::scratch);
+    registry.allocate();
+    number(u, 1);
+    number(work, 5);
+    log.available = 23;
+    try {
+      registry.resize(layout, {.owned = 3}, keep_first);
+      expect(false) << "nothing was thrown";
+    } catch (const core::FatalError& error) {
+      expect(error.message().starts_with("not enough memory: 24 bytes needed, 23 available.")) << error.what();
+    }
+    expect(that % layout.shape().owned == 2);
+    expect(that % copy_of(u) == std::vector<double>{1, 2});
+    expect(that % copy_of(work) == std::vector<double>{5, 6});
+    log.available = 24;
+    registry.resize(layout, {.owned = 3}, keep_first);
+    expect(that % copy_of(u) == std::vector<double>{1, 2, -1});
   };
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "a size without a local index changes nothing"_test = [] {
@@ -204,7 +263,8 @@ const suite<"resize"> resize_suite = [] {
   };
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "a transfer sees owned values, and zeros to write to"_test = [] {
-    for (const LocalIndex owned : {2, 4}) {
+    // The first size is within the room to grow, the second is not.
+    for (const LocalIndex owned : {4, 50}) {
       const core::Context context{RecordingBackend()};
       Registry registry(context);
       const core::Layout layout = registry.create_layout({.owned = 3, .ghost = 2, .components = 2}, {.headroom = 0.5});
@@ -249,15 +309,18 @@ const suite<"resize"> resize_suite = [] {
     const core::Layout b = registry.create_layout({.owned = 2});
     auto u = a.create_array<double>(Lifetime::persistent);
     auto v = b.create_array<double>(Lifetime::persistent);
+    auto work = b.create_array<double>(Lifetime::scratch);
     registry.allocate();
     number(u, 1);
     number(v, 3);
+    number(work, 5);
     const double* const memory = v.values().data();
-    for (const LocalIndex owned : {1, 2}) {
+    for (const LocalIndex owned : {1, 20}) {
       registry.resize(a, {.owned = owned}, keep_first);
       expect(that % u.values().size() == static_cast<std::size_t>(owned));
       expect(that % copy_of(v) == std::vector<double>{3, 4});
       expect(v.values().data() == memory);
+      expect(that % copy_of(work) == std::vector<double>{5, 6});
     }
   };
 
@@ -273,6 +336,167 @@ const suite<"resize"> resize_suite = [] {
     registry.allocate();
     expect(that % context.backend().log->allocated == Sizes{96, 96}) << "no memory for the first size";
     expect(that % copy_of(u) == std::vector<double>(10, 0.0));
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "follows arrays that come and go, over random sizes"_test = [] {
+    const core::Context context{RecordingBackend()};
+    const auto& log = *context.backend().log;
+    auto random = [state = std::uint32_t{10}]() mutable {  // the same numbers in each run
+      state = state * 1664525 + 1013904223;
+      return state >> 16;
+    };
+    Registry registry(context);
+    LocalIndex owned = 20;
+    const core::Layout layout = registry.create_layout({.owned = owned, .ghost = 2});
+    registry.allocate();
+    std::vector<Array> arrays;
+    std::vector<std::vector<double>> expected;  // the owned values of each
+    std::size_t capacity = 27;                  // 22 values and 20% more
+    for (int step = 0; step < 300; ++step) {
+      const auto choice = random() % 6;
+      if (choice == 0) {
+        auto& array = arrays.emplace_back(layout.create_array<double>(Lifetime::persistent));
+        auto& values = expected.emplace_back(static_cast<std::size_t>(owned));
+        for (std::size_t i = 0; i < values.size(); ++i) { values[i] = array.values()[i] = random() % 1000; }
+      } else if (choice == 1 and not arrays.empty()) {
+        const auto index = static_cast<std::ptrdiff_t>(random() % arrays.size());
+        arrays.erase(arrays.begin() + index);
+        expected.erase(expected.begin() + index);
+      } else {
+        owned = std::max(0, static_cast<int>(owned) + static_cast<int>(random() % 11) - 5);
+        const auto count = static_cast<std::size_t>(owned) + 2;
+        const std::size_t allocations = log.allocated.size();
+        registry.resize(layout, {.owned = owned, .ghost = 2}, keep_first);
+        if (count <= capacity) { expect(that % log.allocated.size() == allocations); }
+        if (count > capacity or arrays.empty()) { capacity = count + (count + 4) / 5; }
+        for (auto& values : expected) { values.resize(static_cast<std::size_t>(owned), -1.0); }
+      }
+      for (std::size_t i = 0; i < arrays.size(); ++i) {
+        const auto values = std::as_const(arrays[i]).values().first(static_cast<std::size_t>(owned));
+        expect(that % std::vector(values.begin(), values.end()) == expected[i]) << "step=" << step;
+      }
+      const std::size_t bytes = arrays.empty() ? 0 : (arrays.size() + 1) * capacity * 8;
+      expect(that % log.live == bytes) << "step=" << step;
+      expect(that % registry.report().bytes() == bytes) << "step=" << step;
+    }
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "waits for loops before memory is released"_test = [] {
+    const core::Context context{RecordingBackend()};
+    const auto& log = *context.backend().log;
+    const auto start_loop = [&](auto values) {
+      context.backend().for_each({0, static_cast<LocalIndex>(values.size())},
+                                 [values](LocalIndex i) { values[static_cast<std::size_t>(i)] = 1; });
+    };
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 2});
+    auto u = layout.create_array<double>(Lifetime::persistent);
+    registry.allocate();
+    start_loop(u.values());
+    registry.resize(layout, {.owned = 10}, [&](auto, auto to) { start_loop(to); });
+    expect(not log.released_in_use);
+    expect(that % log.finished_loops == log.loops);
+    const auto fail = [&](auto, auto to) {
+      start_loop(to);
+      throw std::runtime_error("no transfer");
+    };
+    expect(throws<std::runtime_error>([&] { registry.resize(layout, {.owned = 100}, fail); }));
+    expect(not log.released_in_use);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "after a failed transfer the old size remains"_test = [] {
+    for (const LocalIndex owned : {1, 100}) {
+      const core::Context context{RecordingBackend()};
+      Registry registry(context);
+      const core::Layout layout = registry.create_layout({.owned = 3});
+      std::vector<Array> arrays;
+      arrays.reserve(3);
+      for (int i = 0; i < 3; ++i) { arrays.push_back(layout.create_array<double>(Lifetime::persistent)); }
+      auto work = layout.create_array<double>(Lifetime::scratch);
+      registry.allocate();
+      int calls = 0;
+      const auto fail = [&](auto from, auto to) {
+        if (++calls == 2) { core::fatal("no transfer"); }
+        keep_first(from, to);
+      };
+      expect(throws<core::FatalError>([&] { registry.resize(layout, {.owned = owned}, fail); }));
+      expect(that % layout.shape().owned == 3);
+      registry.allocate();  // gives memory to those that lost it
+      for (auto& array : arrays) { number(array, 1); }
+      number(work, 1);
+      registry.resize(layout, {.owned = 4}, keep_first);
+      for (const auto& array : arrays) { expect(that % copy_of(array) == std::vector<double>{1, 2, 3, -1}); }
+      arrays.clear();
+      expect(that % context.backend().log->live == registry.report().bytes()) << "nothing is lost";
+    }
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "old values survive if memory runs out"_test = [] {
+    const core::Context context{RecordingBackend()};
+    auto& log = *context.backend().log;
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 2});
+    auto u = layout.create_array<double>(Lifetime::persistent);
+    const auto work = layout.create_array<double>(Lifetime::scratch);
+    registry.allocate();
+    number(u, 1);
+    log.limit = 50;
+    expect(throws<core::FatalError>([&] { registry.resize(layout, {.owned = 10}, keep_first); }));
+    expect(that % copy_of(u) == std::vector<double>{1, 2});
+    log.limit = 96;
+    registry.resize(layout, {.owned = 10}, keep_first);
+    expect(that % copy_of(u) == std::vector<double>{1, 2, -1, -1, -1, -1, -1, -1, -1, -1});
+    expect(that % copy_of(work) == std::vector<double>(10, 0.0));
+    expect(that % log.live == 288U);
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "works after an allocation that failed half way"_test = [] {
+    const core::Context context{RecordingBackend()};
+    auto& log = *context.backend().log;
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 2}, {.headroom = 0.5});
+    auto single = layout.create_array<float>(Lifetime::persistent);
+    const auto u = layout.create_array<double>(Lifetime::persistent);
+    log.limit = 12;  // enough for three floats
+    expect(throws<core::FatalError>([&] { registry.allocate(); }));
+    number(single, 1);
+    registry.resize(layout, {.owned = 3}, keep_first);
+    expect(that % copy_of(single) == std::vector<float>{1, 2, -1});
+    log.limit = 24;
+    registry.allocate();
+    expect(that % copy_of(single) == std::vector<float>{1, 2, -1});
+    expect(that % copy_of(u) == std::vector<double>(3, 0.0)) << "there was nothing to convert";
+    expect(that % log.live == registry.report().bytes());
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "memory lost in a failed transfer is counted again"_test = [] {
+    const core::Context context{RecordingBackend()};
+    auto& log = *context.backend().log;
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 2}, {.headroom = 0});
+    const auto u = layout.create_array<double>(Lifetime::persistent);
+    const auto work = layout.create_array<double>(Lifetime::scratch);
+    registry.allocate();
+    const auto fail = [](auto, auto) { core::fatal("no transfer"); };
+    expect(throws<core::FatalError>([&] { registry.resize(layout, {.owned = 3}, fail); }));
+    expect(that % log.live == 16U) << "only u is left";
+    const auto expect_needed = [&](const core::Shape& shape, const std::string& bytes) {
+      try {
+        registry.resize(layout, shape, keep_first);
+        expect(false) << "nothing was thrown";
+      } catch (const core::FatalError& error) {
+        expect(error.message().starts_with("not enough memory: " + bytes + " bytes needed")) << error.what();
+      }
+    };
+    log.available = 0;
+    expect_needed({.owned = 10}, "224");  // 64 more for u, 80 for work and 80 for the spare
+    expect_needed({.owned = 1}, "32");    // 16 for work and 16 for the spare
+    log.available = 224;
+    registry.resize(layout, {.owned = 10}, keep_first);
+    expect(that % log.live == 240U);
+    log.available = 0;
+    registry.resize(layout, {.owned = 9}, keep_first);
+    expect(that % u.values().size() == 9U) << "nothing more is needed";
   };
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "misuse is caught"_test = [] {
@@ -295,10 +519,12 @@ const suite<"resize"> resize_suite = [] {
       resize({.owned = 1}, [](auto& registry, auto& layout, auto&) { registry.resize(layout, {.owned = 2}, keep_first); });
     });
     expect_asserts("during a transfer", [&] { resize({.owned = 1}, [](auto& registry, auto&, auto&) { registry.allocate(); }); });
-    // Within the room to grow. The arguments of the transfer are the only values over the layout.
-    expect_asserts("used during a transfer", [&] {
-      resize({.owned = 1}, [](auto&, auto&, auto& u) { u->values()[0] = 1; });
-    });
+    // The arguments of the transfer are the only values over the layout.
+    for (const LocalIndex owned : {1, 20}) {  // within the room to grow, and beyond it
+      expect_asserts("used during a transfer", [&] {
+        resize({.owned = owned}, [](auto&, auto&, auto& u) { u->values()[0] = 1; });
+      });
+    }
     expect_asserts("another registry", [] {
       const core::Context context;
       core::MemoryRegistry registry(context);
