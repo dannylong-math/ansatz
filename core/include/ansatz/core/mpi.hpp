@@ -7,6 +7,7 @@
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/mpi_node.hpp>
+#include <ansatz/core/mpi_placement.hpp>
 #include <ansatz/core/node_ranks.hpp>
 
 #include <mpi.h>
@@ -80,6 +81,7 @@ public:
     MPI_Comm_size(communicator_, &size_);
     MPI_Comm node = MPI_COMM_NULL;
     MPI_Comm_split_type(communicator_, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node);
+    warn_if_not_pinned(communicator_, node);
     node_ = std::make_unique<const MpiNodeRanks>(communicator_, node);
   }
 
@@ -125,6 +127,9 @@ namespace comm {
 ///
 /// @warning Destroying the last object waits for all ranks. Whoever catches an error before that
 /// has to call `end_run()`, or this rank waits forever for those that wait for it.
+///
+/// The first object prints a warning if ranks on the same computer may run on the same cores.
+/// Memory is placed near the core that first writes to it, which only helps if the rank stays there.
 ///
 /// An error of MPI ends all ranks, with a message of the MPI library. Only the thread that created
 /// the first object may use any of them.
