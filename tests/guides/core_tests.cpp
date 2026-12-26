@@ -59,6 +59,46 @@ std::vector<double> run(int steps, S schedule) {
 }
 //! [schedule]
 
+//! [run-pass]
+#include <ansatz/core/run_pass.hpp>
+
+#include <array>
+#include <tuple>
+
+using ansatz::core::Array;
+using ansatz::core::Combine;
+
+// The two ends of a cell, for cells in a row: cell 0 has the nodes 0 and 1.
+struct Ends {
+  static constexpr int size = 2;
+  LocalIndex operator()(LocalIndex cell, int i) const { return cell + i; }
+};
+
+// Adds the differences between the ends of each cell, for four cells at once.
+struct Differences {
+  using Real = ansatz::core::Simd<double, 4>;
+  using Scratch = std::array<Real, 1>;
+
+  EvaluationError operator()(const auto& /*batch*/, const auto& in, Scratch& scratch,
+                             auto& out) const {
+    const auto& [u] = in;
+    scratch[0] = u[0] - u[1];
+    out[0] = scratch[0];
+    out[1] = -scratch[0];
+    return EvaluationError::none;
+  }
+};
+
+ansatz::core::Result<void, EvaluationError>
+add_differences(const ansatz::core::Context<>& context, LocalIndex cells,
+                ansatz::core::KernelScratch<Differences>& scratch, const Array<double>& u,
+                Array<double>& result) {
+  return run_pass(context, ansatz::core::CellBatches<4>({.begin = 0, .end = cells}), Differences(),
+                  scratch, std::tuple{gather_from(u, Ends())},
+                  ansatz::core::scatter_into<Combine::add>(result, Ends()));
+}
+//! [run-pass]
+
 namespace {
 using namespace boost::ut;
 using namespace std::string_view_literals;
@@ -84,6 +124,22 @@ const suite<"core guide"> core_guide_suite = [] {
 
   tag("fn:ansatz::core::EverySteps") / "a solver records every second residual"_test = [] {
     expect(that % run(5, ansatz::core::EverySteps(2)) == std::vector{0.25, 0.0625});
+  };
+
+  tag("fn:ansatz::core::run_pass") / "a pass adds up the differences at each node"_test = [] {
+    const ansatz::core::Context context;
+    ansatz::core::MemoryRegistry registry(context);
+    const auto nodes = registry.create_layout({.owned = 6});
+    Array u = nodes.create_array<double>(ansatz::core::Lifetime::persistent);
+    Array result = nodes.create_array<double>(ansatz::core::Lifetime::scratch);
+    ansatz::core::KernelScratch<Differences> scratch(registry);
+    registry.allocate();
+    u.values()[2] = 1;
+    const auto status = add_differences(context, 5, scratch, u, result);
+    expect(static_cast<bool>(status));
+    const auto values = result.values();
+    expect(that % std::vector<double>(values.begin(), values.end()) ==
+           std::vector<double>{0, -1, 2, -1, 0, 0});
   };
 };
 }  // namespace

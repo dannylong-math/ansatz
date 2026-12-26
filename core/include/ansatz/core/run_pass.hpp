@@ -11,6 +11,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/for_each.hpp>
 #include <ansatz/core/index.hpp>
+#include <ansatz/core/kernel_scratch.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/simd.hpp>
 
@@ -333,6 +334,45 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
                      std::string(to_string(error)) + " in batch " + std::to_string(index) + " (" +
                          detail::describe_cells(batches[index]) + ")",
                      where);
+}
+
+/// Runs a kernel that needs scratch memory for all batches of cells.
+///
+/// It does the same as the form without scratch memory. The kernel takes one more argument, a
+/// reference to its `Scratch`, in front of the array for its results:
+/// `kernel(batch, in, scratch, out)`.
+///
+/// At the start of a batch, the scratch memory holds whatever an earlier one left there. A kernel
+/// therefore writes each number before it reads it.
+///
+/// @param context Where to run.
+/// @param batches The cells, as a `CellBatchList` such as `CellBatches`.
+/// @param kernel Computes one batch. It is copied and called as `const`, in any order of the
+///   batches.
+/// @param scratch The memory for this type of kernel. Only one pass can use it at a time.
+/// @param reads A `std::tuple` of what `gather_from` returns, for each field that the kernel
+///   reads. It may be empty.
+/// @param write The field for the results, from `scatter_into`.
+/// @param where Where the result was created. Leave it out to use the place of the call.
+/// @return A success, or a failure with the code of the first failing batch and a message that
+///   names the batch and its cells.
+/// @pre `kernel` does not throw, the field that is written shares no numbers with those that are
+///   read, no other pass is using `scratch`, and `MemoryRegistry::allocate` was called.
+template <Backend B, Communication C, CellBatchList Batches, KernelWithScratch Kernel,
+          class... Fields, CellMap... Maps, Combine combine, WritableCellField Output,
+          CellMap OutputMap>
+  requires std::copy_constructible<Kernel>
+Result<void, EvaluationError>
+run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& kernel,
+         KernelScratch<Kernel, B, C>& scratch, const std::tuple<Gather<Fields, Maps>...>& reads,
+         const Scatter<combine, Output, OutputMap>& write,
+         std::source_location where = std::source_location::current()) {
+  const auto memory = scratch.start_pass();
+  return run_pass(
+      context, batches,
+      [kernel, memory = memory.get()] ANSATZ_FUNCTION(
+          const auto& batch, const auto& in, auto& out) { return kernel(batch, in, *memory, out); },
+      reads, write, where);
 }
 
 } // namespace ansatz::core

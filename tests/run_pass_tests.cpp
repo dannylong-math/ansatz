@@ -4,7 +4,12 @@
 #include "backend_checks.hpp"
 #include "child_process.hpp"
 #include "pass_checks.hpp"
+#include "recording_backend.hpp"
 
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <string>
@@ -17,6 +22,7 @@ using namespace boost::ut;
 namespace core = ansatz::core;
 using core::CellBatches;
 using core::Combine;
+using core::EvaluationError;
 
 static_assert(core::CellMap<Line>);
 static_assert(not core::CellMap<int>);
@@ -33,6 +39,37 @@ concept CanBeWritten =
 static_assert(CanBeWritten<Numbers<double>>);
 static_assert(CanBeWritten<const View>);
 static_assert(not CanBeWritten<const Numbers<double>>);
+
+// 64 bytes is what every backend aligns to.
+template <std::size_t Alignment>
+struct Aligned {
+  struct alignas(Alignment) Scratch {
+    double number;
+  };
+};
+static_assert(core::KernelWithScratch<Aligned<64>>);
+static_assert(not core::KernelWithScratch<Aligned<128>>);
+
+// Calls a function in each batch, and returns what it returns.
+struct Call {
+  using Scratch = std::array<double, 1>;
+  const std::function<EvaluationError()>* function;
+  EvaluationError operator()(const auto& /*batch*/, const auto& /*in*/, Scratch& /*scratch*/,
+                             auto& /*out*/) const {
+    return (*function)();
+  }
+};
+
+struct ThreeFloats {
+  using Scratch = std::array<float, 3>;
+};
+
+// An object that runs a pass, and gets its scratch memory from the registry.
+struct Operator {
+  std::optional<core::KernelScratch<Square, RecordingBackend>> scratch;
+
+  void create_storage(core::MemoryRegistry<RecordingBackend>& registry) { scratch.emplace(registry); }
+};
 
 const suite<"run_pass"> run_pass_suite = [] {
   add_pass_tests<core::backend::Serial, Backward>();
@@ -93,6 +130,80 @@ const suite<"run_pass"> run_pass_suite = [] {
     const std::string message = "a pass writes a field that it reads";
     expect_asserts(message, [&] { copy({all.first(4)}, {all.last(3)}).ignore(); });
     expect_asserts(message, [&] { copy({all.last(3)}, {all.first(4)}).ignore(); });
+  };
+
+  tag("fn:ansatz::core::KernelScratch") / "is allocated once and reported"_test = [] {
+    const core::Context context{RecordingBackend()};
+    core::MemoryRegistry registry(context);
+    Operator squares;
+    registry.connect(squares, "squares");
+    const auto report = registry.allocate();
+    const std::vector<std::size_t> one_allocation{96};  // 3 Simd of 32 bytes
+    expect(that % report.clients.size() == 1U) << fatal;
+    expect(that % report.clients[0].client == std::string("squares"));
+    expect(that % report.clients[0].arrays == 1U);
+    expect(that % report.clients[0].scratch == 96U);
+    expect(that % report.clients[0].persistent == 0U);
+
+    const Numbers<double> in{std::vector<double>(9, 3.0)};
+    Numbers<double> out{std::vector<double>(9)};
+    for (int pass = 0; pass < 2; ++pass) {
+      const auto result = core::run_pass(context, CellBatches<4>({.begin = 0, .end = 9}), Square(),
+                                         *squares.scratch, std::tuple{core::gather_from(in, PerCell())},
+                                         core::scatter_into<Combine::add>(out, PerCell()));
+      expect(static_cast<bool>(result));
+    }
+    expect(that % out.numbers == std::vector<double>(9, 18.0));
+    expect(that % context.backend().log->allocated == one_allocation);
+  };
+
+  tag("fn:ansatz::core::KernelScratch") / "has room for a size that is no multiple of 8"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const core::KernelScratch<ThreeFloats> scratch(registry);
+    expect(that % registry.report().bytes() == 16U);
+  };
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::KernelScratch") /
+      "scratch memory serves one pass at a time"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    core::KernelScratch<Call> scratch(registry);
+    registry.allocate();
+    Numbers<double> out{{0}};
+    const auto run = [&](const std::function<EvaluationError()>& function) {
+      return core::run_pass(context, CellBatches<4>({.begin = 0, .end = 1}), Call{&function},
+                            scratch, std::tuple{}, core::scatter_into<Combine::add>(out, PerCell()));
+    };
+    const auto succeed = [] { return EvaluationError::none; };
+    expect_asserts("two passes use the same scratch memory", [&] {
+      run([&] {
+        run(succeed).ignore();
+        return EvaluationError::none;
+      }).ignore();
+    });
+    // It is free again after a pass that failed, and after one that threw.
+    expect(not run([] { return EvaluationError::other; }));
+    expect(static_cast<bool>(run(succeed)));
+    expect(throws<core::FatalError>([&] { run([]() -> EvaluationError { core::fatal("thrown"); }).ignore(); }));
+    expect(static_cast<bool>(run(succeed)));
+  };
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::KernelScratch") /
+      "a failure with scratch memory names the place of the call"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    core::KernelScratch<Call> scratch(registry);
+    registry.allocate();
+    Numbers<double> out{{0}};
+    const std::function<EvaluationError()> fail = [] { return EvaluationError::other; };
+    const auto write = core::scatter_into<Combine::add>(out, PerCell());
+    const CellBatches<4> batches({.begin = 0, .end = 1});
+    const auto line = std::source_location::current().line() + 1;
+    const auto result = core::run_pass(context, batches, Call{&fail}, scratch, std::tuple{}, write);
+    expect(not result) << fatal;
+    expect(that % result.error().where.line() == line);
+    expect(that % std::string_view{result.error().where.file_name()} == std::string_view{__FILE__});
   };
 };
 }  // namespace

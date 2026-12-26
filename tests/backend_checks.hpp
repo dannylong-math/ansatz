@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -29,8 +28,8 @@
 // has the five primitives of a backend and nothing else.
 struct Backward {
   template <class T>
-  [[nodiscard]] std::unique_ptr<T[]> allocate(std::size_t count) const {
-    return std::make_unique_for_overwrite<T[]>(count);
+  [[nodiscard]] auto allocate(std::size_t count) const {
+    return ansatz::core::backend::Serial().allocate<T>(count);
   }
   template <class T>
   void copy(const T* from, std::size_t count, T* to) const {
@@ -75,6 +74,7 @@ void add_backend_tests(const std::string& name) {
     const B backend;
     const auto numbers = backend.template allocate<double>(3);
     double* const number = numbers.get();
+    expect(that % (reinterpret_cast<std::uintptr_t>(number) % 64) == 0U);
     backend.for_each({.begin = 0, .end = 3}, [=](LocalIndex i) { number[i] = 0.5 * i; });
     backend.wait();
     expect(that % number[0] == 0.0);
