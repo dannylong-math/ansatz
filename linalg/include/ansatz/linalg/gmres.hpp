@@ -23,6 +23,7 @@
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <span>
@@ -37,9 +38,14 @@ namespace ansatz::linalg {
 /// The options of `Gmres`.
 struct GmresSettings {
   /// Most iterations before the method starts again from what it has reached. The memory grows with
-  /// it, as one vector is stored for each, and so does the work for one iteration.
+  /// it, as one vector is stored for each, and so does the work for one iteration. The solver gives
+  /// up with `LinearSolveError::stagnation` if this many reduce the residual by less than 0.1
+  /// percent. So a small number also ends solves that would reach the tolerance very slowly.
   int restart = 30;
   int max_iterations = 1000; ///< Most iterations in one solve, over all restarts.
+  /// Whether `x` is set to 0 first. Otherwise it is the initial guess, whose residual takes one
+  /// more application of the operator.
+  bool start_from_zero = false;
 };
 
 /// Solves \f$A x = b\f$ with the generalized minimal residual method (GMRES).
@@ -138,6 +144,13 @@ private:
     V correction; ///< After a cycle, the new solution.
   };
 
+  /// How far the iterations up to a restart are.
+  enum class CycleState : std::uint8_t {
+    running,   ///< The next iteration can start.
+    done,      ///< The method expects to be done, or needs a restart.
+    breakdown, ///< The operator gives nothing new, and maps a combination of the basis to 0.
+  };
+
   /// Part of a number that can be a rounding error. The factor leaves room for sums of many.
   static constexpr double rounding =
       100 * std::max<double>(std::numeric_limits<T>::epsilon(),
@@ -165,7 +178,8 @@ private:
     if (!storage_) core::fatal("GMRES has no memory: connect it to the registry before solve");
     if (!(tolerance >= 0)) core::fatal("the tolerance of GMRES has to be 0 or positive");
     statistics_ = {};
-    auto first = residual(problem, x);
+    if (settings_.start_from_zero) x.zero();
+    auto first = settings_.start_from_zero ? residual_of_zero(problem) : residual(problem, x);
     if (!first) return std::move(first).error();
     double norm = first.value();
     statistics_.initial_residual_norm = norm;
@@ -182,14 +196,25 @@ private:
       const auto next_norm = residual(problem, next);
       if (!next_norm) return core::Failure(next_norm.error());
 
-      if (next_norm.value() >= norm) {
+      // Less than this in a whole cycle would take forever. It may also be only rounding.
+      constexpr double least_progress = 1e-3;
+      const bool has_progress = next_norm.value() < (1 - least_progress) * norm;
+      if (next_norm.value() < norm) {
+        x = next;
+        norm = next_norm.value();
+        statistics_.residual_norm = norm;
+      }
+      if (norm <= tolerance) break;
+      const bool is_out_of_iterations = statistics_.step == settings_.max_iterations;
+      if (!has_progress && cycle.value() == CycleState::breakdown) {
+        return failure(LinearSolveError::breakdown,
+                       "cannot continue, as the operator seems to be singular, or too close to it "
+                       "for the precision of the basis", tolerance);
+      }
+      if (!has_progress && !(is_out_of_iterations && is_cut_short_)) {
         return failure(LinearSolveError::stagnation, "makes no progress", tolerance);
       }
-      x = next;
-      norm = next_norm.value();
-      statistics_.residual_norm = norm;
-      if (norm <= tolerance) break;
-      if (statistics_.step == settings_.max_iterations) {
+      if (is_out_of_iterations) {
         return failure(LinearSolveError::max_iterations, "used all iterations", tolerance);
       }
       ++statistics_.restarts;
@@ -202,37 +227,41 @@ private:
   /// @param problem The operator and the right-hand side.
   /// @param norm Norm of the residual, which is in `storage_->w`.
   /// @param tolerance Largest norm of the residual.
-  /// @return Whether the operator succeeded.
+  /// @return How it ended.
   template <class A>
-  core::Result<void, LinearSolveError> run_cycle(const Problem<A>& problem, double norm,
-                                                 double tolerance) {
+  core::Result<CycleState, LinearSolveError> run_cycle(const Problem<A>& problem, double norm,
+                                                     double tolerance) {
     V& w = storage_->w;
     Basis& basis = storage_->basis;
     basis.set(0, 1 / norm, w);
     least_squares_.start(norm);
     const int remaining = settings_.max_iterations - statistics_.step;
+    is_cut_short_ = remaining < settings_.restart;
     const auto columns = static_cast<std::size_t>(std::min(settings_.restart, remaining));
     for (std::size_t k = 0; k < columns; ++k) {
       Evaluation evaluated = apply(problem, std::as_const(basis)[static_cast<int>(k)], w);
       const auto length = orthogonalize(k + 1, std::move(evaluated));
       if (!length) return core::Failure(length.error());
-      if (finish_step(k, tolerance)) break;
+      const CycleState state = finish_step(k, tolerance);
+      if (state != CycleState::running) return state;
       basis.set(static_cast<int>(k) + 1, 1 / length.value(), w);
     }
-    return core::ok();
+    return CycleState::done;
   }
 
   /// Uses a column that is complete.
   ///
   /// @param k The number of the column.
   /// @param tolerance Largest norm of the residual.
-  /// @return Whether the method expects to be done, or needs a restart.
-  bool finish_step(std::size_t k, double tolerance) {
+  /// @return Whether to go on.
+  CycleState finish_step(std::size_t k, double tolerance) {
     const bool is_useful = least_squares_.add_column(column(k), rounding);
     ++statistics_.step;
     statistics_.residual_norm = least_squares_.residual_norm();
+    if (!is_useful) return CycleState::breakdown;
     // Without a new vector, the method expects to have the exact solution.
-    return !is_useful || column(k)[k + 1] == 0 || statistics_.residual_norm <= tolerance;
+    const bool is_done = column(k)[k + 1] == 0 || statistics_.residual_norm <= tolerance;
+    return is_done ? CycleState::done : CycleState::running;
   }
 
   /// What the operator made of a vector of the basis, as a combination of these vectors.
@@ -331,6 +360,17 @@ private:
     return norm_of_residual(std::move(evaluated));
   }
 
+  /// Computes the residual for \f$x = 0\f$, in `storage_->w`.
+  ///
+  /// @param problem The operator and the right-hand side.
+  /// @return The norm of the residual.
+  template <class A>
+  core::Result<double, LinearSolveError> residual_of_zero(const Problem<A>& problem) {
+    V& w = storage_->w;
+    w = problem.b;
+    return norm_of_residual(core::ok());
+  }
+
   /// Computes the norm of `storage_->w`.
   ///
   /// @param evaluated Whether this rank could compute it.
@@ -399,6 +439,7 @@ private:
   detail::HessenbergLeastSquares least_squares_; ///< Finds the factors of the basis vectors.
   std::vector<double> numbers_;                  ///< For messages, and for factors of the basis.
   std::vector<double> columns_;                  ///< See `column`.
+  bool is_cut_short_ = false;        ///< Whether the last cycle could not use the whole basis.
   std::unique_ptr<Storage> storage_; ///< The vectors. Null until it is connected.
 };
 

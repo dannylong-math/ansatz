@@ -15,6 +15,7 @@
 #include <ansatz/core/vector_operators.hpp>
 
 #include <array>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <span>
@@ -134,11 +135,16 @@ class Layout {
     static const ansatz::core::Context<> context;
     return context;
   }
-  explicit Layout(int /*size*/) {}
+  // Products with a basis have relative errors up to `product_error`, each a different one.
+  explicit Layout(int /*size*/, double product_error = 0) : product_error_(product_error) {}
   template <std::same_as<double> T>
   [[nodiscard]] DistributedVector create_vector(ansatz::core::Lifetime lifetime) const;
   template <std::same_as<double> T>
   [[nodiscard]] Basis create_basis(int count) const;
+
+ private:
+  friend class Basis;
+  double product_error_;
 };
 
 class DistributedVector : public ansatz::core::VectorOperators<DistributedVector>,
@@ -184,17 +190,23 @@ class Basis {
     vectors_[static_cast<std::size_t>(j)] = a * x;
   }
   void local_multi_dot(const DistributedVector& x, std::span<double> products) const {
-    for (std::size_t j = 0; j < products.size(); ++j) { products[j] = vectors_[j].dot(x); }
+    ++product_calls_;
+    for (std::size_t j = 0; j < products.size(); ++j) {
+      const double error = product_error_ * std::sin(3 * product_calls_ + static_cast<double>(j));
+      products[j] = (1 + error) * vectors_[j].dot(x);
+    }
   }
 
  private:
   friend class Layout;
-  Basis(const Layout& layout, int count) {
+  Basis(const Layout& layout, int count) : product_error_(layout.product_error_) {
     for (int j = 0; j < count; ++j) {
       vectors_.push_back(layout.create_vector<double>(ansatz::core::Lifetime::scratch));
     }
   }
   std::vector<DistributedVector> vectors_;
+  double product_error_;
+  mutable int product_calls_ = 0;
 };
 
 template <std::same_as<double> T>
