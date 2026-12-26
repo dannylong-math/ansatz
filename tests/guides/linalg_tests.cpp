@@ -72,7 +72,8 @@ using Evaluation = core::Result<void, core::EvaluationError>;
 struct Conduction {
   double c;
 
-  Evaluation apply(const Vector& x, Vector& y) const {
+  template <class V>
+  Evaluation apply(const V& x, V& y) const {
     const auto from = x.values();
     const auto to = y.values();
     for (std::size_t i = 0; i < from.size(); ++i) {
@@ -84,6 +85,24 @@ struct Conduction {
   }
 };
 //! [operator]
+
+//! [composed]
+#include <ansatz/linalg/composed_operators.hpp>
+
+// The heat that each cell stores for each kelvin. Every third cell is of another material.
+struct HeatCapacity {
+  template <class V>
+  Evaluation apply(const V& x, V& y) const {
+    const auto from = x.values();
+    const auto to = y.values();
+    for (std::size_t i = 0; i < from.size(); ++i) to[i] = (i % 3 == 0 ? 2 : 1) * from[i];
+    return core::ok();
+  }
+};
+//! [composed]
+
+#include <ansatz/linalg/inner_solve.hpp>
+#include <ansatz/linalg/precision_cast.hpp>
 
 namespace {
 using namespace boost::ut;
@@ -170,6 +189,46 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
     //! [gmres]
     expect(that % statistics.residual_norm <= 1e-7);
     expect(that % x.values()[50] > 0.9);
+  };
+
+  tag("fn:ansatz::linalg::SumOperator") / tag("fn:ansatz::linalg::PrecisionCast") /
+      "operators are built from others"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 100}));
+    auto b = layout.create_vector<double>(core::Lifetime::persistent);
+    auto x = layout.create_vector<double>(core::Lifetime::persistent);
+    registry.allocate();
+    std::ranges::fill(b.values(), 1.0);
+    const double dt = 0.1;
+    //! [sum]
+    linalg::ScaledOperator storage(1 / dt, HeatCapacity{});
+    linalg::SumOperator a(storage, Conduction{.c = 10}, layout); // needs a work vector
+    registry.connect(a);
+    //! [sum]
+
+    //! [inner]
+    linalg::Gmres outer({}, layout);
+    linalg::Gmres<linalg::Vector<float>> inner({.start_from_zero = true}, layout);
+    linalg::PrecisionCast preconditioner(
+        linalg::InnerSolve({.relative_tolerance = 0.01, .accept_any_progress = true}, inner,
+                           Conduction{.c = 1}),
+        layout);
+    registry.connect(outer);
+    registry.connect(inner);
+    registry.connect(preconditioner);
+
+    const auto result = outer.solve(a, preconditioner, b, x, 1e-12 * b.norm());
+    //! [inner]
+    expect(bool(result));
+    auto r = layout.create_vector<double>(core::Lifetime::scratch);
+    expect(bool(a.apply(x, r)));
+    r -= b;
+    expect(that % r.norm() <= 1.1e-12 * b.norm());
+
+    storage.set_factor(2 / dt);
+    expect(bool(outer.solve(a, preconditioner, b, x, 1e-12 * b.norm())));
+    expect(that % x.values()[1] < 1 / (2 / dt));
   };
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "the size can change during a run"_test = [] {
