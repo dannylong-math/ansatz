@@ -240,6 +240,7 @@ ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(linalg/basis_ranks_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/basis_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/composed_operators_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/ghost_neighbors_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghost_exchange_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghost_exchange_tests.cpp NDEBUG RANKS 2 4
