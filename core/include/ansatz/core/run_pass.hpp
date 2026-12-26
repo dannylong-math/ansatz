@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <string>
@@ -58,6 +59,28 @@ template <class F>
 concept WritableCellField =
     CellField<F> &&
     !std::is_const_v<typename decltype(std::span(std::declval<F&>().values()))::element_type>;
+
+/// A field with ghost values that `ansatz::core::run_pass` renews before it reads them.
+///
+/// `field.start_refresh_ghosts()` starts to get the values of their owners. It returns an object
+/// whose `wait()` returns once they are there. The object exists until the last of them was read.
+/// `ansatz::core::DistributedVector` promises the same.
+template <class F>
+concept RefreshableField =
+    CellField<const F> && requires(const F& field) { field.start_refresh_ghosts().wait(); };
+
+/// A field in which `ansatz::core::run_pass` can write results for entries of other ranks.
+///
+/// - `field.reset_ghosts(combine)` gives the ghost entries values that change nothing.
+/// - `field.start_combine_ghosts(combine)` starts to combine them into the values of their owners.
+///   It returns an object whose `wait()` returns once that is done.
+///
+/// `ansatz::core::DistributedVector` promises the same.
+template <class F>
+concept CombinableField = WritableCellField<F> && requires(F& field, Combine combine) {
+  field.reset_ghosts(combine);
+  field.start_combine_ghosts(combine).wait();
+};
 
 namespace detail {
 
@@ -153,6 +176,46 @@ template <CellBatch Batch>
   return text;
 }
 
+template <class A, class B>
+[[nodiscard]] bool is_same_object(const A& a, const B& b) noexcept {
+  if constexpr (std::same_as<A, B>) {
+    return &a == &b;
+  } else {
+    return false;
+  }
+}
+
+// Stands for the refresh of a field that needs none.
+struct NoRefresh {
+  void wait() const noexcept {}
+};
+
+// Starts to refresh the ghost values of a field, unless one of those before it is the same field.
+template <class Field, class... Before>
+[[nodiscard]] auto start_refresh(const Field& field, const Before&... before) {
+  if constexpr (RefreshableField<Field>) {
+    std::optional<decltype(field.start_refresh_ghosts())> refresh;
+    if (!(is_same_object(field, before) || ...)) refresh.emplace(field.start_refresh_ghosts());
+    return refresh;
+  } else {
+    return std::optional<NoRefresh>();
+  }
+}
+
+// Starts to refresh the ghost values of all fields, each of them once. The result waits for them.
+template <class... Fields>
+[[nodiscard]] auto start_refreshes(const Fields&... fields) {
+  const std::tuple all(&fields...);
+  return [&]<std::size_t... Field>(std::index_sequence<Field...>) {
+    const auto start = [&]<std::size_t... Before>(const auto* field,
+                                                  std::index_sequence<Before...>) {
+      return start_refresh(*field, *std::get<Before>(all)...);
+    };
+    // Braces keep the order, which has to be the same on all ranks.
+    return std::tuple{start(std::get<Field>(all), std::make_index_sequence<Field>())...};
+  }(std::index_sequence_for<Fields...>());
+}
+
 } // namespace detail
 
 /// A field that a pass reads, and where each cell finds its values. `gather_from` creates it.
@@ -171,6 +234,11 @@ public:
   /// @param field The field, which has to live longer than this object.
   /// @param map Where the values of each cell are.
   Gather(const Field& field, Map map) : field_(&field), map_(std::move(map)) {}
+
+  /// The field.
+  ///
+  /// @return A reference to it.
+  [[nodiscard]] const Field& field() const noexcept { return *field_; }
 
   /// What a loop needs. It is only valid as long as the memory of the field stays the same.
   ///
@@ -200,6 +268,11 @@ public:
   /// @param field The field, which has to live longer than this object.
   /// @param map Where the values of each cell are.
   Scatter(Field& field, Map map) : field_(&field), map_(std::move(map)) {}
+
+  /// The field.
+  ///
+  /// @return A reference to it.
+  [[nodiscard]] Field& field() const noexcept { return *field_; }
 
   /// What a loop needs. It is only valid as long as the memory of the field stays the same.
   ///
@@ -277,8 +350,22 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 ///
 /// Sums depend on the order of the batches in their last digits. It is the same in every run.
 ///
-/// Only this rank is looked at: ghost values that are read have to be up to date, results for
-/// ghost values stay on this rank, and the other ranks do not know about a failure.
+/// With several ranks, all of them run the same pass, each with its own cells or none. The pass
+/// takes care of ghost values:
+///
+/// - Those of a `RefreshableField` get the values of their owners before the kernel reads them.
+/// - Results for the ghost entries of a `CombinableField` are combined into the values of their
+///   owners, in the order of the ranks, so each run gives the same result. What they held
+///   before does not count.
+///
+/// Other fields, such as an `ansatz::core::Array`, stay as they are on each rank. A field that
+/// never changes is refreshed in every pass as well. If its cells need no values of other ranks,
+/// keep it in an array or in a vector without ghost entries, which sends no message.
+///
+/// @warning Only the ranks on which a kernel failed return a failure. The others took part in all
+/// messages and return a success. A rank that then leaves out the next pass lets them wait
+/// forever, so let all ranks agree first. To do so without a message of its own, give
+/// `local_count(!result)` to a sum that is needed anyway, see `sum_over_ranks`.
 ///
 /// @param context Where to run.
 /// @param batches The cells, as a `CellBatchList` such as `CellBatches`.
@@ -289,11 +376,10 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 /// @param write The field for the results, from `scatter_into`.
 /// @param where Where the result was created. Leave it out to use the place of the call.
 /// @return A success, or a failure with the code of the first failing batch and a message that
-///   names the batch and its cells.
-/// @pre `kernel` does not throw, and the field that is written shares no numbers with those that
-///   are read.
-// TODO: with several ranks, refresh the ghost values of `reads` before the loop and combine those
-// of `write` with their owners after it, also if a batch failed. Both have the fields for that.
+///   names the batch and its cells, by their numbers on this rank, and the rank if there are
+///   several.
+/// @pre `kernel` does not throw, the field that is written shares no numbers with those that are
+///   read, and none of the fields is in an exchange of ghost values that was started before.
 template <Backend B, Communication C, CellBatchList Batches, std::copy_constructible Kernel,
           class... Fields, CellMap... Maps, Combine combine, WritableCellField Output,
           CellMap OutputMap>
@@ -302,6 +388,8 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
          const std::tuple<Gather<Fields, Maps>...>& reads,
          const Scatter<combine, Output, OutputMap>& write,
          std::source_location where = std::source_location::current()) {
+  static_assert(!RefreshableField<Output> || CombinableField<Output>,
+                "The field that a pass writes has ghost values, but no functions to combine them");
   const auto scatter = write.loop();
   const auto gathers =
       std::apply([](const auto&... read) { return std::tuple(read.loop()...); }, reads);
@@ -312,22 +400,34 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
       },
       gathers);
 
-  const auto [index, error] = detail::find_first_failure(
-      context.backend(), {.begin = 0, .end = batches.size()},
-      [batches, kernel, gathers, scatter] ANSATZ_FUNCTION(LocalIndex i) {
-        const CellBatch auto batch = batches[i];
-        const auto in = std::apply(
-            [&](const auto&... gather) { return std::tuple(gather(batch)...); }, gathers);
-        auto out = scatter.template neutral<decltype(batch)::lanes>();
-        const std::same_as<EvaluationError> auto failure = kernel(batch, in, out);
-        if (failure == EvaluationError::none) scatter(batch, out);
-        return failure;
-      });
+  const auto compute_batch = [batches, kernel, gathers, scatter] ANSATZ_FUNCTION(LocalIndex i) {
+    const CellBatch auto batch = batches[i];
+    const auto in =
+        std::apply([&](const auto&... gather) { return std::tuple(gather(batch)...); }, gathers);
+    auto out = scatter.template neutral<decltype(batch)::lanes>();
+    const std::same_as<EvaluationError> auto failure = kernel(batch, in, out);
+    if (failure == EvaluationError::none) scatter(batch, out);
+    return failure;
+  };
+  const auto [index, error] = [&] {
+    // They end after the loop, which tells the owners that nobody reads the values anymore. This
+    // matters for fields whose ghost values are not copies.
+    auto refreshes = std::apply(
+        [](const auto&... read) { return detail::start_refreshes(read.field()...); }, reads);
+    if constexpr (CombinableField<Output>) write.field().reset_ghosts(combine);
+    // TODO: compute the batches that read no ghost values before waiting.
+    std::apply([](auto&... refresh) { ((refresh ? refresh->wait() : void()), ...); }, refreshes);
+    return detail::find_first_failure(context.backend(), {.begin = 0, .end = batches.size()},
+                                      compute_batch);
+  }();
+  // Also after a failure, as the other ranks count on it.
+  if constexpr (CombinableField<Output>) write.field().start_combine_ghosts(combine).wait();
   if (error == EvaluationError::none) return ok(where);
-  return recoverable(error,
-                     std::string(to_string(error)) + " in batch " + std::to_string(index) + " (" +
-                         detail::describe_cells(batches[index]) + ")",
-                     where);
+  std::string message = std::string(to_string(error)) + " in batch " + std::to_string(index) +
+                        " (" + detail::describe_cells(batches[index]) + ")";
+  const C& communication = context.communication();
+  if (communication.size() > 1) message += " on rank " + std::to_string(communication.rank());
+  return recoverable(error, std::move(message), where);
 }
 
 /// Runs a kernel that needs scratch memory for all batches of cells.
@@ -349,7 +449,8 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
 /// @param write The field for the results, from `scatter_into`.
 /// @param where Where the result was created. Leave it out to use the place of the call.
 /// @return A success, or a failure with the code of the first failing batch and a message that
-///   names the batch and its cells.
+///   names the batch and its cells, by their numbers on this rank, and the rank if there are
+///   several.
 /// @pre `kernel` does not throw, the field that is written shares no numbers with those that are
 ///   read, no other pass is using `scratch`, and `MemoryRegistry::allocate` was called.
 template <Backend B, Communication C, CellBatchList Batches, KernelWithScratch Kernel,
