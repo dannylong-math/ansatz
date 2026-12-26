@@ -12,6 +12,7 @@
 #include <ansatz/core/vector_operators.hpp>
 #include <ansatz/linalg/ghosts.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -248,6 +249,16 @@ public:
   /// @pre No other exchange of this vector is on its way.
   GhostExchange<T, C> start_refresh_ghosts() const { return start_exchange(std::nullopt); }
 
+  /// Gives the ghost entries values that change nothing in `combine_ghosts`.
+  ///
+  /// Call it before the first loop that writes results to ghost entries, as they may hold copies of
+  /// other values. `ansatz::core::run_pass` does so itself. No message is sent.
+  ///
+  /// @param combine How the results will be combined.
+  void reset_ghosts(core::Combine combine) {
+    std::ranges::fill(values().subspan(owned_size()), core::neutral_value<T>(combine));
+  }
+
   /// Combines the values of ghost entries into those of their owners.
   ///
   /// This is for loops that write results for entries of other ranks to the ghost entries. The
@@ -256,7 +267,7 @@ public:
   ///
   /// A loop combines its results with what the ghost entries hold, so these have to be 0 before it
   /// for `core::Combine::add`, and minus infinity for `core::Combine::max`. This function leaves
-  /// them so. Set them yourself in all other cases, or old values count as results:
+  /// them so. Call `reset_ghosts` in all other cases, or old values count as results:
   ///
   /// - after `refresh_ghosts`
   /// - after a change between `add` and `max`

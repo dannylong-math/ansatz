@@ -84,6 +84,7 @@ concept Vector =
 /// - `x.refresh_ghosts()` gives the ghost entries on every rank the values of their owners.
 /// - `y.combine_ghosts(combine)` adds the values of ghost entries to those of their owners, or
 ///   finds the largest, as an `ansatz::core::Combine` says.
+/// - `y.reset_ghosts(combine)` prepares the ghost entries for results that will be combined.
 ///
 /// `start_refresh_ghosts()` and `start_combine_ghosts(combine)` do the same without waiting.
 /// They return an object whose `wait()` returns once it is done, as does its destructor.
@@ -109,6 +110,7 @@ concept DistributedVector =
     requires(V& y, const V& x, const typename V::layout_type& layout, Combine combine) {
       x.refresh_ghosts();
       x.start_refresh_ghosts().wait();
+      y.reset_ghosts(combine);
       y.combine_ghosts(combine);
       y.start_combine_ghosts(combine).wait();
       {
