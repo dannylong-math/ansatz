@@ -6,6 +6,8 @@
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
+#include <ansatz/linalg/block_kernels.hpp>
 #include <ansatz/linalg/vector.hpp>
 
 #include <cassert>
@@ -99,6 +101,50 @@ public:
     backend.wait();
   }
 
+  /// The dot products of a vector with the first vectors of the basis.
+  ///
+  /// It reads the vector from main memory once for up to 32 products, which takes less time than
+  /// as many calls of `Vector::dot`. It allocates nothing.
+  ///
+  /// One message is sent, however many products there are. All ranks call it together, with the
+  /// same number of products, and all get the same results.
+  ///
+  /// @tparam S Type of the numbers of the vector.
+  /// @param x The vector. It may be one of this basis.
+  /// @param[out] products The product with vector `j` at place `j`. Its size says how many are
+  ///   computed. They are computed and returned in `double`, whatever the precision of the vectors.
+  /// @pre `products` has at most `size()` numbers, and `x` has the same layout.
+  template <core::RealNumber S>
+  void multi_dot(const Vector<S, B, C>& x, std::span<double> products) const {
+    local_multi_dot(x, products);
+    const auto& communication = layout().context().communication();
+    core::detail::check_in_step(communication, core::detail::Step::sum);
+    communication.sum(products);
+  }
+
+  /// The part of this rank in `multi_dot`, to send more numbers with the same message.
+  ///
+  /// This also computes the norm of `w`, all with one message:
+  ///
+  /// ```cpp
+  /// const std::span sums(numbers.data(), k + 1); // numbers is a std::vector<double>
+  /// basis.local_multi_dot(w, sums.first(k));
+  /// sums[k] = w.local_norm().numbers[0];
+  /// context.communication().sum(sums);
+  /// const double norm = std::sqrt(sums[k]);
+  /// ```
+  ///
+  /// @tparam S Type of the numbers of the vector.
+  /// @param x The vector. It may be one of this basis.
+  /// @param[out] products The sum of the products on this rank, with vector `j` at place `j`.
+  /// @pre `products` has at most `size()` numbers, and `x` has the same layout.
+  template <core::RealNumber S>
+  void local_multi_dot(const Vector<S, B, C>& x, std::span<double> products) const {
+    check_layout(x);
+    assert(products.size() <= vectors_.size() && "there are more products than vectors");
+    detail::multiply_transposed(layout().context().backend(), block(), x.owned_values(), products);
+  }
+
 private:
   friend class Layout<B, C>;
 
@@ -116,6 +162,15 @@ private:
   [[nodiscard]] std::size_t place(int j) const {
     assert(j >= 0 && j < size() && "there is no such vector in the basis");
     return static_cast<std::size_t>(j);
+  }
+
+  /// Where the values are.
+  ///
+  /// @return All vectors, for the loops that go through many of them.
+  [[nodiscard]] detail::Block<const T> block() const {
+    const T* const first = vectors_.front().values().data();
+    const T* const next = vectors_[vectors_.size() > 1 ? 1 : 0].values().data();
+    return {.first = first, .distance = static_cast<std::size_t>(next - first)};
   }
 
   /// Checks that a vector can be combined with those of the basis.

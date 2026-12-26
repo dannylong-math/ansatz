@@ -4,10 +4,12 @@
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
+#include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/run_pass.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
+#include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/vector.hpp>
 
 #include "../child_process.hpp"
@@ -118,6 +120,28 @@ const suite<"ranks in step"> ranks_in_step_suite = [] {
       }
     }
   };
+
+  tag("fn:ansatz::linalg::Basis::multi_dot") / "a product with a basis is a sum over all ranks"_test =
+      [&] {
+        if (not has_assertions) {
+          expect(true);
+          return;
+        }
+        ansatz::core::MemoryRegistry registry(context);
+        const ansatz::linalg::Layout layout(registry.create_layout({.owned = 1}));
+        const auto basis = layout.create_basis<double>(1);
+        const auto x = layout.create_vector<double>(ansatz::core::Lifetime::scratch);
+        registry.allocate();
+        double product = 0;
+        const std::string error = error_of([&] {
+          if (is_first) {
+            basis.multi_dot(x, std::span(&product, 1));
+          } else {
+            pass().ignore();
+          }
+        });
+        expect(error.starts_with("the ranks went separate ways")) << error;
+      };
 
   // Such a pass sends no messages, so no other rank waits for it.
   tag("fn:ansatz::core::run_pass") / "one rank may run a pass on its own arrays alone"_test = [&] {
