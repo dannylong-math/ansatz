@@ -1,22 +1,29 @@
 /// @file
-/// Where the ghost values of vectors come from.
+/// Where the ghost values of vectors come from, and how they are exchanged.
 #pragma once
 
+#include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace ansatz::linalg {
+
+template <core::RealNumber T, core::Backend B, core::Communication C>
+class Vector;
 
 /// The entries of a vector that this rank shares with another one.
 ///
@@ -123,4 +130,98 @@ make_ghost_pattern(const core::Shape& shape, const C& communication,
 }
 
 } // namespace detail
+
+/// An exchange of ghost values that was started, and may not be done yet.
+///
+/// `Vector::start_refresh_ghosts` returns one. The vector has to exist, and keep its size, until the
+/// exchange is done. It may be moved.
+///
+/// @tparam T Type of the numbers.
+/// @tparam C Type of the communication.
+template <core::RealNumber T, core::Communication C>
+class [[nodiscard]] GhostExchange {
+public:
+  /// Takes over what the other object waits for.
+  ///
+  /// @param other The exchange, which then has nothing to wait for.
+  GhostExchange(GhostExchange&& other) noexcept
+      : pattern_(std::move(other.pattern_)), values_(other.values_), components_(other.components_),
+        buffer_(std::move(other.buffer_)), pending_(std::move(other.pending_)),
+        is_exchanging_(std::move(other.is_exchanging_)) {
+    other.pending_.reset();
+  }
+  GhostExchange& operator=(GhostExchange&&) = delete;
+
+  /// Finishes the exchange if nobody did, as other ranks count on it.
+  ~GhostExchange() { wait(); }
+
+  /// Returns once the ghost values are there. Does nothing when called again.
+  void wait() {
+    if (!pending_) return;
+    pending_->wait();
+    pending_.reset();
+    *is_exchanging_ = false;
+  }
+
+private:
+  template <core::RealNumber, core::Backend, core::Communication>
+  friend class Vector;
+
+  /// A list of messages.
+  using Messages = std::vector<core::comm::Neighbor<T>>;
+  /// What the communication returns.
+  using Pending = decltype(std::declval<const C&>().start_exchange(std::declval<Messages&>()));
+
+  /// Starts to exchange the values of one vector.
+  ///
+  /// Ghost values are received in place. The others are copied to a buffer first.
+  ///
+  /// @param communication Connects the ranks.
+  /// @param pattern What to exchange with whom.
+  /// @param values The values of the vector.
+  /// @param components How many values each entry has.
+  /// @param is_exchanging Whether an exchange of the vector is on its way. Set to true until this
+  ///   one is done.
+  // TODO: pack on the backend.
+  // TODO(benchmarks): keep the buffer for the next exchange instead of allocating it each time.
+  GhostExchange(const C& communication, std::shared_ptr<const detail::GhostPattern> pattern,
+                T* values, core::LocalIndex components, std::shared_ptr<bool> is_exchanging)
+      : pattern_(std::move(pattern)), values_(values),
+        components_(static_cast<std::size_t>(components)),
+        is_exchanging_(std::move(is_exchanging)) {
+    assert(!*is_exchanging_ && "a vector can only be in one exchange of ghost values at a time");
+    std::size_t entries = 0;
+    for (const GhostNeighbor& neighbor : pattern_->neighbors) entries += neighbor.send.size();
+    buffer_.resize(entries * components_);
+
+    Messages messages;
+    messages.reserve(pattern_->neighbors.size());
+    T* next = buffer_.data();
+    for (const auto& [rank, send, receive] : pattern_->neighbors) {
+      const std::span<T> packed(next, send.size() * components_);
+      for (const core::LocalIndex entry : send) next = std::copy_n(at(entry), components_, next);
+      const std::span<T> ghosts(at(receive.begin),
+                                static_cast<std::size_t>(receive.end - receive.begin) * components_);
+      messages.push_back({.rank = rank, .send = packed, .receive = ghosts});
+    }
+    pending_.emplace(communication.start_exchange(messages));
+    *is_exchanging_ = true;
+  }
+
+  /// The place of an entry.
+  ///
+  /// @param entry Its local index.
+  /// @return Its first value.
+  [[nodiscard]] T* at(core::LocalIndex entry) const {
+    return values_ + (static_cast<std::size_t>(entry) * components_);
+  }
+
+  std::shared_ptr<const detail::GhostPattern> pattern_; ///< What is exchanged with whom.
+  T* values_;                                           ///< The values of the vector.
+  std::size_t components_;                              ///< How many values each entry has.
+  std::vector<T> buffer_;                               ///< Owned values to send.
+  std::optional<Pending> pending_;                      ///< Empty once the exchange is done.
+  std::shared_ptr<bool> is_exchanging_;                 ///< Shared with the vector.
+};
+
 } // namespace ansatz::linalg
