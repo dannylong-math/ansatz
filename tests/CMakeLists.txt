@@ -168,6 +168,7 @@ ansatz_test(guides/linalg_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(guides/linalg_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(guides/core_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(guides/linalg_small_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
+ansatz_test(guides/nonlin_tests.cpp LIBRARIES ansatz::nonlin)
 ansatz_test(guides/sbp_tests.cpp LIBRARIES ansatz::sbp)
 
 if(ANSATZ_ALPAKA)

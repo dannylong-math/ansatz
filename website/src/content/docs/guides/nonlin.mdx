@@ -1,0 +1,104 @@
+---
+title: nonlin
+description: Solvers for nonlinear equations, for one large system and for a few unknowns at each point.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::nonlin` finds `u` such that `G(u) = 0`. There are two kinds of solvers:
+
+| Unknowns | Use | Where |
+| --- | --- | --- |
+| A vector as large as the solution | `ansatz::nonlin::NewtonSolver` | in the program, on all ranks together |
+| One, between known bounds | `ansatz::nonlin::solve_bracketed`, `ansatz::nonlin::solve_increasing` | in a kernel |
+| A few | `ansatz::nonlin::solve_newton` | in a kernel |
+
+## Large systems
+
+An equation is an object with three functions. `residual` calculates `G(u)`. `jvp` multiplies the
+Jacobian by a vector, and `jvp_setup` prepares that for a new `u`. The Jacobian itself is never
+stored:
+
+<CppSnippet file="guides/nonlin_tests.cpp" tag="equation" />
+
+- If a result cannot be calculated, for example because a density is negative, return
+  `core::recoverable(...)`. After a failure of `residual`, the solver tries a shorter step.
+- On several ranks, refresh ghost values with `u.refresh_ghosts()` before reading them. A rank with a
+  failure still has to do all of its communication, as the others do not know of it yet. See
+  `ansatz::nonlin::NonlinearEquation`.
+- `ansatz::core::jvp` can calculate the derivatives with Enzyme.
+
+Newton's method needs a solver for the linear system of each step, such as `ansatz::linalg::Gmres`:
+
+<CppSnippet file="guides/nonlin_tests.cpp" tag="solve" />
+
+A success means that the largest entry of the residual is within the tolerance. If a solve fails, the
+error code tells why, see `ansatz::nonlin::SolveError`, and `u` is the last state that was reached. In
+both cases, `solver.last_statistics()` has the number of steps and more. To watch a solve, add a function
+with `solver.add_monitor(f)`.
+
+The longest step is 1000 times as long as the guess by default, or 1 if that is more. This is too
+short from a guess of 0 if the solution is much larger than 1, so the example sets
+`.max_step_length`. A time stepper asks for no limit, unless you set one.
+
+### Units
+
+Unknowns such as density and energy have very different sizes. Pass two vectors that make them
+comparable, with about 1 / (the typical size) for each entry:
+
+```cpp
+solver.solve(equation, u, {.unknowns = &unknown_scale, .residual = &residual_scale});
+```
+
+All tolerances and norms are then those of the scaled vectors.
+
+### Choices
+
+The solver follows [KINSOL](https://sundials.readthedocs.io/en/latest/kinsol) of the SUNDIALS library,
+and its defaults are the same. `ansatz::nonlin::NewtonSettings` lists all options:
+
+<CppSnippet file="guides/nonlin_tests.cpp" tag="settings" />
+
+- **How far to go in each step.** `Strategy::full_step` is the default, and needs a guess close to the
+  solution. `Strategy::line_search` shortens a step until the residual is smaller, and so works from
+  more guesses.
+- **How accurately to solve the linear systems.** Far from the solution, an accurate step is wasted
+  work. `Forcing::choice_1` and `Forcing::choice_2` adapt the accuracy to the progress so far.
+  `Forcing::constant` keeps it the same.
+- A linear solver that misses its tolerance is no failure as long as it made some progress. Set
+  `.require_linear_tolerance = true` to change that.
+
+### Preconditioners
+
+An equation can have a function `precondition`, which solves the linear system roughly. If its
+preparation is expensive, put it in `precondition_setup`:
+
+<CppSnippet file="guides/nonlin_tests.cpp" tag="preconditioner" />
+
+The solver calls the setup at the start of a solve, after ten steps with the same preconditioner, and
+after a step that changed `u` a lot. If it finds no good step with an old one,
+it usually sets up a new one and tries again.
+For other times, pass a schedule to `set_refresh_schedule`, such as `ansatz::nonlin::RefreshIfOutdated`
+with other numbers, or one of those in `ansatz::core`. With `.at_start = false`, as in the settings above,
+the next solve starts with the old preconditioner. Call `solver.refresh_preconditioner()` when the
+equation has changed too much for that.
+
+## A few unknowns in a kernel
+
+These functions allocate nothing and return a `ansatz::nonlin::PointSolveError`. With
+`ansatz::core::Simd` numbers, each lane has its own equation.
+
+With bounds on both sides, the solution is found from any guess. This one increases, so
+`solve_increasing` is the faster choice:
+
+<CppSnippet file="guides/nonlin_tests.cpp" tag="temperature" />
+
+`solve_newton` takes full steps, so the guess has to be near the solution:
+
+<CppSnippet file="guides/nonlin_tests.cpp" tag="point-newton" />
+
+- Both examples return the derivatives along with the value. If a function returns only the value,
+  Enzyme differentiates it. Then link the program to the CMake target
+  <code>ansatz::derivatives</code>.
+- Do not differentiate a kernel through the iterations of a solve. State the derivative of the solution
+  with `ansatz::core::WithDerivative`.
