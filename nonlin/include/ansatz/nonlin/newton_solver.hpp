@@ -37,20 +37,32 @@ namespace ansatz::nonlin {
 /// The options of `NewtonSolver`. The defaults of both tolerances are meant for `double`, so set
 /// larger ones for vectors of `float`.
 struct NewtonSettings {
-  /// Largest entry of the residual that counts as solved. The default is the cube root of the
-  /// rounding error of `double`.
+  /// Largest entry of the scaled residual that counts as solved. The default is the cube root of
+  /// the rounding error of `double`.
   double residual_tolerance = 6.055454452393343e-06;
-  /// Largest 2-norm of a step after which the solver gives up with `SolveError::step_too_small`,
-  /// unless the residual is small. The default is the square of the other one.
+  /// Largest 2-norm of a scaled step after which the solver gives up with
+  /// `SolveError::step_too_small`, unless the residual is small. The default is the square of the
+  /// other one.
   ///
   /// It is absolute, and suits unknowns of about size 1. With much smaller ones, a useful step
   /// counts as tiny. With much larger ones, rounding errors keep the steps above it, and a solve
-  /// without progress uses all iterations.
+  /// without progress uses all iterations. `Scales::unknowns` avoids both.
   double step_tolerance = 3.666852862501022e-11;
   int max_iterations = 200; ///< Most steps in one solve.
   /// How accurately the linear system of each step is solved: the largest norm of its residual, as
-  /// a fraction of the norm of the residual of the equation. Both norms are 2-norms.
+  /// a fraction of the norm of the residual of the equation. Both norms are scaled 2-norms.
   double forcing_constant = 0.1;
+};
+
+/// What makes the entries of vectors comparable if they have different units.
+///
+/// Each entry is multiplied by that of its scale before a norm is taken, so a scale is about 1 / (a
+/// typical size of the entry). No entry of a scale is 0.
+///
+/// @tparam V Type of the vectors.
+template <class V> struct Scales {
+  const V* unknowns = nullptr; ///< For the unknowns and the steps, or null for 1 everywhere.
+  const V* residual = nullptr; ///< For the residual, or null for 1 everywhere.
 };
 
 namespace detail {
@@ -78,6 +90,7 @@ template <class V> struct LinearSystem {
   const V& b;
   V& x;
   double tolerance;
+  const V* scale;
   int iterations = 0; // set by the solver
 };
 
@@ -137,7 +150,8 @@ public:
   NewtonSolver& add_linear_solver(S& solver) {
     if (solve_linear_) core::fatal("Newton's method has a linear solver already");
     solve_linear_ = [&solver](detail::LinearSystem<V>& system) {
-      auto result = solver.solve(system.jacobian, system.b, system.x, system.tolerance);
+      auto result =
+          solver.solve(system.jacobian, system.b, system.x, system.tolerance, system.scale);
       system.iterations = static_cast<int>(solver.last_statistics().step);
       return std::move(result).transform_error(
           [](auto /*error*/) { return SolveError::linear_solve_failed; });
@@ -163,14 +177,16 @@ public:
   /// @param[in,out] u The guess, which becomes the solution. After a failure, it is the last state
   ///   whose residual could be computed, to which the norms in `last_statistics()` belong. If that
   ///   of the guess could not be computed, it is the guess, and the norms are NaN.
-  /// @return A success if the largest entry of the residual is within the tolerance. All ranks
-  ///   return the same error code.
+  /// @param scales What makes the entries of the unknowns and of the residual comparable. Leave
+  ///   them out if they are so already.
+  /// @return A success if the largest entry of the scaled residual is within the tolerance. All
+  ///   ranks return the same error code.
   /// @throws core::FatalError if there is no linear solver, or if this solver was not connected to
   ///   the registry.
-  /// @pre `u` has the layout of the solver, and `ansatz::core::MemoryRegistry::allocate` was
-  ///   called.
+  /// @pre `u` and the scales have the layout of the solver, and
+  ///   `ansatz::core::MemoryRegistry::allocate` was called.
   template <NonlinearEquation<V> E>
-  core::Result<void, SolveError> solve(E&& equation, V& u) {
+  core::Result<void, SolveError> solve(E&& equation, V& u, const Scales<V>& scales = {}) {
     if (!solve_linear_) {
       core::fatal("Newton's method needs a linear solver: call add_linear_solver before solve");
     }
@@ -179,7 +195,7 @@ public:
     }
     statistics_ = {};
     storage_->step.zero();
-    if (auto evaluated = evaluate(equation, u); !evaluated) return evaluated;
+    if (auto evaluated = evaluate(equation, u, scales); !evaluated) return evaluated;
 
     while (!(statistics_.residual_max <= settings_.residual_tolerance)) {
       if (statistics_.step > 0 && statistics_.step_norm <= settings_.step_tolerance) {
@@ -188,11 +204,11 @@ public:
       if (statistics_.step == settings_.max_iterations) {
         return failure(SolveError::max_iterations, "used all iterations");
       }
-      if (auto solved = compute_step(equation, u); !solved) return solved;
+      if (auto solved = compute_step(equation, u, scales.residual); !solved) return solved;
       // TODO: shorten steps that do not reduce the residual, or lead to a state without one.
       V& trial = storage_->trial;
       trial = u - storage_->step;
-      if (auto evaluated = evaluate(equation, trial); !evaluated) return evaluated;
+      if (auto evaluated = evaluate(equation, trial, scales); !evaluated) return evaluated;
       u = trial;
       ++statistics_.step;
     }
@@ -220,22 +236,25 @@ private:
   ///
   /// @param equation The equation.
   /// @param u The state after `storage_->step`.
+  /// @param scales Scales for the norms.
   /// @return Whether it succeeded on all ranks. If not, the norms in the statistics stay the same.
-  core::Result<void, SolveError> evaluate(auto& equation, const V& u) {
+  core::Result<void, SolveError> evaluate(auto& equation, const V& u, const Scales<V>& scales) {
     const V& residual = storage_->residual;
     ++statistics_.residual_evaluations;
     Evaluation evaluated = equation.residual(u, storage_->residual);
     const auto [residual_norm, step_norm, failures] = core::sum_over_ranks(
-        layout_.context(), residual.local_norm(), storage_->step.local_norm(),
-        core::local_count(!evaluated));
+        layout_.context(), local_norm(residual, scales.residual),
+        local_norm(storage_->step, scales.unknowns), core::local_count(!evaluated));
     if (failures > 0) return agree(std::move(evaluated));
     if (!std::isfinite(residual_norm)) {
       return core::recoverable(SolveError::evaluation_failed,
                                "the residual has a norm that is not finite");
     }
-    statistics_.residual_norm = static_cast<double>(residual_norm);
-    statistics_.step_norm = static_cast<double>(step_norm);
-    statistics_.residual_max = static_cast<double>(residual.max_norm());
+    statistics_.residual_norm = residual_norm;
+    statistics_.step_norm = step_norm;
+    statistics_.residual_max = static_cast<double>(
+        scales.residual == nullptr ? residual.max_norm()
+                                   : residual.weighted_max_norm(*scales.residual));
     return core::ok();
   }
 
@@ -243,9 +262,10 @@ private:
   ///
   /// @param equation The equation.
   /// @param u The state, whose residual is in `storage_->residual`.
+  /// @param scale Scale of the residual, or null.
   /// @return Whether it succeeded, the same on all ranks.
   template <class E>
-  core::Result<void, SolveError> compute_step(E& equation, const V& u) {
+  core::Result<void, SolveError> compute_step(E& equation, const V& u, const V* scale) {
     if (auto prepared = agree(equation.jvp_setup(u)); !prepared) return prepared;
     detail::EquationOperator<V> jacobian{.function = [&equation, &u](const V& v, V& out) {
       return equation.jvp(u, v, out);
@@ -255,7 +275,8 @@ private:
         .jacobian = jacobian,
         .b = storage_->residual,
         .x = storage_->step,
-        .tolerance = settings_.forcing_constant * statistics_.residual_norm};
+        .tolerance = settings_.forcing_constant * statistics_.residual_norm,
+        .scale = scale};
     core::Result<void, SolveError> solved = solve_linear_(system);
     statistics_.linear_iterations += system.iterations;
     statistics_.jvp_evaluations += jacobian.applications;
@@ -269,6 +290,16 @@ private:
                       " of Newton's method was not solved: " + failure.message;
     if (failures > 0) failure.error_code = SolveError::evaluation_failed;
     return failure;
+  }
+
+  /// What this rank adds to the 2-norm of a scaled vector.
+  ///
+  /// @param x The vector.
+  /// @param scale What each entry is multiplied by, or null.
+  /// @return The part, to share a message with others.
+  static core::LocalNorm<double> local_norm(const V& x, const V* scale) {
+    return {{scale == nullptr ? x.local_norm().numbers[0]
+                              : x.local_wrms_norm(*scale).numbers[0]}};
   }
 
   /// Tells all ranks whether a function of the equation failed on one of them.
