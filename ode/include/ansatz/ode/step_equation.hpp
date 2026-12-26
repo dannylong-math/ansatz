@@ -14,12 +14,14 @@ namespace ansatz::ode::detail {
 // The functions of an equation F(t, u, u_dot) = 0. All of them set every entry of their output.
 template <core::DistributedVector V> struct ImplicitFunctions {
   std::function<EvaluationResult(double, const V&, const V&, V&)> residual;
+  std::function<EvaluationResult(double, const V&, const V&)> jvp_setup; // or empty
   std::function<EvaluationResult(double, const V&, const V&, const V&, const V&, V&)> jvp;
 };
 
 // How often each of them was called.
 struct ImplicitCounts {
   std::size_t residual = 0;
+  std::size_t jvp_setup = 0;
   std::size_t jvp = 0;
 };
 
@@ -37,7 +39,9 @@ template <core::DistributedVector V> struct StepEquation {
   }
   EvaluationResult jvp_setup(const V& u) {
     differentiate(u, u_dot);
-    return core::ok();
+    if (!functions.jvp_setup) return core::ok();
+    ++counts.jvp_setup;
+    return functions.jvp_setup(time, u, u_dot);
   }
   EvaluationResult jvp(const V& u, const V& v, V& out) {
     ++counts.jvp;

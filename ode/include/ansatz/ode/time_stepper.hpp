@@ -136,6 +136,7 @@ struct StepStatistics {
   std::size_t explicit_residual_evaluations = 0; ///< How often the explicit residual was called.
   std::size_t time_step_limit_evaluations = 0;   ///< How often the time step limit was called.
   std::size_t implicit_residual_evaluations = 0; ///< How often the implicit residual was called.
+  std::size_t jvp_setup_evaluations = 0;         ///< How often the setup for products was called.
   std::size_t jvp_evaluations = 0;      ///< How often the Jacobian was applied to a vector.
   std::size_t nonlinear_iterations = 0; ///< Iterations of the nonlinear solver in all steps.
   std::size_t linear_iterations = 0;    ///< Iterations of its linear solver in all steps.
@@ -236,6 +237,25 @@ public:
     if (implicit_.jvp) core::fatal("the time stepper has a Jacobian-vector product already");
     reject_empty(jvp, "Jacobian-vector product");
     implicit_.jvp = with_output<Output>(std::move(jvp));
+    return *this;
+  }
+
+  /// Sets a function that prepares for the products with the Jacobian at a new state. It can be
+  /// left out.
+  ///
+  /// @param setup The function, of which the stepper keeps a copy. To share data with the function
+  ///   for the products, let both refer to the same object.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already, or if the function is an empty
+  ///   `std::function` or a null pointer.
+  template <JacobianVectorProductSetup<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_jvp_setup(F setup) {
+    if (implicit_.jvp_setup) {
+      core::fatal("the time stepper has a setup for Jacobian-vector products already");
+    }
+    reject_empty(setup, "setup for Jacobian-vector products");
+    implicit_.jvp_setup = std::move(setup);
     return *this;
   }
 
@@ -688,6 +708,7 @@ private:
                                      .work = work_[4]};
     auto solved = solve_nonlinear_(equation, next, weights, residual_scale, statistics_);
     statistics_.implicit_residual_evaluations += equation.counts.residual;
+    statistics_.jvp_setup_evaluations += equation.counts.jvp_setup;
     statistics_.jvp_evaluations += equation.counts.jvp;
     if (!solved) return solved;
     return finish_step(planned.time, next, u);

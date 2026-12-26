@@ -140,6 +140,35 @@ const suite<"backward Euler"> backward_euler_suite = [] {
     expect(approx(s.u.owned_values()[0], (std::sqrt(5.0) - 1) / 2, 1e-7));
   };
 
+  tag("fn:ansatz::ode::TimeStepper::add_jvp_setup") / "is called before the products at each state"_test = [] {
+    ImplicitSetup<double> s;
+    ode::TimeStepper stepper({.end_time = 1, .time_step = 0.5, .method = backward_euler}, s.layout);
+    double slope = 0;  // for the state of the last setup, in the first number
+    double prepared_rate = 0;
+    double prepared_time = 0;
+    stepper
+        .add_implicit_residual(implicit_entrywise<double>([](double, double u, double u_dot) { return u_dot + 4 * u * u; }))
+        .add_jvp_setup([&](double t, const Vector& u, const Vector& u_dot) -> ode::EvaluationResult {
+          slope = 8 * u.owned_values()[0];
+          prepared_rate = u_dot.owned_values()[0];
+          prepared_time = t;
+          return core::ok();
+        })
+        .add_jvp([&](double t, const Vector& u, const Vector& u_dot, const Vector& v, const Vector& v_dot,
+                     Vector& out) -> ode::EvaluationResult {
+          expect(that % prepared_time == t);
+          expect(that % slope == 8 * u.owned_values()[0]);
+          expect(that % prepared_rate == u_dot.owned_values()[0]);
+          out += v_dot + slope * v;
+          return core::ok();
+        });
+    s.connect_and_start(stepper, 1, 1);
+    expect(static_cast<bool>(stepper.solve(s.u)));
+    const ode::StepStatistics& statistics = stepper.statistics();
+    expect(that % statistics.jvp_setup_evaluations > 2U);
+    expect(that % statistics.jvp_setup_evaluations == statistics.nonlinear_iterations);
+  };
+
   tag("fn:ansatz::ode::TimeStepper::solve") / "a missing part is an error before the first step"_test = [] {
     ImplicitSetup<double> s;
     ode::TimeStepper stepper({.end_time = 1, .time_step = 1, .method = backward_euler}, s.layout);
