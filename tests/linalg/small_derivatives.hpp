@@ -200,6 +200,23 @@ const suite<"small derivatives"> small_derivatives_suite = [] {
         }
       } | all_types{};
 
+  tag("fn:ansatz::core::jvp") / tag("fn:ansatz::linalg::SmallMatrix") /
+      tag("fn:ansatz::linalg::outer") / "differentiates sums and products of matrices"_test =
+      []<class T>() {
+        // f = x x^T - x_0 a has the derivative x d^T + d x^T - d_0 a along d.
+        const SmallMatrix<T, 3, 3> a({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}});
+        const auto f = [&](const SmallVector<T, 3>& x) { return outer(x, x) - x[0] * a; };
+        const auto x = sample<T>();
+        const SmallVector<T, 3> d{2, 1, -1};
+        const auto slopes = core::jvp(f, x, d).derivative;
+        for (std::size_t i = 0; i < 3; ++i) {
+          for (std::size_t j = 0; j < 3; ++j) {
+            const T want = x[i] * d[j] + d[i] * x[j] - 2 * a[i, j];
+            expect(core::all_of(slopes[i, j] == want)) << i << j;
+          }
+        }
+      } | all_types{};
+
   // Enzyme 0.0.263 is easily wrong about constants of which some are replaced. The next tests fail
   // with it if the conversion to another type of number is a loop.
   static constexpr SmallMatrix<double, 3, 3> constants({{0, 1, 2}, {3, 1, -1}, {1, 4, 1}});

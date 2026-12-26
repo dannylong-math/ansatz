@@ -26,6 +26,7 @@ namespace ansatz::linalg {
 ///                                    {4, 5, 6}});
 /// a[1, 0] = 7;                                // row 1, column 0
 /// linalg::SmallVector<Real, 2> y = a * x;
+/// a += outer(y, x) - 2 * a;
 /// ```
 ///
 /// If `T` is a `Simd`, each lane is a separate matrix. The numbers are stored row by row.
@@ -125,6 +126,82 @@ public:
     return product;
   }
 
+  /// @name Sums and multiples
+  /// The usual operators, number by number. Each returns a matrix.
+  /// @{
+
+  /// Adds a matrix.
+  ///
+  /// @param a The matrix to add.
+  /// @return This matrix.
+  ANSATZ_FUNCTION constexpr SmallMatrix& operator+=(const SmallMatrix& a) {
+    for (std::size_t i = 0; i < size(); ++i) values_[i] += a.values_[i];
+    return *this;
+  }
+
+  /// Subtracts a matrix.
+  ///
+  /// @param a The matrix to subtract.
+  /// @return This matrix.
+  ANSATZ_FUNCTION constexpr SmallMatrix& operator-=(const SmallMatrix& a) {
+    for (std::size_t i = 0; i < size(); ++i) values_[i] -= a.values_[i];
+    return *this;
+  }
+
+  /// Multiplies all numbers by the same factor.
+  ///
+  /// @param a The factor.
+  /// @return This matrix.
+  ANSATZ_FUNCTION constexpr SmallMatrix& operator*=(const T& a) {
+    const T factor = a; // a copy, as `a` may be one of the numbers
+    for (T& value : values_) value *= factor;
+    return *this;
+  }
+
+  /// The sum of two matrices.
+  ///
+  /// @param a First matrix.
+  /// @param b Second matrix.
+  /// @return \f$a + b\f$.
+  [[nodiscard]] ANSATZ_FUNCTION friend constexpr SmallMatrix operator+(SmallMatrix a,
+                                                                       const SmallMatrix& b) {
+    a += b;
+    return a;
+  }
+
+  /// The difference of two matrices.
+  ///
+  /// @param a First matrix.
+  /// @param b The matrix to subtract.
+  /// @return \f$a - b\f$.
+  [[nodiscard]] ANSATZ_FUNCTION friend constexpr SmallMatrix operator-(SmallMatrix a,
+                                                                       const SmallMatrix& b) {
+    a -= b;
+    return a;
+  }
+
+  /// The matrix with the opposite sign.
+  ///
+  /// @param a The matrix.
+  /// @return \f$-a\f$.
+  [[nodiscard]] ANSATZ_FUNCTION friend constexpr SmallMatrix operator-(SmallMatrix a) {
+    for (T& value : a.values_) value = -value;
+    return a;
+  }
+
+  /// A multiple of a matrix.
+  ///
+  /// @param factor The factor. It comes first, as for a `SmallVector`.
+  /// @param a The matrix.
+  /// @return The matrix, with each number multiplied by the factor.
+  [[nodiscard]] ANSATZ_FUNCTION friend constexpr SmallMatrix operator*(const T& factor,
+                                                                       SmallMatrix a) {
+    a *= factor;
+    return a;
+  }
+
+  /// @}
+
   /// Multiplies a vector by the matrix, as every linear operator does.
   ///
   /// Kernels write `y = a * x` instead, which gives no result to look at.
@@ -161,5 +238,25 @@ SmallMatrix(const T (&)[Rows][Columns]) -> SmallMatrix<T, Rows, Columns>;
 /// A matrix with the size and the type of what `ansatz::core::jacobian` returns.
 template <core::Number T, std::size_t Rows, std::size_t Columns>
 SmallMatrix(const std::array<std::array<T, Columns>, Rows>&) -> SmallMatrix<T, Rows, Columns>;
+
+/// The outer product of two vectors, such as the flux of what moves with a velocity.
+///
+/// ```cpp
+/// const linalg::SmallMatrix<Real, 2, 3> flux = outer(u, velocity) - diffusivity * gradient;
+/// ```
+///
+/// @param x Vector with one number for each row.
+/// @param y Vector with one number for each column.
+/// @return The matrix \f$x y^T\f$, with the numbers \f$x_i y_j\f$.
+// TODO(blas): ger.
+template <core::Number T, std::size_t Rows, std::size_t Columns>
+[[nodiscard]] ANSATZ_FUNCTION constexpr SmallMatrix<T, Rows, Columns>
+outer(const SmallVector<T, Rows>& x, const SmallVector<T, Columns>& y) {
+  SmallMatrix<T, Rows, Columns> product;
+  for (std::size_t i = 0; i < Rows; ++i) {
+    for (std::size_t j = 0; j < Columns; ++j) product[i, j] = x[i] * y[j];
+  }
+  return product;
+}
 
 } // namespace ansatz::linalg
