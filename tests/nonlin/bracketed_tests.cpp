@@ -14,6 +14,7 @@
 #include <concepts>
 #include <cstddef>
 #include <limits>
+#include <numbers>
 #include <tuple>
 
 namespace {
@@ -22,6 +23,7 @@ namespace core = ansatz::core;
 using ansatz::nonlin::PointSolveError;
 using ansatz::nonlin::PointSolveSettings;
 using ansatz::nonlin::solve_bracketed;
+using ansatz::nonlin::solve_increasing;
 using core::Simd;
 using core::ValueAndDerivative;
 using small_support::all_types;
@@ -224,7 +226,7 @@ const suite<"bracketed solve"> bracketed_suite = [] {
         double x = 1;
         expect(solve_bracketed(f, 1, 2, x) == PointSolveError::none);
         expect(that % x >= 1.0);
-        expect(approx(x, 1.0, 1e-10));
+        expect(approx(x, 1 + 1e-12, 1e-10));
       };
 
   tag("fn:ansatz::nonlin::solve_bracketed") / "stops as the settings say"_test = [] {
@@ -380,5 +382,239 @@ const suite<"bracketed solve"> bracketed_suite = [] {
         expect(that % x[0] == 0.5625);
         expect(approx(x[1], std::cbrt(2.0), 1e-15));
       } | std::array{nan, 1.0, -1.0};
+};
+
+// The hard problems that rise, and others.
+const std::array rising_problems{
+    hard_problems[0], hard_problems[2], hard_problems[3], hard_problems[4], hard_problems[7],
+    hard_problems[8], hard_problems[9], hard_problems[11],
+    Problem{"slope with the wrong sign", [](double x) { return x * x * x - 2; },
+            [](double x) { return -3 * x * x; }, 0, 3, 3, std::cbrt(2.0)},
+    Problem{"undefined slope", [](double x) { return x * x * x - 2; },
+            [](double) { return nan; }, 0, 3, 1, std::cbrt(2.0)},
+    Problem{"root at the lower bound", [](double x) { return x - 2; }, [](double) { return 1.0; },
+            2, 4, 3, 2},
+    Problem{"root at the upper bound", [](double x) { return x - 4; }, [](double) { return 0.1; },
+            2, 4, 3, 4},
+    Problem{"both bounds are the root", [](double x) { return x - 2; }, [](double) { return 1.0; },
+            2, 2, 0, 2}};
+
+const suite<"solve of an increasing function"> increasing_suite = [] {
+  tag("fn:ansatz::nonlin::solve_increasing") / "does not evaluate the bounds needlessly"_test =
+      []<class T>() {
+        // x^2 = 2, 3, ..., where the function is not defined at the bounds.
+        int evaluations = 0;
+        const auto f = [&](const T& x) {
+          ++evaluations;
+          expect(core::all_of(x > 0 && x < 20));
+          const T square = each_lane<T>([](int l) { return 2.0 + l; });
+          return ValueAndDerivative<T>{x * x - square, 2 * x};
+        };
+        T x = each_lane<T>([](int l) { return std::sqrt(2.0 + l) * (1 + 1e-3); });
+        auto error = PointSolveError::none;
+        const int allocated = count_allocations([&] { error = solve_increasing(f, 0, 20, x); });
+        expect(error == PointSolveError::none);
+        expect(that % allocated == 0);
+        expect(that % evaluations <= 3);
+        for (int l = 0; l < lanes<T>; ++l) {
+          const double want = std::sqrt(2.0 + l);
+          expect(approx(double{lane(x, l)}, want, is_single<T> ? 1e-6 : 2e-15)) << "lane=" << l;
+        }
+      } | all_types{};
+
+  tag("fn:ansatz::nonlin::solve_increasing") /
+      "solves hard problems without leaving the bounds"_test = []<class T>() {
+        for (const auto& problem : rising_problems) {
+          int evaluations = 0;
+          const double width = problem.upper - problem.lower;
+          T x = each_lane<T>([&](int l) {
+            return l == 0 ? problem.guess : problem.lower + width * l / lanes<T>;
+          });
+          const auto f = in_bounds<T>(problem, evaluations);
+          expect(solve_increasing(f, T(static_cast<float>(problem.lower)),
+                                  T(static_cast<float>(problem.upper)),
+                                  x) == PointSolveError::none)
+              << problem.name;
+          expect(that % evaluations <= 90) << problem.name;
+          for (int l = 0; l < lanes<T>; ++l) {
+            expect(approx(double{lane(x, l)}, problem.root, is_single<T> ? 1e-4 : 1e-9))
+                << problem.name << "lane=" << l;
+          }
+        }
+      } | all_types{};
+
+  tag("fn:ansatz::nonlin::solve_increasing") / "one lane that fails is enough"_test =
+      []<class T>() {
+        // The solution is 0.5, or -1, 2, 1e30 or undefined in one lane.
+        const auto expect_error = [](PointSolveError want, double solution, double upper = 1) {
+          for (int bad = 0; bad < lanes<T>; ++bad) {
+            for (const float guess : {0.75F, 0.0F, 1.0F, -7.0F}) {
+              int evaluations = 0;
+              const auto f = [&](const T& x) {
+                ++evaluations;
+                return ValueAndDerivative<T>{
+                    x - each_lane<T>([&](int l) { return l == bad ? solution : 0.5; }), 1};
+              };
+              const T end = each_lane<T>([&](int l) { return l == bad ? upper : 1; });
+              T x = guess;
+              const auto error = solve_increasing(f, 0, end, x);
+              expect(that % static_cast<int>(error) == static_cast<int>(want))
+                  << "bad=" << bad << "solution=" << solution << "guess=" << guess;
+              expect(core::all_of(x == T(guess))) << "x stays as it was";
+              expect(that % evaluations <= 2);
+            }
+          }
+        };
+        using enum PointSolveError;
+        expect_error(no_sign_change, -1);
+        expect_error(no_sign_change, 2);
+        expect_error(no_sign_change, 1e30);
+        expect_error(no_sign_change, infinity);
+        expect_error(no_sign_change, -infinity);
+        expect_error(no_sign_change, 0.5, 0);  // both bounds are 0
+        expect_error(undefined_value, nan);
+        expect_error(invalid_bounds, 0.5, -1);
+        expect_error(invalid_bounds, 0.5, nan);
+        expect_error(invalid_bounds, 0.5, infinity);
+      } | all_types{};
+
+  // The value at the solution is a rounding error, and Newton's step is too small to change x.
+  tag("fn:ansatz::nonlin::solve_increasing") / tag("fn:ansatz::nonlin::solve_bracketed") /
+      "is fast if the guess is exact up to rounding"_test = []<class T>() {
+        for (const float sign : {1.0F, -1.0F}) {
+          int evaluations = 0;
+          const auto f = [&](const T& x) {
+            ++evaluations;
+            return ValueAndDerivative<T>{800 * (x - 300) + T(sign * 1e-6F), 800};
+          };
+          const T allowed = 1e-4F;  // three times the distance between two numbers
+          T x = 300;
+          expect(solve_increasing(f, 100, 5000, x) == PointSolveError::none);
+          expect(that % evaluations <= 2);
+          expect(core::all_of(core::abs(x - 300) <= allowed));
+          evaluations = 0;
+          x = 300;
+          expect(solve_bracketed(f, 100, 5000, x) == PointSolveError::none);
+          expect(that % evaluations <= 4) << "two of them at the bounds";
+          expect(core::all_of(core::abs(x - 300) <= allowed));
+        }
+      } | std::tuple<float, Simd<float, 8>>{};
+
+  // The guess is where the function is so steep that Newton's step does not change x.
+  tag("fn:ansatz::nonlin::solve_increasing") / tag("fn:ansatz::nonlin::solve_bracketed") /
+      "does not stop at a steep place away from the solution"_test = [] {
+        const auto wave = [](double x) {
+          const double steep = 1e17 * (x - 1);
+          return ValueAndDerivative<double>{x - 2 + 0.1 * std::atan(steep),
+                                            1 + 1e16 / (1 + steep * steep)};
+        };
+        const auto root = [](float x) {
+          const float distance = std::abs(x - 1) + 1e-15F;
+          const float value = (x - 1) / std::sqrt(distance);
+          return ValueAndDerivative<float>{
+              value - 0.5F, (distance - std::abs(x - 1) / 2) / (distance * std::sqrt(distance))};
+        };
+        double x = 1;
+        expect(solve_increasing(wave, 0, 3, x) == PointSolveError::none);
+        expect(approx(x, 2 - 0.05 * std::numbers::pi, 1e-9));
+        x = 1;
+        expect(solve_bracketed(wave, 0, 3, x) == PointSolveError::none);
+        expect(approx(x, 2 - 0.05 * std::numbers::pi, 1e-9));
+        float y = 1;
+        expect(solve_increasing(root, 0, 3, y) == PointSolveError::none);
+        expect(approx(y, 1.25F, 1e-5F));
+        y = 1;
+        expect(solve_bracketed(root, 0, 3, y) == PointSolveError::none);
+        expect(approx(y, 1.25F, 1e-5F));
+      };
+
+  tag("fn:ansatz::nonlin::solve_increasing") / tag("fn:ansatz::nonlin::solve_bracketed") /
+      "needs few more evaluations than bisection if all steps are tiny"_test = [] {
+        for (const double guess : {0.5, 1.0, 2.9}) {
+          int evaluations = 0;
+          const auto f = [&](double x) {
+            ++evaluations;
+            return ValueAndDerivative<double>{x - 2, 1e20};
+          };
+          const double halvings = std::log2(3 / 2e-10);
+          double x = guess;
+          expect(solve_increasing(f, 0, 3, x) == PointSolveError::none);
+          expect(approx(x, 2.0, 5e-10));
+          expect(that % evaluations <= halvings + 13) << "guess=" << guess;
+          evaluations = 0;
+          x = guess;
+          expect(solve_bracketed(f, 0, 3, x) == PointSolveError::none);
+          expect(approx(x, 2.0, 5e-10));
+          expect(that % evaluations <= halvings + 13) << "guess=" << guess;
+        }
+      };
+
+  tag("fn:ansatz::nonlin::solve_increasing") /
+      "returns the bound if the solution is just outside"_test = [] {
+        // From the guess, two small steps lead to 1, or by symmetry from the other side.
+        for (const double side : {1.0, -1.0}) {
+          const double solution = 1 - side * 1e-11;
+          int evaluations = 0;
+          const auto f = [&](double x) {
+            ++evaluations;
+            const double distance = x - solution;
+            return ValueAndDerivative<double>{distance, evaluations == 1 ? 5.0 / 3 : 1};
+          };
+          double x = 1 + side * 4e-11;
+          const auto error = side > 0 ? solve_increasing(f, 1, 2, x) : solve_increasing(f, 0, 1, x);
+          expect(error == PointSolveError::none);
+          expect(that % x == 1.0);
+        }
+      };
+
+  tag("fn:ansatz::nonlin::solve_increasing") / "evaluates each bound at most once"_test = [] {
+    for (const auto& problem : rising_problems) {
+      for (int part = 0; part <= 10; ++part) {
+        int at_lower = 0;
+        int at_upper = 0;
+        const auto f = [&](double x) {
+          at_lower += x == problem.lower ? 1 : 0;
+          at_upper += x == problem.upper ? 1 : 0;
+          return ValueAndDerivative<double>{problem.value(x), problem.slope(x)};
+        };
+        double x = problem.lower + (problem.upper - problem.lower) * part / 10;
+        expect(solve_increasing(f, problem.lower, problem.upper, x) == PointSolveError::none);
+        expect(that % at_lower <= 1) << problem.name << "part=" << part;
+        expect(that % at_upper <= 1) << problem.name << "part=" << part;
+      }
+    }
+  };
+
+  tag("fn:ansatz::nonlin::solve_increasing") /
+      "checks the sign also if the bounds are closer than the tolerance"_test = [] {
+        const auto f = [](double x) { return ValueAndDerivative<double>{x - 3, 1}; };
+        for (const double lower : {2.0, 4.0}) {
+          const double upper = lower + 1e-12;
+          for (const double guess : {lower, upper, lower + 0.5e-12}) {
+            double x = guess;
+            expect(solve_increasing(f, lower, upper, x) == PointSolveError::no_sign_change);
+            expect(that % x == guess);
+          }
+        }
+      };
+
+  tag("fn:ansatz::nonlin::solve_increasing") / "a lane does not depend on the others"_test = [] {
+    using Batch = Simd<double, 4>;
+    for (const auto& problem : rising_problems) {
+      const Batch guesses([&](int l) {
+        return l == 0 ? problem.guess
+                      : problem.lower + (problem.upper - problem.lower) * (l * l + 1) / 11;
+      });
+      int evaluations = 0;
+      const auto f = in_bounds<Batch>(problem, evaluations);
+      Batch together = guesses;
+      expect(solve_increasing(f, problem.lower, problem.upper, together) == PointSolveError::none);
+      for (int l = 0; l < 4; ++l) {
+        Batch alone = guesses[l];
+        expect(solve_increasing(f, problem.lower, problem.upper, alone) == PointSolveError::none);
+        expect(that % together[l] == alone[l]) << problem.name << "lane=" << l;
+      }
+    }
+  };
 };
 }  // namespace
