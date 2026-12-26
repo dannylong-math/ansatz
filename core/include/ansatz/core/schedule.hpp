@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -242,5 +243,131 @@ private:
   /// When it was asked last. Infinity before the first question.
   double last_time_ = std::numeric_limits<double>::infinity();
 };
+
+namespace detail {
+
+// The time that a schedule asks for, or infinity if it does not ask for a time to come.
+template <class Statistics, Schedule<Statistics> S>
+[[nodiscard]] double requested_time(S& schedule, const Statistics& statistics) {
+  if constexpr (TimedSchedule<S, Statistics>) {
+    const double time = schedule.next_time(statistics);
+    if (time > static_cast<double>(statistics.time)) return time;
+  }
+  return std::numeric_limits<double>::infinity();
+}
+
+} // namespace detail
+
+/// A schedule that is due when at least one of several schedules is.
+///
+/// ```cpp
+/// core::AnyOf(core::EverySteps(100), core::AtTimes{0.5, 2.0})
+/// ```
+///
+/// @tparam S Types of the schedules.
+template <class... S>
+  requires(sizeof...(S) > 0)
+class AnyOf {
+public:
+  /// Combines schedules.
+  ///
+  /// @param schedules The schedules, of which copies are kept.
+  explicit constexpr AnyOf(S... schedules) : schedules_(std::move(schedules)...) {}
+
+  /// Asks all schedules, as each of them may keep a state.
+  ///
+  /// @param statistics What the schedules need.
+  /// @return `true` if one of them is due.
+  template <class Statistics>
+    requires(Schedule<S, Statistics> && ...)
+  [[nodiscard]] constexpr bool is_due(const Statistics& statistics) {
+    bool due = false;
+    std::apply([&](S&... schedule) { ((due = schedule.is_due(statistics) || due), ...); },
+               schedules_);
+    return due;
+  }
+
+  /// The first time that one of the schedules asks for.
+  ///
+  /// @param statistics What the schedules need.
+  /// @return The time, or infinity if there is none.
+  template <class Statistics>
+    requires(TimedSchedule<S, Statistics> || ...)
+  [[nodiscard]] double next_time(const Statistics& statistics) {
+    return std::apply(
+        [&](S&... schedule) {
+          return std::min({detail::requested_time(schedule, statistics)...});
+        },
+        schedules_);
+  }
+
+private:
+  std::tuple<S...> schedules_; ///< The schedules.
+};
+
+/// A schedule that is due when all of several schedules are, at the same step.
+///
+/// @tparam S Types of the schedules.
+template <class... S>
+  requires(sizeof...(S) > 0)
+class AllOf {
+public:
+  /// Combines schedules.
+  ///
+  /// @param schedules The schedules, of which copies are kept.
+  explicit constexpr AllOf(S... schedules) : schedules_(std::move(schedules)...) {}
+
+  /// Asks all schedules, as each of them may keep a state.
+  ///
+  /// @param statistics What the schedules need.
+  /// @return `true` if all of them are due.
+  template <class Statistics>
+    requires(Schedule<S, Statistics> && ...)
+  [[nodiscard]] constexpr bool is_due(const Statistics& statistics) {
+    bool due = true;
+    std::apply([&](S&... schedule) { ((due = schedule.is_due(statistics) && due), ...); },
+               schedules_);
+    return due;
+  }
+
+  /// The first time that one of the schedules asks for.
+  ///
+  /// They cannot all be due before the last one. But a step that passes the time of one schedule
+  /// makes that one due at the end of the step, so the size of the steps would decide.
+  ///
+  /// @param statistics What the schedules need.
+  /// @return The time, or infinity if there is none.
+  template <class Statistics>
+    requires(TimedSchedule<S, Statistics> || ...)
+  [[nodiscard]] double next_time(const Statistics& statistics) {
+    return std::apply(
+        [&](S&... schedule) {
+          return std::min({detail::requested_time(schedule, statistics)...});
+        },
+        schedules_);
+  }
+
+private:
+  std::tuple<S...> schedules_; ///< The schedules.
+};
+
+/// What a schedule says after a step, see `ask`.
+struct ScheduleAnswer {
+  bool is_due; ///< Whether it is due.
+  /// The next time at which it wants to be asked. Infinity if it does not ask for a time to come.
+  double next_time;
+};
+
+/// Asks a schedule whether it is due and when it wants to be asked next. For whoever owns a loop.
+///
+/// @param schedule Any schedule, with a `next_time` or without.
+/// @param statistics The state of the loop.
+/// @return Both answers.
+template <class Statistics, Schedule<Statistics> S>
+[[nodiscard]] ScheduleAnswer ask(S& schedule, const Statistics& statistics) {
+  const bool is_due = schedule.is_due(statistics);
+  return {.is_due = is_due,
+          .next_time = detail::requested_time(schedule, statistics)};
+}
 
 } // namespace ansatz::core

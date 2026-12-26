@@ -120,5 +120,9 @@ the statistics of the loop:
 <CppSnippet file="guides/core_tests.cpp" tag="schedule" />
 
 `run(100, EverySteps(10))` records every tenth residual. `ansatz::core::EverySteps` works with all
-statistics that have a member `step`, and `ansatz::core::Always` with any. For other rules, write
-a class with a function `is_due`, see `ansatz::core::Schedule`.
+statistics that have a member `step`, and `ansatz::core::Always` with any. If they have a member
+`time`, `ansatz::core::AtTimes` and `ansatz::core::EveryInterval` work too, and time steppers end
+their steps exactly at the times that these ask for.
+
+`ansatz::core::AnyOf` and `ansatz::core::AllOf` combine schedules. For other rules, write a class
+with a function `is_due`, see `ansatz::core::Schedule`.

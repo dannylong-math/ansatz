@@ -50,6 +50,15 @@ static_assert(not core::Schedule<core::EveryInterval, SolverStatistics>);
 static_assert(not core::Schedule<core::AtTimes, WholeTime>);
 static_assert(not core::TimedSchedule<core::EverySteps, TimeStatistics>);
 
+using Timed = core::AnyOf<core::AtTimes, core::EverySteps>;
+static_assert(core::TimedSchedule<Timed, TimeStatistics>);
+static_assert(core::TimedSchedule<core::AllOf<Timed, core::EverySteps>, TimeStatistics>);
+static_assert(not core::Schedule<Timed, SolverStatistics>);
+static_assert(core::Schedule<core::AnyOf<core::EverySteps, core::Always>, SolverStatistics>);
+static_assert(core::Schedule<core::AllOf<core::EverySteps, core::Always>, SolverStatistics>);
+static_assert(not core::TimedSchedule<core::AnyOf<core::EverySteps, core::Always>, TimeStatistics>);
+static_assert(not core::TimedSchedule<core::AllOf<core::EverySteps, core::Always>, TimeStatistics>);
+
 // Archetype: a schedule with nothing but what the concept lists. It can only be asked if it is
 // not const, as a schedule may keep a state.
 struct Once {
@@ -90,6 +99,14 @@ std::vector<double> due_times(core::Schedule<TimeStatistics> auto schedule,
   }
   return due;
 }
+
+// Is due every second time it is asked, and asks for a time that it is given.
+struct EverySecondQuestion {
+  double next = 0;
+  int questions = 0;
+  bool is_due(const TimeStatistics& /*statistics*/) { return ++questions % 2 == 0; }
+  [[nodiscard]] double next_time(const TimeStatistics& /*statistics*/) const { return next; }
+};
 
 constexpr double infinity = std::numeric_limits<double>::infinity();
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
@@ -203,6 +220,64 @@ const suite<"schedule"> schedule_suite = [] {
     expect(throws<core::FatalError>([] { core::EveryInterval{nan}; }));
     expect(throws<core::FatalError>([] { core::EveryInterval{infinity}; }));
     expect(throws<core::FatalError>([] { core::EveryInterval(1, nan); }));
+  };
+
+  tag("fn:ansatz::core::AnyOf") / "is due when one of the schedules is"_test = [] {
+    const core::AnyOf schedule(core::EverySteps(3), core::EverySteps(2));
+    expect(that % due_steps<SolverStatistics>(schedule, 7) == std::vector<int>{0, 2, 3, 4, 6});
+  };
+
+  tag("fn:ansatz::core::AllOf") / "is due when all of the schedules are"_test = [] {
+    const core::AllOf schedule(core::EverySteps(3), core::EverySteps(2));
+    expect(that % due_steps<SolverStatistics>(schedule, 13) == std::vector<int>{0, 6, 12});
+  };
+
+  // Otherwise a schedule with a state would miss a step.
+  tag("fn:ansatz::core::AnyOf") / tag("fn:ansatz::core::AllOf") /
+      "asks every schedule at each step"_test = [] {
+    const Times times{1, 2, 3, 4};
+    const EverySecondQuestion second;
+    expect(that % due_times(core::AnyOf(core::AtTimes{1, 3}, second), times) == Times{1, 2, 3, 4});
+    expect(that % due_times(core::AnyOf(second, core::AtTimes{1, 2}), times) == Times{1, 2, 4});
+    expect(that % due_times(core::AllOf(core::AtTimes{3, 4}, second), times) == Times{4});
+    expect(that % due_times(core::AllOf(second, core::AtTimes{2, 3}), times) == Times{2});
+  };
+
+  tag("fn:ansatz::core::AnyOf::next_time") / tag("fn:ansatz::core::AllOf::next_time") /
+      "is the first one of all schedules"_test = [] {
+    const auto next = [](auto schedule) {
+      const TimeStatistics statistics{.time = 1};
+      std::ignore = schedule.is_due(statistics);
+      return schedule.next_time(statistics);
+    };
+    const core::AtTimes at_times{0, 2.5};
+    expect(that % next(core::AnyOf(at_times, core::EveryInterval(2))) == 2.0);
+    expect(that % next(core::AnyOf(at_times, core::EveryInterval(3))) == 2.5);
+    expect(that % next(core::AnyOf(core::EverySteps(1), at_times)) == 2.5);
+    expect(that % next(core::AnyOf(EverySecondQuestion{.next = 1}, at_times)) == 2.5)
+        << "ignores a time that has passed";
+    expect(that % next(core::AnyOf(EverySecondQuestion{.next = nan}, at_times)) == 2.5);
+    expect(that % next(core::AllOf(at_times, core::EveryInterval(2))) == 2.0);
+    expect(that % next(core::AllOf(core::EverySteps(1), at_times)) == 2.5);
+    expect(that % next(core::AllOf(at_times, EverySecondQuestion{.next = 1})) == 2.5);
+    expect(that % next(core::AllOf(core::AtTimes{0}, core::AtTimes{1})) == infinity);
+  };
+
+  tag("fn:ansatz::core::ask") / "answers both questions, for any schedule"_test = [] {
+    const TimeStatistics statistics{.time = 1, .step = 1};
+    const auto check = [&](auto schedule, bool is_due, double next_time) {
+      const core::ScheduleAnswer answer = core::ask(schedule, statistics);
+      expect(that % answer.is_due == is_due);
+      expect(that % answer.next_time == next_time);
+    };
+    check(core::AtTimes{1, 2}, true, 2);
+    check(core::EveryInterval(3), false, 3);
+    check(core::EverySteps(1), true, infinity);
+    check(EverySecondQuestion{.next = 0.5}, false, infinity);
+    check(EverySecondQuestion{.next = 1}, false, infinity);
+    check(EverySecondQuestion{.next = nan}, false, infinity);
+    core::EverySteps for_solvers(2);
+    expect(core::ask(for_solvers, SolverStatistics{.step = 4}).is_due);
   };
 };
 }  // namespace
