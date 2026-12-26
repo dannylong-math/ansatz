@@ -69,6 +69,11 @@ void check_owners() {
 }
 
 template <int D>
+mesh::PerDirection<int, D> chosen_ranks(const mesh::CartesianBox<D>& box, int ranks) {
+  return mesh::CartesianMesh<D>(PretendedRank(0, ranks), box).box().ranks;
+}
+
+template <int D>
 void expect_fatal(const mesh::CartesianBox<D>& box, int ranks, std::string_view message) {
   try {
     const mesh::CartesianMesh<D> refused(PretendedRank(0, ranks), box);
@@ -98,7 +103,7 @@ const suite<"cells of a Cartesian mesh"> cells_suite = [] {
   tag("fn:ansatz::mesh::CartesianMesh::owned_cells") /
       "the first ranks get the cells that are left over"_test = [] {
     std::vector<LocalIndex> sizes;
-    for (const auto& part : meshes_of_all_ranks<1>({.cells = {11}, .ranks = {4}}, 4)) {
+    for (const auto& part : meshes_of_all_ranks<1>({.cells = {11}}, 4)) {
       sizes.push_back(part.owned_cells().end);
     }
     expect(that % sizes == std::vector<LocalIndex>{3, 3, 3, 2});
@@ -107,21 +112,65 @@ const suite<"cells of a Cartesian mesh"> cells_suite = [] {
   tag("fn:ansatz::mesh::CartesianMesh::owned_cells") /
       "ranks without a cell are allowed"_test = [] {
     std::vector<LocalIndex> sizes;
-    for (const auto& part : meshes_of_all_ranks<1>({.cells = {2}, .ranks = {4}}, 4)) {
+    for (const auto& part : meshes_of_all_ranks<1>({.cells = {2}}, 4)) {
       sizes.push_back(part.owned_cells().end);
     }
     expect(that % sizes == std::vector<LocalIndex>{1, 1, 0, 0});
   };
 
-  tag("fn:ansatz::mesh::CartesianMesh") / "refuses a box without cells"_test = [] {
+  tag("fn:ansatz::mesh::CartesianMesh::box") / "chooses blocks with few ghost cells"_test = [] {
+    expect(that % chosen_ranks<3>({.cells = {64, 64, 64}}, 64) == std::array{4, 4, 4});
+    // Periodic borders need no ghost cells where a direction is not split: a block of 64 x 32 x 16
+    // cells has 64 * (34 * 18 - 32 * 16) of them, one of 32 x 32 x 32 has 34^3 - 32^3, which is more.
+    expect(that % chosen_ranks<3>({.cells = {64, 64, 64}}, 8) == std::array{1, 2, 4});
+    expect(that % chosen_ranks<3>({.cells = {64, 64, 64}}, 2) == std::array{1, 1, 2});
+    expect(that % chosen_ranks<2>({.cells = {100, 10}}, 4) == std::array{4, 1});
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::box") /
+      "few ghost cells matter more than equal blocks"_test = [] {
+    // The larger block has 8 cells and 4 ghost cells. Equal blocks have 7 of each.
+    expect(that % chosen_ranks<2>({.cells = {2, 7}}, 2) == std::array{1, 2});
+    // Slices of 127 x 127 x 2 cells would be the most equal, but have as many ghost cells as cells.
+    expect(that % chosen_ranks<3>({.cells = {127, 127, 127}}, 64) == std::array{4, 4, 4});
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::box") /
+      "blocks with as many cells and ghost cells together are the more equal ones"_test = [] {
+    // Both blocks have 10 of them: 5 + 5, or 6 + 4 with ghost cells on two sides.
+    expect(that % chosen_ranks<2>({.cells = {2, 5}}, 2) == std::array{2, 1});
+    expect(that % chosen_ranks<3>({.cells = {1, 2, 4}}, 8) == std::array{1, 2, 4});
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::box") / "chooses only the ranks that are not given"_test = [] {
+    expect(that % chosen_ranks<3>({.cells = {64, 64, 64}, .ranks = {2, 0, 0}}, 32) ==
+           std::array{2, 4, 4});
+    expect(that % chosen_ranks<2>({.cells = {100, 10}, .ranks = {1, 4}}, 4) == std::array{1, 4});
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh::lower_corner") / "places the cells in the box"_test = [] {
+    const mesh::CartesianBox<2> box{.cells = {4, 5}, .lower = {-1, 10}, .upper = {1, 20}};
+    const mesh::CartesianMesh<2> whole(core::comm::Single(), box);
+    expect(that % whole.cell_size() == std::array{0.5, 2.0});
+    expect(that % whole.lower_corner(0) == std::array{-1.0, 10.0});
+    expect(that % whole.lower_corner(4 + 3) == std::array{0.5, 12.0});
+  };
+
+  tag("fn:ansatz::mesh::CartesianMesh") / "refuses boxes that make no sense"_test = [] {
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr double infinity = std::numeric_limits<double>::infinity();
     const auto no_cells = "a mesh needs at least one cell in every direction"sv;
     expect_fatal<2>({.cells = {4, 0}}, 1, no_cells);
     expect_fatal<1>({.cells = {-1}}, 1, no_cells);
+    const auto no_length = "the box of a mesh needs a finite, positive length in every direction"sv;
+    expect_fatal<1>({.cells = {4}, .lower = {1}}, 1, no_length);
+    expect_fatal<1>({.cells = {4}, .lower = {nan}}, 1, no_length);
+    expect_fatal<1>({.cells = {4}, .upper = {infinity}}, 1, no_length);
   };
 
   tag("fn:ansatz::mesh::CartesianMesh") / "refuses ranks that do not fit the run"_test = [] {
-    expect_fatal<3>({.cells = {4, 4, 4}, .ranks = {4, 1, 1}}, 6,
-                    "6 ranks cannot be arranged as 4 x 1 x 1"sv);
+    expect_fatal<3>({.cells = {4, 4, 4}, .ranks = {4, 0, 1}}, 6,
+                    "6 ranks cannot be arranged as 4 x ? x 1"sv);
     expect_fatal<2>({.cells = {4, 4}, .ranks = {2, 2}}, 1, "1 ranks cannot be arranged as 2 x 2"sv);
     expect_fatal<1>({.cells = {4}, .ranks = {-1}}, 1, "1 ranks cannot be arranged as -1"sv);
   };
