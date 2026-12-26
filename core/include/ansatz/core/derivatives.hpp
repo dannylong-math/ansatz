@@ -11,8 +11,8 @@
 /// | `gradient(f, x)` | \f$\nabla f(x)\f$ | One result, any number of inputs |
 /// | `jacobian(f, x)` | \f$\partial f_i / \partial x_j\f$ | Small matrices |
 ///
-/// `f` is a lambda or another function object. It takes one number or a small array, and what it
-/// captures is held constant:
+/// `f` is a lambda or another function object. It takes one number, or a small array
+/// or matrix of them. What it captures is held constant:
 ///
 /// ```cpp
 /// // Derivative of the energy by temperature, at constant density.
@@ -50,37 +50,43 @@
 
 #include <ansatz/core/enzyme.hpp>
 #include <ansatz/core/simd.hpp>
+#include <ansatz/core/static_size.hpp>
 
 #include <array>
 #include <concepts>
 #include <cstddef>
-#include <tuple>
 #include <type_traits>
 
 namespace ansatz::core {
 
 namespace detail {
 
-template <class T> inline constexpr bool is_simd = false;
-template <class T, int N> inline constexpr bool is_simd<Simd<T, N>> = true;
+template <class T>
+concept OnlyNumbers =
+    Number<typename T::value_type> && std::is_trivially_copyable_v<T> &&
+    std::default_initializable<T> && (static_size<T> > 0) &&
+    sizeof(T) == static_size<T> * sizeof(typename T::value_type);
 
 } // namespace detail
-
-/// A number that kernels calculate with: `float`, `double` or a `Simd` of them.
-template <class T>
-concept Number = std::same_as<T, float> || std::same_as<T, double> || detail::is_simd<T>;
 
 /// A small array of numbers with a size known at compile time, such as `std::array<double, 3>`.
 ///
 /// Another class qualifies if it holds nothing but its numbers, names their type `value_type`,
-/// has an `operator[]` and tells its size through `std::tuple_size`.
+/// has an `operator[]` and tells its size as described at `ansatz::core::static_size`.
 template <class T>
 concept NumberArray =
-    Number<typename T::value_type> && std::is_trivially_copyable_v<T> &&
-    std::default_initializable<T> && (std::tuple_size<T>::value > 0) &&
-    sizeof(T) == std::tuple_size<T>::value * sizeof(typename T::value_type) &&
-    requires(T x) {
+    detail::OnlyNumbers<T> && requires(T x) {
       { x[std::size_t{0}] } -> std::same_as<typename T::value_type&>;
+    };
+
+/// A small matrix of numbers with a size known at compile time.
+///
+/// It is like a `NumberArray`, but `a[i, j]` is the number in row `i` and column `j`. Its
+/// `ansatz::core::static_size` counts all numbers.
+template <class T>
+concept NumberMatrix =
+    detail::OnlyNumbers<T> && requires(T a) {
+      { a[std::size_t{0}, std::size_t{0}] } -> std::same_as<typename T::value_type&>;
     };
 
 namespace detail {
@@ -89,7 +95,7 @@ template <class X> struct NumberIn;
 template <Number X> struct NumberIn<X> {
   using type = X;
 };
-template <NumberArray X> struct NumberIn<X> {
+template <OnlyNumbers X> struct NumberIn<X> {
   using type = typename X::value_type;
 };
 
@@ -98,9 +104,9 @@ using ValueAt = std::remove_cvref_t<std::invoke_result_t<const F&, const X&>>;
 
 } // namespace detail
 
-/// What a function at one point takes and returns: a number or a small array of them.
+/// What a function at one point takes and returns: a number, or a small array or matrix of them.
 template <class T>
-concept PointValue = Number<T> || NumberArray<T>;
+concept PointValue = Number<T> || NumberArray<T> || NumberMatrix<T>;
 
 /// A function that can be differentiated at a point `X`.
 ///
@@ -173,8 +179,8 @@ ANSATZ_FUNCTION X gradient(const F& f, const X& x) {
 template <NumberArray X, PointFunction<X> F>
   requires NumberArray<detail::ValueAt<F, X>>
 ANSATZ_FUNCTION auto jacobian(const F& f, const X& x) {
-  constexpr std::size_t columns = std::tuple_size_v<X>;
-  constexpr std::size_t rows = std::tuple_size_v<detail::ValueAt<F, X>>;
+  constexpr std::size_t columns = static_size<X>;
+  constexpr std::size_t rows = static_size<detail::ValueAt<F, X>>;
   std::array<std::array<typename X::value_type, columns>, rows> matrix{};
   for (std::size_t j = 0; j < columns; ++j) {
     X direction{};

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <tuple>
 
 namespace {
@@ -32,6 +33,22 @@ static_assert(not PointFunction<decltype([](double) { return 1; }), double>);
 static_assert(not PointFunction<decltype([](double x) { return float(x); }), double>);
 static_assert(not PointFunction<decltype([](double&) { return 1.0; }), double>);
 
+struct Point {
+  using value_type = double;
+  static constexpr std::size_t size() { return 2; }
+  double& operator[](std::size_t i) { return numbers[i]; }
+  const double& operator[](std::size_t i) const { return numbers[i]; }
+  Pair numbers;
+};
+
+struct Grid {
+  using value_type = double;
+  static constexpr std::size_t size() { return 4; }
+  double& operator[](std::size_t i, std::size_t j) { return numbers[2 * i + j]; }
+  const double& operator[](std::size_t i, std::size_t j) const { return numbers[2 * i + j]; }
+  std::array<double, 4> numbers;
+};
+
 const suite<"derivatives"> derivatives_suite = [] {
   tag("fn:ansatz::core::jvp") / "gives the value and the derivative"_test = [] {
     const auto f = [](double x) { return cube(x); };
@@ -54,6 +71,29 @@ const suite<"derivatives"> derivatives_suite = [] {
     expect(approx(derivative[0], 23.0, tolerance));
     expect(approx(derivative[1], 60.0, tolerance));
     expect(approx(derivative[2], 1.0, tolerance));
+  };
+
+  tag("fn:ansatz::core::jacobian") / "takes a class that tells its size itself"_test = [] {
+    const auto f = [](const Point& x) { return std::array{x[0] * x[1], x[1], 4 * x[0]}; };
+    const auto slopes = jacobian(f, Point{.numbers = {2, 3}});
+    using Row = std::array<double, 2>;
+    expect(that % slopes.size() == 3);
+    expect(slopes[0] == Row{3, 2});
+    expect(slopes[1] == Row{0, 1});
+    expect(slopes[2] == Row{4, 0});
+  };
+
+  tag("fn:ansatz::core::gradient") / tag("fn:ansatz::core::jvp") / "takes a matrix"_test = [] {
+    const auto determinant = [](const Grid& a) { return a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0]; };
+    const Grid a{.numbers = {2, 3, 5, 7}};
+    const Grid slopes = gradient(determinant, a);
+    expect(slopes.numbers == std::array{7.0, -5.0, -3.0, 2.0});
+    const auto doubled = [](const Grid& x) {
+      Grid y = x;
+      for (double& number : y.numbers) { number *= 2; }
+      return y;
+    };
+    expect(jvp(doubled, a, slopes).derivative.numbers == std::array{14.0, -10.0, -6.0, 4.0});
   };
 
   tag("fn:ansatz::core::gradient") / "gives the derivative by one number"_test = [] {

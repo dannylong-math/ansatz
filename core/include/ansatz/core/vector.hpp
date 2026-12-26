@@ -8,13 +8,13 @@
 
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/static_size.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
 
 #include <concepts>
 #include <cstddef>
 #include <span>
-#include <tuple>
 #include <type_traits>
 
 namespace ansatz::core {
@@ -120,14 +120,14 @@ concept DistributedVector =
 
 /// A vector for use inside a kernel, with a size known at compile time.
 ///
-/// - `std::tuple_size` gives its size.
+/// - `ansatz::core::static_size` gives its size.
 /// - `x[i]` is one of its values.
 /// - It is copied like a number.
 template <class V>
 concept SmallVector =
     Vector<V> && std::semiregular<V> && std::is_trivially_copyable_v<V> &&
     requires(V& y, const V& x, std::size_t i) {
-      typename std::integral_constant<std::size_t, std::tuple_size<V>::value>;
+      static_size<V>;
       { y[i] } -> std::same_as<typename V::value_type&>;
       { x[i] } -> std::convertible_to<const typename V::value_type&>;
     };
