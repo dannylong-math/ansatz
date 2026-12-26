@@ -3,6 +3,7 @@
 
 #include "backend_checks.hpp"
 #include "child_process.hpp"
+#include "pass_checks.hpp"
 
 #include <bit>
 #include <chrono>
@@ -71,6 +72,7 @@ const suite<"alpaka"> alpaka_suite = [] {
   add_backend_tests<Alpaka<>>("ansatz::core::backend::Alpaka");
   add_backend_tests<Early>("ansatz::core::backend::Alpaka");
   add_loop_tests<Serial, Alpaka<>, Early>();
+  add_pass_tests<Alpaka<>, Early>();
 
   tag("fn:ansatz::core::backend::Alpaka::for_each") /
       tag("fn:ansatz::core::backend::Alpaka::reduce") /
