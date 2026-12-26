@@ -100,6 +100,27 @@ struct PreconditionedCubes : Cubes {
   int preconditioned = 0;  // how often it was called
 };
 
+// g(u) = 0 for one unknown. The Jacobian counts as 1, so that a full step from u leads to u - g(u).
+template <class G>
+struct UnitSlope {
+  template <class V>
+  Evaluation residual(const V& u, V& out) {
+    out.owned_values()[0] = g(u.owned_values()[0]);
+    return ansatz::core::ok();
+  }
+  template <class V>
+  Evaluation jvp_setup(const V& /*u*/) {
+    return ansatz::core::ok();
+  }
+  template <class V>
+  Evaluation jvp(const V& /*u*/, const V& v, V& out) {
+    out = v;
+    return ansatz::core::ok();
+  }
+
+  G g;
+};
+
 enum class Function { residual, jvp_setup, jvp, precondition };
 
 // Reports a failure of another equation at one call of one of its functions, which does all its
