@@ -17,7 +17,9 @@
 #include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/monitors.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
@@ -163,6 +165,19 @@ public:
     return *this;
   }
 
+  /// Adds a function that is called with the statistics at the start and after each step.
+  ///
+  /// @param monitor The function, of which the solver keeps a copy. All ranks call it.
+  /// @param schedule When to call it. Leave it out for every step.
+  /// @return This solver, to add more.
+  /// @throws core::FatalError if the function is an empty `std::function` or a null pointer.
+  template <class F, core::Schedule<NonlinearSolveStatistics> S = core::Always>
+    requires std::invocable<F&, const NonlinearSolveStatistics&>
+  NewtonSolver& add_monitor(F monitor, S schedule = {}) {
+    monitors_.add(std::move(monitor), std::move(schedule));
+    return *this;
+  }
+
   /// Creates the vectors that the method needs. Programs call `registry.connect(solver)` instead,
   /// which calls this.
   ///
@@ -201,6 +216,7 @@ public:
     statistics_ = {};
     storage_->step.zero();
     if (auto evaluated = evaluate(equation, u, scales); !evaluated) return evaluated;
+    monitors_.notify(statistics_);
 
     while (!(statistics_.residual_max <= settings_.residual_tolerance)) {
       if (statistics_.step > 0 && statistics_.step_norm <= settings_.step_tolerance) {
@@ -216,6 +232,7 @@ public:
       if (auto evaluated = evaluate(equation, trial, scales); !evaluated) return evaluated;
       u = trial;
       ++statistics_.step;
+      monitors_.notify(statistics_);
     }
     return core::ok();
   }
@@ -344,6 +361,7 @@ private:
   NewtonSettings settings_;             ///< The options.
   layout_type layout_;                  ///< Size of the vectors.
   NonlinearSolveStatistics statistics_; ///< What happened in the last solve.
+  core::Monitors<NonlinearSolveStatistics> monitors_; ///< Told about each step.
   /// Calls the linear solver. Empty if none was added.
   std::function<core::Result<void, SolveError>(detail::LinearSystem<V>&)> solve_linear_;
   std::unique_ptr<Storage> storage_; ///< The vectors. Null until it is connected.

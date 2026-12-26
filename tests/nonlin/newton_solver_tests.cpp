@@ -1,6 +1,7 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/gmres.hpp>
 #include <ansatz/nonlin/newton_solver.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
@@ -198,6 +199,44 @@ const suite<"newton solver"> newton_solver_suite = [] {
     for (std::size_t i = 0; i < 5; ++i) {
       expect(approx(with.u.values()[i], std::cbrt(plain.b[i]), 1e-8)) << "i=" << i;
     }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::add_monitor") / "monitors see every step"_test = [] {
+    Newton newton({5.0, 2.0});
+    std::vector<nonlin::NonlinearSolveStatistics> seen;
+    std::vector<int> even;
+    newton.solver
+        .add_monitor([&](const nonlin::NonlinearSolveStatistics& statistics) { seen.push_back(statistics); })
+        .add_monitor([&](const nonlin::NonlinearSolveStatistics& statistics) { even.push_back(statistics.step); },
+                     core::EverySteps(2));
+    CircleAndHyperbola equation;
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    const auto& last = newton.solver.last_statistics();
+    expect(that % last.step > 2);
+    expect(that % seen.size() == static_cast<std::size_t>(last.step) + 1) << fatal;
+    expect(that % seen[0].step == 0);
+    expect(that % seen[0].step_norm == 0.0);
+    expect(that % seen[0].residual_max == 4.0) << "25 + 4 - 25";
+    expect(approx(seen[0].residual_norm, std::sqrt(20.0), 1e-14)) << "of 4 and 10 - 12";
+    expect(that % seen[1].step == 1);
+    expect(that % seen[1].step_norm > 0.0);
+    expect(that % seen[1].jvp_evaluations >= seen[1].linear_iterations);
+    expect(that % seen.back().residual_max == last.residual_max);
+    expect(that % even.size() == static_cast<std::size_t>(last.step) / 2 + 1);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::last_statistics") / "belong to the last solve"_test = [] {
+    Newton newton({5.0, 2.0});
+    CircleAndHyperbola equation;
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    expect(that % newton.solver.last_statistics().step > 0);
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % statistics.step == 0);
+    expect(that % statistics.linear_iterations == 0);
+    expect(that % statistics.residual_evaluations == 1);
+    expect(that % statistics.jvp_evaluations == 0);
+    expect(that % statistics.step_norm == 0.0);
   };
 };
 }  // namespace
