@@ -2,6 +2,7 @@
 // markers //! [tag].
 
 #include <boost/ut.hpp>
+#include <ansatz/core/with_derivative.hpp>
 //! [energy]
 #include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/math.hpp>
@@ -37,12 +38,41 @@ Real heat_capacity(Real c, Real T) {
 }
 //! [heat-capacity]
 
+//! [own-derivative]
+constexpr double a = 1200;  // [J/(kg K)]
+constexpr double b = 0.6;   // [J/(kg K^2)]
+
+// Temperature T [K] of a gas with the internal energy e = a T + b T^2 / 2 [J/kg].
+struct SolveTemperature {
+  template <class Real>
+  Real operator()(Real e) const {
+    Real T = 300;
+    for (int i = 0; i < 6; ++i) {  // Newton's method
+      T += (e - T * (Real(a) + Real(b) * T / 2)) / (Real(a) + Real(b) * T);
+    }
+    return T;
+  }
+
+  // de = (a + b T) dT, where T is the value of the function at e.
+  template <class Real>
+  Real derivative(Real /*e*/, Real de, Real T) const { return de / (Real(a) + Real(b) * T); }
+};
+
+constexpr core::WithDerivative temperature{SolveTemperature{}};
+//! [own-derivative]
+
 namespace {
 using namespace boost::ut;
 
 const suite<"core guide derivatives"> core_guide_derivatives_suite = [] {
   tag("fn:ansatz::core::gradient") / "the pressure is that of an ideal gas"_test = [] {
     expect(approx(pressure(40.0, 300.0), 40.0 * R * 300.0, 1e-8));
+  };
+
+  tag("fn:ansatz::core::WithDerivative") / "the solve finds the temperature and its slope"_test = [] {
+    const double e = 500 * (a + b * 500 / 2);
+    expect(approx(temperature(e), 500.0, 1e-9));
+    expect(approx(core::gradient(temperature, e), 1 / (a + b * 500), 1e-15));
   };
 
   tag("fn:ansatz::core::jvp") / "the heat capacity is the constant of the model"_test = [] {

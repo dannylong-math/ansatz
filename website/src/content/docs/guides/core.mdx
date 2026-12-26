@@ -95,6 +95,19 @@ one direction, and gives the value as well:
 
 `ansatz::core::jacobian` gives all derivatives of several results, as a small matrix.
 
+Some functions should not be differentiated by looking inside them. The derivative of an iterative
+solve follows from the equation that it solves, and does not depend on the iterations. Such a
+function states its derivative, and `ansatz::core::WithDerivative` from
+`ansatz/core/with_derivative.hpp` makes the functions above use it:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="own-derivative" />
+
+What the function holds is constant in every derivative. If the temperature also depends on a
+density, energy and density go into one array, which is then the argument.
+
+Second derivatives differentiate `derivative`. Write its formula out for them, as here: if it calls
+`jvp` or `gradient` itself, only first derivatives compile.
+
 The same code works with `ansatz::core::Simd` as `Real`, where each lane is a point of its own.
 Programs that take derivatives link to the CMake target <code>ansatz::derivatives</code> or
 <code>ansatz::ansatz</code>, and need a build with `-O1` or higher, but not `-Os`.
