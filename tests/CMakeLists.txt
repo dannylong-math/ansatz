@@ -199,6 +199,7 @@ ansatz_test(stated_derivatives_enzyme_native_tests.cpp DERIVATIVES
 set_source_files_properties(derivatives_native_tests.cpp ideal_gas_derivatives_native_tests.cpp
                             stated_derivatives_enzyme_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
+ansatz_test(eos/consistency_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(eos/constant_heat_capacity_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/ideal_gas_properties_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::eos misaligned_malloc)
