@@ -29,7 +29,9 @@
 ///
 /// With `Simd`, each lane is a point of its own.
 ///
-/// The compiler has to see the body of every function that `f` calls.
+/// The compiler has to see the body of every function that `f` calls. It also inlines them all,
+/// so do not mark one as `noinline`: with registers wider than 16 bytes, its local arrays of
+/// `Simd` can then crash the program in `gradient`.
 #pragma once
 
 #include <ansatz/core/enzyme.hpp>

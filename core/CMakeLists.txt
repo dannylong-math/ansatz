@@ -50,6 +50,15 @@ target_compile_definitions(ansatz_core INTERFACE
 add_library(ansatz_derivatives INTERFACE)
 add_library(ansatz::derivatives ALIAS ansatz_derivatives)
 target_link_libraries(ansatz_derivatives INTERFACE ansatz::core ClangEnzymeFlags)
+# Reverse mode keeps values on the heap, aligned to 16 bytes only, and in two cases Enzyme
+# still expects the alignment of a wide Simd there, so that the program crashes with AVX:
+# - Local arrays of a function that is not inlined. Inlining all calls keeps them on the stack.
+#   It also avoids the error "Cannot deduce type of copy".
+# - Copies of an array that a loop reads, up to at least Enzyme 0.0.263 and no longer in
+#   0.0.320. Without this cache, each value is stored by itself.
+target_compile_options(ansatz_derivatives INTERFACE
+  "SHELL:-mllvm -enzyme-inline=1"
+  "SHELL:-mllvm -enzyme-loop-invariant-cache=0")
 if(CPP_CHECKS STREQUAL "analyze")
   # clang-tidy takes Enzyme for a plugin of its static analyzer, and warns that it is not.
   target_compile_options(ansatz_derivatives INTERFACE -Wno-analyzer-incompatible-plugin)

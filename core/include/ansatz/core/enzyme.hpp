@@ -26,8 +26,10 @@ void __enzyme_autodiff(void* call, int, const void* f, int, const void* x, void*
                        void* y, void* y_bar);
 // NOLINTEND(bugprone-reserved-identifier)
 
-// The function that Enzyme differentiates: y = f(x).
-template <class F, class X, class Y> void call(const void* f, const void* x, void* y) {
+// The function that Enzyme differentiates: y = f(x). As y overlaps with neither f nor x, Enzyme
+// does not have to keep a copy of what it reads from them.
+template <class F, class X, class Y>
+void call(const void* __restrict f, const void* __restrict x, void* __restrict y) {
   *static_cast<Y*>(y) = (*static_cast<const F*>(f))(*static_cast<const X*>(x));
 }
 
