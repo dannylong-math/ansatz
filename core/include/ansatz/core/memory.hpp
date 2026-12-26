@@ -148,7 +148,7 @@ inline void add_bytes(std::size_t& sum, std::size_t bytes) {
   if (__builtin_add_overflow(sum, bytes, &sum)) fail_too_many_bytes();
 }
 
-// The only place that obtains and holds the memory of an array.
+// The only place that obtains and holds the memory of an array, or of a block of them.
 template <RealNumber T, Backend B>
 class ArrayMemory {
 public:
@@ -158,14 +158,19 @@ public:
   [[nodiscard]] T* data() const { return numbers_ ? numbers_->get() : nullptr; }
 
   // Writes to all of it, as the operating system places a page near the core that first does.
-  void allocate(const B& backend, LocalIndex count) {
-    numbers_.emplace(backend.template allocate<T>(static_cast<std::size_t>(count)));
-    set_to_zero(backend, count);
+  // A block has room for `arrays` arrays of `count` numbers.
+  void allocate(const B& backend, LocalIndex count, std::size_t arrays = 1) {
+    numbers_.emplace(backend.template allocate<T>(static_cast<std::size_t>(count) * arrays));
+    set_to_zero(backend, count, arrays);
   }
 
-  void set_to_zero(const B& backend, LocalIndex count) {
-    backend.for_each({.begin = 0, .end = count},
-                     [values = data()] ANSATZ_FUNCTION(LocalIndex i) { values[i] = T(0); });
+  // One loop for each array, as a local index may not reach the end of a block.
+  void set_to_zero(const B& backend, LocalIndex count, std::size_t arrays = 1) {
+    for (std::size_t k = 0; k < arrays; ++k) {
+      backend.for_each({.begin = 0, .end = count},
+                       [values = data() + k * static_cast<std::size_t>(count)] ANSATZ_FUNCTION(
+                           LocalIndex i) { values[i] = T(0); });
+    }
     backend.wait();
   }
 
@@ -240,7 +245,8 @@ private:
 };
 
 // What the registry knows about an array, whatever its number type. It is registered as long
-// as it exists. Its address never changes, so moving an array leaves the registry alone.
+// as it exists. Its address never changes, so moving an array leaves the registry alone. The
+// arrays of a block share one, which then stands for all of them.
 template <Backend B, Communication C>
 class ArrayRecord {
 public:
@@ -267,11 +273,23 @@ private:
   Lifetime lifetime_;
 };
 
+// A base class of what can be moved, but not copied.
+struct MoveOnly {
+  MoveOnly() = default;
+  MoveOnly(MoveOnly&&) noexcept = default;
+  MoveOnly& operator=(MoveOnly&&) noexcept = default;
+  ~MoveOnly() = default;
+};
+
 template <RealNumber T, Backend B, Communication C>
 class TypedArrayRecord final : public ArrayRecord<B, C> {
 public:
-  TypedArrayRecord(std::shared_ptr<LayoutState<B, C>> layout, Lifetime lifetime)
-      : ArrayRecord<B, C>(std::move(layout), lifetime) {
+  // `arrays` is how many arrays the block consists of. Persistent ones are alone, as they are
+  // converted one at a time.
+  TypedArrayRecord(std::shared_ptr<LayoutState<B, C>> layout, Lifetime lifetime,
+                   std::size_t arrays = 1)
+      : ArrayRecord<B, C>(std::move(layout), lifetime), arrays_(arrays) {
+    assert(arrays == 1 || lifetime == Lifetime::scratch);
     if (lifetime == Lifetime::persistent) ++spare().users;
   }
   TypedArrayRecord(const TypedArrayRecord&) = delete;
@@ -280,10 +298,12 @@ public:
     if (this->lifetime() == Lifetime::persistent && --spare().users == 0) spare().memory.release();
   }
 
-  [[nodiscard]] std::size_t bytes_per_number() const noexcept override { return sizeof(T); }
+  [[nodiscard]] std::size_t bytes_per_number() const noexcept override {
+    return arrays_ * sizeof(T);
+  }
   [[nodiscard]] bool is_allocated() const noexcept override { return memory_.is_allocated(); }
   void allocate(const B& backend) override {
-    memory_.allocate(backend, this->layout().capacity);
+    memory_.allocate(backend, this->layout().capacity, arrays_);
   }
   void release() noexcept override { memory_.release(); }
 
@@ -309,11 +329,11 @@ public:
     convert(backend, target, shape, transfer);
   }
 
-  // Null as long as there is no memory.
-  [[nodiscard]] T* data() const {
+  // The first number of one of the arrays.
+  [[nodiscard]] T* data(std::size_t array) const {
     assert(!this->layout().is_transferring && "an array was used during a transfer of its layout");
     assert(is_allocated() && "an array was used before MemoryRegistry::allocate()");
-    return memory_.data();
+    return memory_.data() + array * static_cast<std::size_t>(this->layout().capacity);
   }
 
 private:
@@ -338,14 +358,16 @@ private:
   }
 
   ArrayMemory<T, B> memory_;
+  std::size_t arrays_;
 };
 
 } // namespace detail
 
 /// The numbers of one field on this rank. Its memory is planned by a `MemoryRegistry`.
 ///
-/// `Layout::create_array` creates one. It cannot be copied. Moving it hands over the memory
-/// and the registration, and allocates nothing. Its end removes it from the registry.
+/// `Layout::create_array` creates one, `Layout::create_block` several. It cannot be copied. Moving
+/// it hands over the memory and the registration, and allocates nothing. Its end removes it from
+/// the registry.
 ///
 /// Programs work with the vectors of `ansatz::linalg`, which hold an array and add algebra.
 ///
@@ -353,7 +375,7 @@ private:
 /// @tparam B Type of the backend.
 /// @tparam C Type of the communication.
 template <RealNumber T, Backend B = backend::Serial, Communication C = comm::Single>
-class Array {
+class Array : private detail::MoveOnly {
 public:
   /// All values: first those of the entries this rank owns, then those of the ghost entries.
   ///
@@ -362,13 +384,13 @@ public:
   ///
   /// @return The values, all 0 after the allocation.
   /// @pre `MemoryRegistry::allocate` was called, and the array was not moved from.
-  [[nodiscard]] std::span<T> values() { return {record().data(), size()}; }
+  [[nodiscard]] std::span<T> values() { return {record().data(place_), size()}; }
 
   /// All values, to read only.
   ///
   /// @return The values, all 0 after the allocation.
   /// @pre `MemoryRegistry::allocate` was called, and the array was not moved from.
-  [[nodiscard]] std::span<const T> values() const { return {record().data(), size()}; }
+  [[nodiscard]] std::span<const T> values() const { return {record().data(place_), size()}; }
 
 private:
   template <Backend, Communication>
@@ -380,7 +402,9 @@ private:
   /// Registers a new array.
   ///
   /// @param record What the registry knows about it.
-  explicit Array(std::unique_ptr<Record> record) noexcept : record_(std::move(record)) {}
+  /// @param place Its place in a block, starting at 0.
+  explicit Array(std::shared_ptr<const Record> record, std::size_t place = 0) noexcept
+      : record_(std::move(record)), place_(place) {}
 
   /// What owns the memory.
   ///
@@ -398,7 +422,8 @@ private:
     return static_cast<std::size_t>(detail::count_values(record().layout().shape));
   }
 
-  std::unique_ptr<Record> record_; ///< Holds the memory. Null after a move.
+  std::shared_ptr<const Record> record_; ///< Holds the memory. Null after a move.
+  std::size_t place_;                    ///< Its place in a block.
 };
 
 /// The size of one kind of field. Arrays over the same layout have the same size.
@@ -433,9 +458,34 @@ public:
   /// @throws FatalError if it is allocated at once and there is not enough memory.
   template <RealNumber T>
   [[nodiscard]] Array<T, B, C> create_array(Lifetime lifetime) const {
-    auto record = std::make_unique<detail::TypedArrayRecord<T, B, C>>(state_, lifetime);
+    auto record = std::make_shared<const detail::TypedArrayRecord<T, B, C>>(state_, lifetime);
     state().registry->after_creation();
     return Array<T, B, C>(std::move(record));
+  }
+
+  /// Creates several scratch arrays that lie behind each other in one piece of memory.
+  ///
+  /// The registry allocates them together and counts them as one array. From each to the next, it
+  /// is the same number of values, which is at least their size and can change when the layout
+  /// changes its size.
+  ///
+  /// All ranks create the same blocks in the same order.
+  ///
+  /// @tparam T Type of the numbers.
+  /// @param count How many arrays there are.
+  /// @return The arrays. The memory exists as long as one of them does.
+  /// @throws FatalError if they are allocated at once and there is not enough memory.
+  /// @pre `count` is at least 1.
+  template <RealNumber T> [[nodiscard]] std::vector<Array<T, B, C>> create_block(int count) const {
+    assert(count >= 1);
+    const auto size = static_cast<std::size_t>(count);
+    const auto record = std::make_shared<const detail::TypedArrayRecord<T, B, C>>(
+        state_, Lifetime::scratch, size);
+    state().registry->after_creation();
+    std::vector<Array<T, B, C>> arrays;
+    arrays.reserve(size);
+    for (std::size_t k = 0; k < size; ++k) arrays.push_back(Array<T, B, C>(record, k));
+    return arrays;
   }
 
   /// Whether both are the same layout.

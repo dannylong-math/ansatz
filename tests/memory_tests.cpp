@@ -6,12 +6,14 @@
 #include "child_process.hpp"
 #include "recording_backend.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <format>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -338,6 +340,59 @@ const suite<"memory"> memory_suite = [] {
       arrays.push_back(layout.create_array<double>(Lifetime::scratch));
     }
     expect_not_enough_memory(registry);
+  };
+
+  tag("fn:ansatz::core::Layout::create_block") / "arrays share one piece of memory"_test = []<class T>() {
+    const core::Context context{RecordingBackend()};
+    const auto& log = *context.backend().log;
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 3, .ghost = 1}, {.headroom = 0.25});
+    {
+      std::vector block = layout.create_block<T>(3);
+      const core::MemoryReport report = registry.allocate();
+      expect(that % report.clients[0].arrays == 1U);
+      expect(that % report.clients[0].scratch == 15 * sizeof(T)) << "3 arrays of 4 values and room for 1";
+      expect(that % log.allocated == std::vector{15 * sizeof(T)});
+      expect(that % block.size() == 3U) << fatal;
+      for (std::size_t k = 0; k < 3; ++k) {
+        expect(that % copy_of(std::as_const(block[k]).values()) == std::vector<T>(4, T(0))) << "k=" << k;
+        expect(block[k].values().data() == block[0].values().data() + 5 * k) << "k=" << k;
+        std::ranges::fill(block[k].values(), static_cast<T>(k));
+      }
+      expect(that % block[1].values()[3] == T(1)) << "they do not overlap";
+      const auto last = take(block[2]);
+      block.clear();
+      expect(that % last.values()[0] == T(2)) << "the memory lasts as long as one of them";
+      expect(that % log.live == 15 * sizeof(T));
+    }
+    expect(that % log.live == 0U);
+    expect(that % registry.report().bytes() == 0U);
+  } | std::tuple<float, double>{};
+
+  tag("fn:ansatz::core::Layout::create_block") / "is allocated at once after allocate"_test = [] {
+    const core::Context context{RecordingBackend()};
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 4}, no_headroom);
+    registry.allocate();
+    context.backend().log->available = 95;
+    try {
+      const auto block = layout.create_block<double>(3);
+      expect(false) << "nothing was thrown";
+    } catch (const core::FatalError& error) {
+      expect(error.message().starts_with("not enough memory: 96 bytes needed")) << error.what();
+    }
+    context.backend().log->available = 96;
+    const auto block = layout.create_block<double>(3);
+    expect(that % copy_of(block.at(2).values()) == std::vector<double>(4, 0.0));
+  };
+
+  tag("fn:ansatz::core::Layout::create_block") / "a block without arrays is caught"_test = [] {
+    expect_asserts("count >= 1", [] {
+      const core::Context context;
+      core::MemoryRegistry registry(context);
+      const core::Layout layout = registry.create_layout({.owned = 4});
+      const auto block = layout.create_block<double>(0);
+    });
   };
 
   tag("fn:ansatz::core::MemoryRegistry::allocate") / "notices sizes that no integer can hold"_test = [] {
