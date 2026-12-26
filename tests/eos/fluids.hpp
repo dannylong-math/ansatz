@@ -1,4 +1,4 @@
-// Fluids that the inversions are tested with. A test takes them as types:
+// Fluids for tests that hold for every equation of state. A test takes them as types:
 //
 //   "..."_test = []<class Fluid>() { ... } | fluids::all{};
 //
@@ -6,7 +6,8 @@
 //
 //   gas()             its equation of state
 //   concentrations    some states, of which all have a positive heat capacity in the range
-//   range             where to look for temperatures
+//   range             where to look for temperatures, the upper one over 11 times the lower one, as
+//                     tests take differences close to the bounds
 #pragma once
 
 #include <ansatz/core/math.hpp>
@@ -21,8 +22,10 @@
 #include <cstddef>
 #include <tuple>
 
+#include "cubic_fluids.hpp"
 #include "fugacity_reference.hpp"
 #include "interactions.hpp"
+#include "real_molecules.hpp"
 
 namespace fluids {
 
@@ -93,6 +96,16 @@ struct VibratingMixture {
       {{30, 8}, {0, 5}, {600, 1e-3}}};
 };
 
-using all = std::tuple<OneSpecies, Mixture, RealMixture, VibratingMixture>;
+// A mixture of real molecules. It stays above the temperatures where it could become liquid.
+struct VanDerWaalsMixture {
+  static constexpr eos::TemperatureRange range{.lower = 300, .upper = 4500};
+  static auto gas() {
+    return cubic_fluids::van_der_waals(real_molecules::mixture, real_molecules::pairs);
+  }
+  static constexpr std::array<SmallVector<double, 3>, 4> concentrations{
+      {{3000, 1500, 2500}, {0, 500, 0}, {7000, 0, 100}, {1e-25, 40, 1e-3}}};
+};
+
+using all = std::tuple<OneSpecies, Mixture, RealMixture, VibratingMixture, VanDerWaalsMixture>;
 
 }  // namespace fluids
