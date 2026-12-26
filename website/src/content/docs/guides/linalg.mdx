@@ -1,11 +1,12 @@
 ---
 title: linalg
-description: Vectors that are distributed over the ranks of a run.
+description: Vectors that are distributed over the ranks of a run, and small ones for kernels.
 ---
 
 import { CppSnippet } from "varde/components";
 
-`ansatz::linalg` holds vectors that are as large as the solution.
+`ansatz::linalg` holds vectors that are as large as the solution, and small vectors and matrices
+for use inside kernels.
 
 ## All memory from one place
 
@@ -78,6 +79,36 @@ all functions and operators. An algorithm that creates vectors of its own asks f
 `ansatz::core::DistributedVector` instead.
 
 A vector type of your own gets the operators from `ansatz::core::VectorOperators`.
+
+## Small vectors and matrices
+
+A kernel works with a few numbers at one point. `ansatz::linalg::SmallVector` and
+`ansatz::linalg::SmallMatrix` have their size in their type, are copied like numbers and never
+allocate memory. Small vectors have the algebra above.
+
+`y = a * x` multiplies a matrix by a vector. The function `apply` does the same for solvers, which
+take any linear operator and check whether it succeeded.
+
+`ansatz::linalg::SmallLU` solves small systems of equations. This is one step of Newton's method,
+with the matrix from `ansatz::core::jacobian`:
+
+<CppSnippet file="guides/linalg_small_tests.cpp" tag="newton" />
+
+With a `ansatz::core::Simd` as `Real`, each lane is a separate problem with its own row exchanges,
+and `factorize` tells for each lane whether its matrix is singular.
+
+:::caution
+Use Enzyme 0.0.320 or newer. With 0.0.263, derivatives can be wrong without any error if an array is
+filled with constants and some of them are then replaced:
+
+```cpp
+linalg::SmallMatrix<Real, 8, 8> a(constants);
+a[0, 0] = temperature;
+```
+
+The small types avoid most such cases, but not all: matrices with 7 rows and more of `Simd` still
+gave wrong results. A plain `std::array` is not protected at all.
+:::
 
 ## Several ranks
 
