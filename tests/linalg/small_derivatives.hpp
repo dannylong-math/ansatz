@@ -7,6 +7,7 @@
 #include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/math.hpp>
 #include <ansatz/core/with_derivative.hpp>
+#include <ansatz/linalg/small_lu.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 
@@ -20,6 +21,7 @@
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
+using ansatz::linalg::SmallLU;
 using ansatz::linalg::SmallMatrix;
 using ansatz::linalg::SmallVector;
 using small_support::all_types;
@@ -55,6 +57,55 @@ struct SquaredLength {
   template <class X> auto operator()(const X& x) const { return x.dot(x); }
   template <class X> auto derivative(const X& x, const X& dx) const { return 3 * x.dot(dx); }
 };
+
+// Compares the derivatives of the solution of n equations, by each number of the matrix, with a
+// formula.
+template <class T, std::size_t n>
+void check_solve() {
+  // For f = c . x with A x = b, the derivative by A_ij is -z_i x_j, where A^T z = c.
+  SmallVector<T, n> b;
+  SmallVector<T, n> c;
+  for (std::size_t i = 0; i < n; ++i) {
+    b[i] = static_cast<T>(i + 1);
+    c[i] = static_cast<T>((i * i) % 3) - 1;
+  }
+  const auto solve = [](const auto& entry, const SmallVector<T, n>& right) {
+    SmallMatrix<T, n, n> a;
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) { a[i, j] = entry(i, j); }
+    }
+    SmallLU<T, n> lu;
+    SmallVector<T, n> x;
+    if (not core::any_of(lu.factorize(a))) { lu.solve(right, x); }
+    return x;
+  };
+  // Large on the diagonal, but with the rows in another order in each lane.
+  SmallVector<T, n * n> entries;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < n; ++j) {
+      for (int l = 0; l < lanes<T>; ++l) {
+        const std::size_t row = (3 * i + static_cast<std::size_t>(l) + 1) % n;
+        const auto small = static_cast<double>((row + 2 * j) % 3);
+        set_lane(entries[i * n + j], l, row == j ? 8.0 : small);
+      }
+    }
+  }
+  const auto f = [&](const SmallVector<T, n * n>& a) {
+    return solve([&](std::size_t i, std::size_t j) { return a[i * n + j]; }, b).dot(c);
+  };
+  const auto slopes = core::gradient(f, entries);
+  const auto x = solve([&](std::size_t i, std::size_t j) { return entries[i * n + j]; }, b);
+  const auto z = solve([&](std::size_t i, std::size_t j) { return entries[j * n + i]; }, c);
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = 0; j < n; ++j) {
+      for (int l = 0; l < lanes<T>; ++l) {
+        const double want = -double{lane(z[i], l)} * lane(x[j], l);
+        expect(approx(lane(slopes[i * n + j], l), want, tolerance<T>))
+            << "lane=" << l << i << j;
+      }
+    }
+  }
+}
 
 // Expects the first and second derivative of a function of one number that returns a vector.
 //
@@ -178,6 +229,54 @@ const suite<"small derivatives"> small_derivatives_suite = [] {
         check_along<T>(
             f, [](std::size_t i, double p) { return std::array{4 * p, 3 + 2 * p, 1 + 8 * p}[i]; },
             [](std::size_t i, double) { return std::array{4.0, 2.0, 8.0}[i]; });
+      } | all_types{};
+
+  tag("fn:ansatz::core::jvp") / tag("fn:ansatz::linalg::SmallLU") /
+      "differentiates a solve with a constant matrix and a replaced number"_test = []<class T>() {
+        // With d = 5 p + 18, the solution is (-10.5, 3 - 1.5 p, 7.5 + 8.5 p) / d.
+        const auto f = [](const T& p) {
+          SmallMatrix<T, 3, 3> a(constants);
+          a[0, 0] = p;
+          SmallLU<T, 3> lu;
+          SmallVector<T, 3> x;
+          if (not core::any_of(lu.factorize(a))) { lu.solve({1, -2, T(0.5)}, x); }
+          return x;
+        };
+        static constexpr std::array factors{52.5, -42.0, 115.5};
+        check_along<T>(
+            f,
+            [](std::size_t i, double p) { return factors[i] / ((5 * p + 18) * (5 * p + 18)); },
+            [](std::size_t i, double p) {
+              return -10 * factors[i] / ((5 * p + 18) * (5 * p + 18) * (5 * p + 18));
+            });
+      } | all_types{};
+
+  tag("fn:ansatz::core::gradient") / tag("fn:ansatz::linalg::SmallLU") /
+      "differentiates a solve by each number of the matrix"_test = []<class T>() {
+        check_solve<T, 2>();  // the compiler treats short loops in another way
+        check_solve<T, 4>();
+      } | all_types{};
+
+  tag("fn:ansatz::core::jvp") / tag("fn:ansatz::linalg::SmallLU") /
+      "differentiates a solve twice"_test = []<class T>() {
+        // With A = (p 1; 2 3) and b = (1, 0), the first unknown is 3 / d, where d = 3 p - 2.
+        const auto first_unknown = [](const T& p) {
+          SmallMatrix<T, 2, 2> a({{0, 1}, {2, 3}});
+          a[0, 0] = p;
+          SmallLU<T, 2> lu;
+          SmallVector<T, 2> x;
+          if (not core::any_of(lu.factorize(a))) { lu.solve({1, 0}, x); }
+          return x[0];
+        };
+        T p = 0;
+        for (int l = 0; l < lanes<T>; ++l) { set_lane(p, l, 1.0 + 2 * l); }  // exchanged in lane 0
+        const auto slope = [&](const T& at) { return core::gradient(first_unknown, at); };
+        const auto [first, second] = core::jvp(slope, p, T(1));
+        for (int l = 0; l < lanes<T>; ++l) {
+          const double d = 3 * (1.0 + 2 * l) - 2;
+          expect(approx(lane(first, l), -9 / (d * d), 100 * tolerance<T>)) << "lane=" << l;
+          expect(approx(lane(second, l), 54 / (d * d * d), 100 * tolerance<T>)) << "lane=" << l;
+        }
       } | all_types{};
 };
 }  // namespace
