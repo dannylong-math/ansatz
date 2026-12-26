@@ -7,20 +7,19 @@
 /// `Context`.
 #pragma once
 
+#include <ansatz/core/available_memory.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <new>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -112,21 +111,19 @@ public:
     return std::unique_ptr<T[], Free<T>>(static_cast<T*>(memory));
   }
 
-  /// How much memory the computer can still provide without swapping.
+  /// How much memory this process can still get without swapping.
   ///
-  /// Limits for a single process or container are not taken into account.
+  /// That is what the computer has left, or less if a batch system or a container limits the run.
+  /// Other processes under the same limits can take some of it at any time.
   ///
   /// @return The number of bytes, or nothing if the operating system is not Linux.
-  // TODO: respect the memory limit of the cgroup, which batch systems and containers set. It is
-  // the smallest memory.max - memory.current over the cgroup of the process and its parents,
-  // where inactive_file from memory.stat counts as free.
   [[nodiscard]] static std::optional<std::size_t> available_memory() {
-    std::ifstream info("/proc/meminfo"); // has lines like "MemAvailable:   16384 kB"
-    for (std::string line; std::getline(info, line);) {
-      constexpr std::string_view name = "MemAvailable:";
-      if (line.starts_with(name)) return std::stoull(line.substr(name.size())) * 1024;
-    }
-    return std::nullopt;
+    const std::optional<std::size_t> kibibytes =
+        detail::read_entry("/proc/meminfo", "MemAvailable:");
+    if (!kibibytes) return std::nullopt;
+    const std::size_t available = *kibibytes * 1024;
+    const auto limit = detail::available_in_control_groups("/proc/self/cgroup", "/sys/fs/cgroup");
+    return std::min(available, limit.value_or(available));
   }
 
   /// Copies numbers from one array to another.
