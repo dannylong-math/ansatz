@@ -12,6 +12,7 @@
 /// ```
 #pragma once
 
+#include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
@@ -170,7 +171,8 @@ public:
   ///
   /// @param[in,out] u The state at the start time, which becomes that at the end time. After a
   ///   failure, it is the one after the last good step, at `statistics().time`.
-  /// @return A failure with the message of the function that failed.
+  /// @return A failure on all ranks if a function failed on one of them. The first of the ranks
+  ///   where it failed returns the message of the function, and all others name that rank.
   /// @throws core::FatalError before the first step, if the method needs a function that was not
   ///   added, or if the stepper was not connected to the registry.
   /// @pre `u` has the layout of the stepper, and `ansatz::core::MemoryRegistry::allocate` was
@@ -214,17 +216,19 @@ private:
     }
   }
 
-  /// Calls the explicit residual.
+  /// Calls the explicit residual on all ranks, which then agree on whether it failed.
   ///
   /// @param t The time.
   /// @param u The state.
   /// @param u_dot Receives its time derivative.
-  /// @return Whether it succeeded.
+  /// @return Whether it succeeded on all ranks.
   core::Result<void, StepError> evaluate(double t, const V& u, V& u_dot) {
     ++statistics_.explicit_residual_evaluations;
-    return explicit_residual_(t, u, u_dot).transform_error([](core::EvaluationError /*error*/) {
-      return StepError::evaluation_failed;
-    });
+    auto result =
+        explicit_residual_(t, u, u_dot).transform_error([](core::EvaluationError /*error*/) {
+          return StepError::evaluation_failed;
+        });
+    return core::agree_on_failure(layout_.context(), std::move(result));
   }
 
   /// Takes one step with `Method::ssprk3`.

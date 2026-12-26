@@ -9,11 +9,13 @@
 
 #include "../vector_archetypes.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -262,6 +264,53 @@ const suite<"time stepper"> time_stepper_suite = [] {
     expect(that % message({.start_time = 0, .end_time = 1e16, .time_step = 0.5}) == lost_step);
     expect(that % message({.start_time = -1e16, .end_time = 0, .time_step = 0.5}) == lost_step);
     expect(that % message({.end_time = 1, .time_step = 1}) == ""sv);
+  };
+
+  // Fails in each stage of the second step. The state is then that after the first one.
+  tag("fn:ansatz::ode::TimeStepper::solve") / "stops at the last good state after a failure"_test =
+      [](int bad_stage) {
+        Setup<double> s;
+        ode::TimeStepper stepper({.end_time = 1, .time_step = 0.25},
+                                                         s.layout);
+        int calls = 0;
+        stepper.add_explicit_residual<ode::Overwrite>(
+            [&](double, const linalg::Vector<double>& u,
+                linalg::Vector<double>& u_dot) -> ode::EvaluationResult {
+              if (++calls == 3 + bad_stage) {
+                return core::recoverable(core::EvaluationError::invalid_state, "negative density");
+              }
+              u_dot = 4 * u;
+              return core::ok();
+            });
+        s.start_from(stepper, 3, 3);
+        const auto result = stepper.solve(s.u);
+        expect(not result) << fatal;
+        expect(result.error().error_code == ode::StepError::evaluation_failed);
+        expect(that % result.error().message == "negative density"sv);
+        expect(that % calls == 3 + bad_stage) << "nothing is evaluated after the failure";
+        expect(that % stepper.statistics().step == 1U);
+        expect(that % stepper.statistics().time == 0.25);
+        constexpr double tolerance = 1e-14;
+        expect(approx(s.u.owned_values()[0], 8.0, tolerance));
+      } | std::array{1, 2, 3};
+
+  tag("fn:ansatz::ode::TimeStepper::solve") / "runs again after a change of the size"_test = [] {
+    Setup<double> s;
+    ode::TimeStepper stepper({.end_time = 1, .time_step = 1}, s.layout);
+    stepper.add_explicit_residual(entrywise<double>([](double, double u) { return u; }));
+    s.start_from(stepper, 3, 3);
+    expect(static_cast<bool>(stepper.solve(s.u)));
+    s.registry.resize(s.layout, {.owned = 100},
+                      []<class T>(std::span<const T>, std::span<T> to) { std::ranges::fill(to, T(3)); });
+    expect(static_cast<bool>(stepper.solve(s.u)));
+    expect(that % stepper.statistics().step == 1U) << "counts from the start";
+    constexpr double tolerance = 1e-14;
+    expect(that % s.u.owned_values().size() == 100U) << fatal;
+    expect(approx(s.u.owned_values()[99], 8.0, tolerance));
+  };
+
+  tag("fn:ansatz::ode::to_string") / "names the error"_test = [] {
+    expect(that % ode::to_string(ode::StepError::evaluation_failed) == "evaluation_failed"sv);
   };
 };
 }  // namespace
