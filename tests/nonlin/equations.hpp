@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <ostream>
+#include <utility>
 #include <vector>
 
 namespace ansatz::nonlin {
@@ -97,6 +98,43 @@ struct PreconditionedCubes : Cubes {
   }
 
   int preconditioned = 0;  // how often it was called
+};
+
+enum class Function { residual, jvp_setup, jvp, precondition };
+
+// Reports a failure of another equation at one call of one of its functions, which does all its
+// work first. With `is_failing` false, as on other ranks, it changes nothing.
+template <class E>
+struct FailsAt {
+  template <class V>
+  Evaluation residual(const V& u, V& out) {
+    return check(Function::residual, equation.residual(u, out));
+  }
+  template <class V>
+  Evaluation jvp_setup(const V& u) {
+    return check(Function::jvp_setup, equation.jvp_setup(u));
+  }
+  template <class V>
+  Evaluation jvp(const V& u, const V& v, V& out) {
+    return check(Function::jvp, equation.jvp(u, v, out));
+  }
+  template <class V>
+    requires ansatz::nonlin::PreconditionedEquation<E, V>
+  Evaluation precondition(const V& r, V& z) {
+    return check(Function::precondition, equation.precondition(r, z));
+  }
+  Evaluation check(Function called, Evaluation result) {
+    if (called != function or ++calls != failing_call or not is_failing) { return result; }
+    return std::move(result).and_also([] {
+      return Evaluation(ansatz::core::recoverable(ansatz::core::EvaluationError::invalid_state, "no density"));
+    });
+  }
+
+  E equation;
+  Function function;
+  int failing_call;
+  bool is_failing = true;
+  int calls = 0;  // of the function that fails
 };
 
 // A state on one rank, a Newton solver for it, and GMRES for its linear systems.
