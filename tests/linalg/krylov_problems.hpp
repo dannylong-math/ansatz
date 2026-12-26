@@ -41,13 +41,13 @@ struct Matrix {
     return ansatz::core::ok();
   }
 
-  // The 2-norm of b - A x, computed without the solver.
-  [[nodiscard]] double residual(const auto& b, const auto& x) const {
+  // The 2-norm of w * (b - A x), computed without the solver.
+  [[nodiscard]] double residual(const auto& b, const auto& x, std::span<const double> w = {}) const {
     double sum = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
       double r = double{b.values()[i]};
       for (std::size_t j = 0; j < rows.size(); ++j) { r -= rows[i][j] * double{x.values()[j]}; }
-      sum += r * r;
+      sum += r * r * (w.empty() ? 1 : w[i] * w[i]);
     }
     return std::sqrt(sum);
   }
@@ -106,4 +106,5 @@ struct System {
   ansatz::linalg::Layout<> layout;
   ansatz::linalg::Vector<T> b = layout.template create_vector<T>(ansatz::core::Lifetime::persistent);
   ansatz::linalg::Vector<T> x = layout.template create_vector<T>(ansatz::core::Lifetime::persistent);
+  ansatz::linalg::Vector<T> scale = layout.template create_vector<T>(ansatz::core::Lifetime::persistent);
 };

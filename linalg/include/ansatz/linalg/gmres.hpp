@@ -76,6 +76,7 @@ struct GmresSettings {
 /// @tparam T Type of the numbers in the basis. With `float` for vectors of `double`, the basis
 ///   takes half of the memory. Up to a condition number of about 1e5, the solution is as accurate,
 ///   but may need more iterations. Beyond it, a solve can end with `LinearSolveError::breakdown`.
+///   With a preconditioner, units of the unknowns that differ by 1e38 or more do not fit into it.
 template <class V, core::RealNumber T = typename V::value_type>
   requires KrylovVector<V, T>
 class Gmres {
@@ -119,16 +120,20 @@ public:
   ///   the guess.
   /// @param tolerance Largest norm of the residual \f$b - A x\f$ that counts as solved. It is
   ///   absolute, so multiply by the norm of `b` for a relative one. The same on all ranks.
+  /// @param scale What each entry of the residual is multiplied by before its norm is taken, or
+  ///   null. The method then minimizes and tests this scaled norm. Use it if the equations have
+  ///   different units.
   /// @return A success if the residual of `x` is within the tolerance. It is computed from `x`, not
   ///   only estimated. All ranks return the same error code.
   /// @throws core::FatalError if the tolerance is negative or NaN, or if the solver was not
   ///   connected to the registry.
-  /// @pre `b` and `x` are different vectors with the layout of the solver, and
-  ///   `ansatz::core::MemoryRegistry::allocate` was called.
+  /// @pre `b` and `x` are different vectors with the layout of the solver, which `scale` has as
+  ///   well, and it has no entry that is 0. `ansatz::core::MemoryRegistry::allocate` was called.
   template <LinearOperator<V> A>
-  core::Result<void, LinearSolveError> solve(A&& a, const V& b, V& x, double tolerance) {
+  core::Result<void, LinearSolveError> solve(A&& a, const V& b, V& x, double tolerance,
+                                             const V* scale = nullptr) {
     detail::NoPreconditioner none;
-    return run(Problem<A, detail::NoPreconditioner>{a, none, b}, x, tolerance);
+    return run(Problem<A, detail::NoPreconditioner>{a, none, b, scale}, x, tolerance);
   }
 
   /// Solves \f$A x = b\f$ with a preconditioner. All ranks call it together.
@@ -140,14 +145,17 @@ public:
   ///   one that was found.
   /// @param tolerance Largest norm of the residual \f$b - A x\f$ that counts as solved. The
   ///   preconditioner does not change this norm.
+  /// @param scale What each entry of the residual is multiplied by before its norm is taken, or
+  ///   null. The preconditioner gets vectors without this scale.
   /// @return A success if the residual of `x` is within the tolerance.
   /// @throws core::FatalError if the tolerance is negative or NaN, or if the solver was not
   ///   connected to the registry.
-  /// @pre `b` and `x` are different vectors with the layout of the solver, and
-  ///   `ansatz::core::MemoryRegistry::allocate` was called.
+  /// @pre `b` and `x` are different vectors with the layout of the solver, which `scale` has as
+  ///   well, and it has no entry that is 0. `ansatz::core::MemoryRegistry::allocate` was called.
   template <LinearOperator<V> A, LinearOperator<V> P>
-  core::Result<void, LinearSolveError> solve(A&& a, P&& p, const V& b, V& x, double tolerance) {
-    return run(Problem<A, P>{a, p, b}, x, tolerance);
+  core::Result<void, LinearSolveError> solve(A&& a, P&& p, const V& b, V& x, double tolerance,
+                                             const V* scale = nullptr) {
+    return run(Problem<A, P>{a, p, b, scale}, x, tolerance);
   }
 
   /// What happened in the last solve, also if it failed.
@@ -167,12 +175,13 @@ private:
     std::remove_reference_t<A>& a; ///< The operator.
     std::remove_reference_t<P>& p; ///< The preconditioner, or `detail::NoPreconditioner`.
     const V& b;                    ///< The right-hand side.
+    const V* scale;                ///< What each entry of the residual is multiplied by, or null.
   };
 
   /// Vectors to work with.
   struct Storage {
-    Basis basis; ///< Orthogonal vectors of length 1.
-    /// What the preconditioner made of each, if it may change.
+    Basis basis; ///< Orthogonal vectors of length 1, in the scale of the residual.
+    /// What the preconditioner made of each, if it may change. These are not scaled.
     std::unique_ptr<Basis> directions;
     V w;          ///< The residual at the start of a cycle, then the next vector for the basis.
     V input;      ///< What the preconditioner is applied to.
@@ -212,7 +221,7 @@ private:
 
   /// Solves the system with or without a preconditioner.
   ///
-  /// @param problem The operator, the preconditioner and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param x The initial guess, and the solution.
   /// @param tolerance Largest norm of the residual.
   /// @return Whether it was reached.
@@ -267,7 +276,7 @@ private:
 
   /// Iterates until the tolerance is reached or the basis is full.
   ///
-  /// @param problem The operator, the preconditioner and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param norm Norm of the residual, which is in `storage_->w`.
   /// @param tolerance Largest norm of the residual.
   /// @return How it ended.
@@ -316,9 +325,9 @@ private:
     return std::span(columns_).subspan(k * rows, k + 2);
   }
 
-  /// Computes \f$A P^{-1} v\f$.
+  /// Computes \f$S A P^{-1} S^{-1} v\f$, where \f$S\f$ stands for the scale.
   ///
-  /// @param problem The operator, the preconditioner and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param k The number of the direction to store, if the preconditioner may change.
   /// @param v The vector, which may have the precision of the basis.
   /// @param[out] w The result.
@@ -326,10 +335,12 @@ private:
   template <class A, class P>
   Evaluation apply(const Problem<A, P>& problem, std::size_t k, const auto& v, V& w) {
     V& direction = storage_->correction;
-    const V& input = *in_precision_of_vectors(&v);
+    const V& input = *without_scale(&v, problem.scale);
     const auto apply_operator = [&](const V& to) {
       ++statistics_.operator_applications;
-      return problem.a.apply(to, w);
+      Evaluation evaluated = problem.a.apply(to, w);
+      if (problem.scale != nullptr) w.set_product(*problem.scale, w);
+      return evaluated;
     };
     if constexpr (detail::is_preconditioner<P>) {
       ++statistics_.preconditioner_applications;
@@ -341,17 +352,19 @@ private:
     }
   }
 
-  /// Converts a vector of the basis, if it has another precision than the others.
+  /// Computes \f$S^{-1} v\f$, where \f$S\f$ stands for the scale.
   ///
-  /// @param v The vector.
-  /// @return The same vector, or a copy in `storage_->input`.
-  const V* in_precision_of_vectors(const auto* v) {
+  /// @param v A vector, which may have the precision of the basis.
+  /// @param scale The scale, or null.
+  /// @return The result, in `storage_->input` if it differs from `v`.
+  const V* without_scale(const auto* v, const V* scale) {
     if constexpr (std::same_as<decltype(v), const V*>) {
-      return v;
-    } else {
-      storage_->input.copy(*v);
-      return &storage_->input;
+      if (scale == nullptr) return v;
     }
+    V& input = storage_->input;
+    input.copy(*v);
+    if (scale != nullptr) input.set_quotient(input, *scale);
+    return &input;
   }
 
   /// Subtracts from `storage_->w` what it has in common with the first vectors of the basis.
@@ -397,7 +410,7 @@ private:
 
   /// Computes what the last cycle adds to the solution, in `storage_->correction`.
   ///
-  /// @param problem The operator, the preconditioner and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @return Whether it succeeded on this rank.
   template <class A, class P> Evaluation compute_correction(const Problem<A, P>& problem) {
     const std::span factors = std::span(numbers_).first(least_squares_.size());
@@ -412,20 +425,22 @@ private:
       V& input = storage_->input;
       input.zero();
       input.add_scaled_basis(factors, std::as_const(storage_->basis));
+      if (problem.scale != nullptr) input.set_quotient(input, *problem.scale);
       ++statistics_.preconditioner_applications;
       return problem.p.apply(std::as_const(input), correction);
     } else {
       correction.add_scaled_basis(factors, std::as_const(storage_->basis));
+      if (problem.scale != nullptr) correction.set_quotient(correction, *problem.scale);
       return core::ok();
     }
   }
 
-  /// Computes the residual \f$b - A x\f$, in `storage_->w`.
+  /// Computes the scaled residual \f$S (b - A x)\f$, in `storage_->w`.
   ///
-  /// @param problem The operator, the preconditioner and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param x The solution.
   /// @param before Whether this rank could compute `x`.
-  /// @return The norm of the residual.
+  /// @return The norm of the scaled residual.
   template <class A, class P>
   core::Result<double, LinearSolveError> residual(const Problem<A, P>& problem, const V& x,
                                                   Evaluation before = core::ok()) {
@@ -433,17 +448,19 @@ private:
     V& w = storage_->w;
     Evaluation evaluated = std::move(before).and_also([&] { return problem.a.apply(x, w); });
     w = problem.b - w;
+    if (problem.scale != nullptr) w.set_product(*problem.scale, w);
     return norm_of_residual(std::move(evaluated));
   }
 
-  /// Computes the residual for \f$x = 0\f$, in `storage_->w`.
+  /// Computes the scaled residual for \f$x = 0\f$, in `storage_->w`.
   ///
-  /// @param problem The operator, the preconditioner and the right-hand side.
-  /// @return The norm of the residual.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
+  /// @return The norm of the scaled residual.
   template <class A, class P>
   core::Result<double, LinearSolveError> residual_of_zero(const Problem<A, P>& problem) {
     V& w = storage_->w;
     w = problem.b;
+    if (problem.scale != nullptr) w.set_product(*problem.scale, w);
     return norm_of_residual(core::ok());
   }
 

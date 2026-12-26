@@ -365,6 +365,74 @@ const suite<"gmres"> gmres_suite = [] {
     }
   };
 
+  tag("fn:ansatz::linalg::Gmres::solve") / "minimizes the scaled residual"_test = [] {
+    System system(2);
+    linalg::Gmres solver({.max_iterations = 1}, system.layout);
+    system.connect(solver);
+    system.set(system.b, {1, 1});
+    system.set(system.scale, {1, 10});
+    Matrix a = diagonal({1, 2});
+    expect_error(solver.solve(a, system.b, system.x, 0.1, &system.scale), LinearSolveError::max_iterations);
+    // The smallest |(1, 10) - c (1, 20)| is at c = 201/401.
+    constexpr double tolerance = 1e-13;
+    expect(approx(system.x.values()[0], 201.0 / 401, tolerance));
+    expect(approx(system.x.values()[1], 201.0 / 401, tolerance));
+    expect(approx(solver.last_statistics().initial_residual_norm, std::sqrt(101.0), tolerance));
+    expect(approx(solver.last_statistics().residual_norm, std::sqrt(101 - 201.0 * 201 / 401), tolerance));
+
+    linalg::Gmres from_zero({.max_iterations = 1, .start_from_zero = true}, system.layout);
+    system.connect(from_zero);
+    const std::vector<double> solution = system.solution();
+    from_zero.solve(a, system.b, system.x, 0.1, &system.scale).ignore();
+    expect(that % system.solution() == solution);
+    expect(that % from_zero.last_statistics().residual_norm == solver.last_statistics().residual_norm);
+    expect(approx(from_zero.last_statistics().initial_residual_norm, std::sqrt(101.0), tolerance));
+  };
+
+  tag("fn:ansatz::linalg::Gmres::solve") / "the units of the unknowns do not matter"_test =
+      [](bool flexible) {
+        constexpr std::size_t n = 12;
+        System plain(n);
+        System scaled(n);
+        linalg::Gmres solver({.restart = 5, .flexible = flexible}, plain.layout);
+        linalg::Gmres scaled_solver({.restart = 5, .flexible = flexible}, scaled.layout);
+        plain.connect(solver);
+        scaled.connect(scaled_solver);
+        // Every second unknown, with its equation, in another unit. Powers of 2 are exact.
+        Matrix a = transport(n);
+        Matrix b = a;
+        Matrix p = diagonal(std::vector(n, 0.5));
+        const auto unit = [](std::size_t i) { return i % 2 == 0 ? 1.0 : 1024.0; };
+        for (std::size_t i = 0; i < n; ++i) {
+          for (std::size_t j = 0; j < n; ++j) { b.rows[i][j] *= unit(i) / unit(j); }
+          plain.b.values()[i] = 1;
+          scaled.b.values()[i] = unit(i);
+          scaled.scale.values()[i] = 1 / unit(i);
+        }
+        expect(bool(solver.solve(a, p, plain.b, plain.x, 1e-8)));
+        expect(bool(scaled_solver.solve(b, p, scaled.b, scaled.x, 1e-8, &scaled.scale)));
+        for (std::size_t i = 0; i < n; ++i) { scaled.x.values()[i] /= unit(i); }
+        expect(that % scaled.solution() == plain.solution());
+        expect(that % scaled_solver.last_statistics().step == solver.last_statistics().step);
+        expect(that % scaled_solver.last_statistics().residual_norm ==
+               solver.last_statistics().residual_norm);
+      } | std::vector{false, true};
+
+  tag("fn:ansatz::linalg::Gmres::solve") / "the scaled residual is the true one"_test = [] {
+    System system(50);
+    linalg::Gmres solver({.restart = 7}, system.layout);
+    system.connect(solver);
+    std::vector<double> scale(50);
+    for (std::size_t i = 0; i < 50; ++i) { scale[i] = 1 + static_cast<double>(i % 5); }
+    system.set(system.scale, scale);
+    std::ranges::fill(system.b.values(), 1.0);
+    Matrix a = transport(50);
+    expect(bool(solver.solve(a, system.b, system.x, 1e-8, &system.scale)));
+    const double residual = a.residual(system.b, system.x, scale);
+    expect(that % residual <= 1.0001e-8);
+    expect(approx(solver.last_statistics().residual_norm, residual, 1e-13));
+  };
+
   tag("fn:ansatz::linalg::GmresSettings::flexible") / "allows a preconditioner that changes"_test = [] {
     // Good for one half of the unknowns, then for the other.
     struct Alternating {
@@ -521,7 +589,7 @@ const suite<"gmres"> gmres_suite = [] {
     constexpr double tolerance = 1e-14;
     expect(bool(solver.solve(Doubles(), b, x, tolerance)));
     x.zero();
-    expect(bool(solver.solve(Doubles(), Doubles(), b, x, tolerance)));
+    expect(bool(solver.solve(Doubles(), Doubles(), b, x, tolerance, &b)));
     expect(approx(x.numbers[3], 4.0, tolerance));
   };
 
