@@ -1,0 +1,159 @@
+#include <boost/ut.hpp>
+#include <ansatz/core/context.hpp>
+#include <ansatz/core/memory.hpp>
+#include <ansatz/linalg/basis.hpp>
+#include <ansatz/linalg/vector.hpp>
+
+#include "../child_process.hpp"
+#include "../recording_backend.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace boost::ut;
+namespace core = ansatz::core;
+namespace linalg = ansatz::linalg;
+using core::Lifetime;
+using core::LocalIndex;
+
+static_assert(not std::is_copy_constructible_v<linalg::Basis<double>>);
+static_assert(not std::is_copy_assignable_v<linalg::Basis<double>>);
+static_assert(std::is_nothrow_move_constructible_v<linalg::Basis<double>>);
+static_assert(std::is_nothrow_move_assignable_v<linalg::Basis<double>>);
+
+template <class T>
+std::vector<T> copy_of(std::span<const T> values) {
+  return {values.begin(), values.end()};
+}
+
+template <class T>
+T take(T& object) {
+  return std::move(object);
+}
+
+// A solver with a basis of single precision and a work vector.
+struct Solver {
+  linalg::Layout<RecordingBackend> layout;
+  std::optional<linalg::Basis<float, RecordingBackend>> basis{};
+  std::optional<linalg::Vector<double, RecordingBackend>> work{};
+
+  void create_storage(core::MemoryRegistry<RecordingBackend>& /*registry*/) {
+    basis = layout.create_basis<float>(31);
+    work = layout.create_vector<double>(Lifetime::scratch);
+  }
+};
+
+const suite<"basis"> basis_suite = [] {
+  tag("fn:ansatz::linalg::Layout::create_basis") / "counts as one scratch array of its client"_test = [] {
+    const core::Context context{RecordingBackend()};
+    core::MemoryRegistry registry(context);
+    Solver solver{.layout = linalg::Layout(registry.create_layout({.owned = 90, .ghost = 10}, {.headroom = 0}))};
+    registry.connect(solver, "solver");
+    const core::MemoryReport report = registry.allocate();
+    expect(that % report.clients.size() == 1U) << fatal;
+    expect(that % report.clients[0].arrays == 2U) << "the basis and the work vector";
+    expect(that % report.clients[0].scratch == 31U * 400U + 800U);
+    expect(that % report.clients[0].persistent == 0U);
+    expect(that % context.backend().log->allocated == std::vector<std::size_t>{31 * 400, 800});
+    expect(that % solver.basis->size() == 31);
+    expect(solver.basis->layout() == solver.layout);
+  };
+
+  tag("fn:ansatz::linalg::Basis::set") / "stores a multiple of a vector of any precision"_test =
+      []<class Types>() {
+        using T = std::tuple_element_t<0, Types>;  // of the basis
+        using S = std::tuple_element_t<1, Types>;
+        const core::Context context{RecordingBackend()};
+        core::MemoryRegistry registry(context);
+        const linalg::Layout layout(registry.create_layout({.owned = 3, .ghost = 1}));
+        linalg::Basis basis = layout.create_basis<T>(3);
+        auto x = layout.create_vector<S>(Lifetime::scratch);
+        registry.allocate();
+        std::ranges::copy(std::vector<S>{2, 4, 6, 100}, x.values().begin());
+        basis.set(1, 0.5, x);
+        expect(that % context.backend().log->finished_loops == context.backend().log->loops);
+        basis.set(2, -1, basis[1]);
+        expect(that % copy_of(basis[0].values()) == std::vector<T>{0, 0, 0, 0});
+        expect(that % copy_of(basis[1].values()) == std::vector<T>{1, 2, 3, 0}) << "owned values only";
+        expect(that % copy_of(basis[2].values()) == std::vector<T>{-1, -2, -3, 0});
+        x = 2 * x;
+        expect(that % basis[1].values()[0] == T(1)) << "the basis has values of its own";
+      } |
+      std::tuple<std::tuple<double, double>, std::tuple<float, double>, std::tuple<double, float>,
+                 std::tuple<float, float>>{};
+
+  tag("fn:ansatz::linalg::Basis::set") / "rounds once, at the end"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 1}));
+    linalg::Basis basis = layout.create_basis<float>(1);
+    auto x = layout.create_vector<double>(Lifetime::scratch);
+    registry.allocate();
+    x.values()[0] = 1e60;  // neither number fits a float
+    basis.set(0, 1e-60, x);
+    expect(that % basis[0].values()[0] == 1.0F);
+  };
+
+  tag("fn:ansatz::linalg::Basis::operator[]") / "a basis vector works like any other"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 2}));
+    linalg::Basis basis = layout.create_basis<double>(2);
+    auto x = layout.create_vector<double>(Lifetime::scratch);
+    registry.allocate();
+    std::ranges::copy(std::vector{3.0, 4.0}, x.values().begin());
+    basis.set(0, 1, x);
+    basis.set(1, 2, x);
+    expect(that % basis[0].norm() == 5.0);
+    expect(that % basis[0].dot(basis[1]) == 50.0);
+    x = basis[1] - basis[0];
+    expect(that % copy_of(std::as_const(x).values()) == std::vector{3.0, 4.0});
+  };
+
+  tag("fn:ansatz::linalg::Basis") / "follows its layout and can be moved"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 2}));
+    linalg::Basis first = layout.create_basis<double>(3);
+    auto x = layout.create_vector<double>(Lifetime::persistent);
+    registry.allocate();
+    registry.resize(layout, {.owned = 50}, []<class T>(std::span<const T>, std::span<T> to) {
+      std::ranges::fill(to, T(1));
+    });
+    linalg::Basis basis = std::move(first);
+    basis.set(1, 7, x);
+    basis.set(2, 9, x);
+    expect(that % copy_of(basis[1].values()) == std::vector(50, 7.0));
+    expect(that % copy_of(basis[2].values()) == std::vector(50, 9.0));
+  };
+
+  tag("fn:ansatz::linalg::Basis") / "misuse is caught"_test = [] {
+    const auto run = [](auto use) {
+      return [use] {
+        const core::Context context;
+        core::MemoryRegistry registry(context);
+        const linalg::Layout layout(registry.create_layout({.owned = 2}));
+        const linalg::Layout other(registry.create_layout({.owned = 2}));
+        linalg::Basis basis = layout.create_basis<double>(3);
+        const auto x = other.create_vector<double>(Lifetime::scratch);
+        registry.allocate();
+        use(basis, x);
+      };
+    };
+    expect_asserts("no such vector", run([](auto& basis, auto& /*x*/) { static_cast<void>(basis[3]); }));
+    expect_asserts("no such vector", run([](auto& basis, auto& /*x*/) { static_cast<void>(basis[-1]); }));
+    expect_asserts("a different layout", run([](auto& basis, auto& x) { basis.set(0, 1, x); }));
+    expect_asserts("moved from", run([](auto& basis, auto& /*x*/) {
+                     const linalg::Basis moved = take(basis);
+                     static_cast<void>(basis.layout().shape());
+                   }));
+  };
+};
+}  // namespace
