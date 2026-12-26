@@ -1,10 +1,14 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/alpaka.hpp>
+#include <ansatz/core/memory.hpp>
+#include <ansatz/linalg/basis.hpp>
+#include <ansatz/linalg/vector.hpp>
 
 #include "backend_checks.hpp"
 #include "child_process.hpp"
 #include "pass_checks.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -21,6 +25,7 @@
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
+namespace linalg = ansatz::linalg;
 using core::EvaluationError;
 using core::LocalIndex;
 using core::backend::Alpaka;
@@ -158,6 +163,22 @@ const suite<"alpaka"> alpaka_suite = [] {
     });
     expect(died);
     expect(output.contains("thrown by a body")) << output;
+  } | std::tuple<Alpaka<>, Early>{};
+
+  tag("fn:ansatz::linalg::Basis") / "a basis works on alpaka"_test = []<class B>() {
+    const core::Context context{B()};
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 2500}));
+    linalg::Basis basis = layout.template create_basis<float>(5);
+    auto x = layout.template create_vector<double>(core::Lifetime::scratch);
+    registry.allocate();
+    std::ranges::fill(x.owned_values(), 1.0);
+    for (int j = 0; j < 5; ++j) { basis.set(j, j + 1, x); }
+    std::vector<double> products(5);
+    basis.multi_dot(x, products);
+    expect(that % products == std::vector{2500.0, 5000.0, 7500.0, 10000.0, 12500.0});
+    x.add_scaled_basis(products, basis);
+    expect(std::ranges::count(x.owned_values(), 137501.0) == 2500) << "1 + 2500 (1 + 4 + 9 + 16 + 25)";
   } | std::tuple<Alpaka<>, Early>{};
 
   tag("fn:ansatz::core::backend::Alpaka::allocate") / "too much memory is a fatal error"_test = [] {
