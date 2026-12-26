@@ -62,6 +62,29 @@ void orthogonalize(const linalg::Basis<T>& basis, std::span<double> products,
 }
 //! [basis]
 
+//! [operator]
+#include <ansatz/linalg/gmres.hpp>
+
+using Vector = linalg::Vector<double>;
+using Evaluation = core::Result<void, core::EvaluationError>;
+
+// One implicit step of heat conduction in a rod whose ends are kept at 0: y = x - c x''.
+struct Conduction {
+  double c;
+
+  Evaluation apply(const Vector& x, Vector& y) const {
+    const auto from = x.values();
+    const auto to = y.values();
+    for (std::size_t i = 0; i < from.size(); ++i) {
+      const double left = i > 0 ? from[i - 1] : 0;
+      const double right = i + 1 < from.size() ? from[i + 1] : 0;
+      to[i] = from[i] - c * (left - 2 * from[i] + right);
+    }
+    return core::ok();
+  }
+};
+//! [operator]
+
 namespace {
 using namespace boost::ut;
 
@@ -124,6 +147,29 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
     orthogonalize(basis, products, w);
     expect(that % products == std::vector{-6.0, -2.0});
     expect(that % std::vector(w.values().begin(), w.values().end()) == std::vector{1.0, -1.0, 0.0, 0.0});
+  };
+
+  tag("fn:ansatz::linalg::Gmres::solve") / "a linear system is solved"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 100}));
+    auto b = layout.create_vector<double>(core::Lifetime::persistent);
+    auto x = layout.create_vector<double>(core::Lifetime::persistent);
+    //! [gmres]
+    linalg::Gmres solver({.restart = 20, .max_iterations = 200}, layout);
+    registry.connect(solver);
+    registry.allocate();
+    std::ranges::fill(b.values(), 1.0);
+
+    // From x = 0 to a residual of 1e-8 times that at the start.
+    if (auto result = solver.solve(Conduction{.c = 10}, b, x, 1e-8 * b.norm()); !result) {
+      core::fatal(result.error().message);
+    }
+    const linalg::LinearSolveStatistics& statistics = solver.last_statistics();
+    std::printf("%d iterations, residual %g\n", statistics.step, statistics.residual_norm);
+    //! [gmres]
+    expect(that % statistics.residual_norm <= 1e-7);
+    expect(that % x.values()[50] > 0.9);
   };
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "the size can change during a run"_test = [] {
