@@ -1,0 +1,87 @@
+---
+title: sbp
+description: Nodes, weights and derivative matrices on a line, and time steps made from them.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::sbp` holds matrices for polynomials on a line. Their derivatives have *summation by parts*:
+integration by parts holds exactly for the sums that replace integrals. So an estimate of the energy
+that needs only integration by parts also holds for the numbers that a program calculates. The
+product and chain rules do not carry over, so nonlinear terms need more care.
+
+Everything is on the interval from 0 to 1. On an interval of length `h`, multiply weights by `h`, and
+divide derivatives by it.
+
+## Nodes and weights
+
+A rule places nodes in the interval. Each node has a weight, for integrals:
+
+<CppSnippet file="guides/sbp_tests.cpp" tag="integrate" />
+
+| Rule with `N` nodes | Nodes at the ends | Exact up to degree |
+| --- | --- | --- |
+| `ansatz::sbp::Gauss` | none | `2N - 1` |
+| `ansatz::sbp::Radau` | the end, not the start | `2N - 2` |
+| `ansatz::sbp::Lobatto` | both | `2N - 3` |
+
+## Interpolation and derivatives
+
+Values at `N` nodes belong to one polynomial of degree `N - 1`. A small matrix evaluates it at other
+points:
+
+<CppSnippet file="guides/sbp_tests.cpp" tag="interpolate" />
+
+`ansatz::sbp::derivative_matrix` does the same for the derivative. The compiler calculates these
+matrices in `double`, and converts them to the numbers of the kernel, such as `float` or
+`ansatz::core::Simd`. Keep `constexpr` in front of them, as calculating them in a running program is
+slow.
+
+## Operators
+
+An operator is a derivative matrix together with what integration by parts needs: a weight for each
+node, and the factors that give the values at both ends. `sbp::PolynomialOperator<sbp::Lobatto, 4>`
+is the operator for polynomials through 4 Lobatto nodes.
+
+You can also write your own. `ansatz::sbp::SbpOperator1D` lists what it needs:
+
+<CppSnippet file="guides/sbp_tests.cpp" tag="own-operator" />
+
+The compiler cannot see whether the numbers are right. `ansatz::sbp::testing::check_operator` can, so
+call it in a test. If something is wrong, the message says what and where. It is in
+`<ansatz/sbp/testing.hpp>`:
+
+<CppSnippet file="guides/sbp_tests.cpp" tag="check" />
+
+## Steps in time
+
+An operator in time gives an implicit method for `u' = f(t, u)`. A `ansatz::sbp::TimeSlab` covers one
+time step, and the solutions at all its nodes are found together. The time derivative at node `i` is
+
+```text
+u_dot[i] = (sum over j of slab.derivative()[i, j] * u[j] - slab.initial()[i] * u_prev) / dt
+```
+
+where `u_prev` is the solution at the start. The equations to solve are `u_dot[i] = f(t[i], u[i])`,
+with `t[i] = t + dt * slab.nodes()[i]`. For one linear equation, that is a small linear system:
+
+<CppSnippet file="guides/sbp_tests.cpp" tag="slab" />
+
+`TimeSlab<N>` uses Radau nodes unless you give it another operator:
+
+<CppSnippet file="guides/sbp_tests.cpp" tag="slab-use" />
+
+| Nodes | Order with `N` nodes | Solution at the end |
+| --- | --- | --- |
+| Radau | `2N - 1` | the last node |
+| Lobatto | `2N - 2` | the last node |
+| Gauss | `2N - 1` | from all nodes |
+
+- With one Radau node, this is the backward Euler method.
+- All three can take steps that are much longer than the fastest changes in the solution. Those
+  changes are damped, and oscillations never grow.
+- The order is lower for changes that are much faster than the step. Radau and Lobatto stay accurate
+  then, as a node is at the end. With Gauss nodes the error is much larger.
+- For equations that are not linear, an energy such as `u * u` does not grow if, for every `u`, the
+  equation lets it shrink or stay the same. Summation by parts promises nothing for other
+  quantities, such as the entropy of a gas.
