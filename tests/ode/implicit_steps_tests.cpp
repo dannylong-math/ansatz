@@ -11,11 +11,12 @@
 #include "implicit_setup.hpp"
 
 #include <algorithm>
-#include <array>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <limits>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -65,6 +66,31 @@ struct DiagonalSolver {
   std::vector<double> residual_scale{};
 };
 
+// Takes two steps from (3.5, -7.5) with functions that `add(stepper)` adds. Steps of 0.4 would leave a
+// short one, so both have the size 0.25. The solver keeps the scales of the second one.
+struct Step {
+  explicit Step(auto add) {
+    ode::TimeStepper stepper({.end_time = 0.5, .time_step = 0.4, .method = backward_euler}, s.layout);
+    stepper.add_implicit_residual(decay).add_jvp(decay_jvp).add_nonlinear_solver(solver);
+    add(stepper);
+    s.start_from(stepper, 3.5, -7.5);
+    const auto result = stepper.solve(s.u);
+    if (not result) { message = result.error().message; }
+  }
+  Vector create() { return s.layout.create_vector<double>(core::Lifetime::scratch); }
+
+  Setup<double> s;
+  DiagonalSolver solver{.ones = create(), .slope = create(), .step = create()};
+  std::string message;
+};
+
+// Weights 2 and 2 |u|, by a function that adds to its output.
+const auto own_weights = [](const Vector& u, Vector& weights) -> ode::EvaluationResult {
+  weights.owned_values()[0] += 2;
+  weights.owned_values()[1] += 2 * std::abs(u.owned_values()[1]);
+  return core::ok();
+};
+
 const suite<"implicit steps"> implicit_steps_suite = [] {
   tag("fn:ansatz::ode::TimeStepper::add_nonlinear_solver") /
       "scales the unknowns by error weights, and the residual by these times dt"_test = [] {
@@ -95,6 +121,71 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
     expect(that % statistics.linear_iterations == 7U);
     expect(that % statistics.implicit_residual_evaluations == 2U);
     expect(that % statistics.jvp_evaluations == 1U);
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_error_weights") / "replaces the weights of the settings"_test = [] {
+    const Step step([](auto& stepper) { stepper.add_error_weights(own_weights); });
+    expect(that % step.message == ""sv);
+    expect(that % step.solver.unknowns == std::vector{2.0, 7.5});
+    expect(that % step.solver.residual_scale == std::vector{0.5, 1.875}) << "follows the weights";
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_residual_scale") / "replaces the scale of the residual only"_test = [] {
+    std::vector<double> starts;
+    const Step step([&](auto& stepper) {
+      stepper.add_error_weights(own_weights)
+          .add_residual_scale([&](double dt, const Vector& u, const Vector& weights,
+                                 Vector& scale) -> ode::EvaluationResult {
+            expect(that % dt == 0.25);
+            starts.push_back(u.owned_values()[0]);
+            scale += 10 * weights;
+            return core::ok();
+          });
+    });
+    expect(that % step.message == ""sv);
+    expect(that % step.solver.unknowns == std::vector{2.0, 7.5});
+    expect(that % step.solver.residual_scale == std::vector{20.0, 75.0});
+    expect(that % starts == std::vector{3.5, 1.75});
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_error_weights") / tag("fn:ansatz::ode::TimeStepper::add_residual_scale") /
+      "a failure ends the run before the step"_test = [] {
+    const auto fails = [](auto&&...) -> ode::EvaluationResult {
+      return core::recoverable(core::EvaluationError::invalid_state, "no weights");
+    };
+    const Step weights([&](auto& stepper) { stepper.add_error_weights(fails); });
+    expect(that % weights.message == "no weights"sv);
+    expect(that % weights.s.u.owned_values()[0] == 3.5);
+    const Step scale([&](auto& stepper) { stepper.add_residual_scale(fails); });
+    expect(that % scale.message == "no weights"sv);
+    expect(that % scale.s.u.owned_values()[0] == 3.5);
+    expect(scale.solver.unknowns.empty()) << "the solver was not called";
+  };
+
+  // m u' = -4 m u^2, where the large mass m makes the residual large.
+  tag("fn:ansatz::ode::TimeStepper::add_residual_scale") / "makes up for a mass matrix"_test = [] {
+    const auto iterations = [](double mass, bool is_scaled) {
+      ImplicitSetup<double> s;
+      ode::TimeStepper stepper({.end_time = 1, .time_step = 0.25, .method = backward_euler}, s.layout);
+      stepper
+          .add_implicit_residual(implicit_entrywise<double>(
+              [=](double, double u, double u_dot) { return mass * (u_dot + 4 * u * u); }))
+          .add_jvp(jvp_entrywise<double>(
+              [=](double, double u, double v, double v_dot) { return mass * (v_dot + 8 * u * v); }));
+      if (is_scaled) {
+        stepper.add_residual_scale([=](double dt, const Vector&, const Vector& weights,
+                                       Vector& scale) -> ode::EvaluationResult {
+          scale += dt / mass * weights;
+          return core::ok();
+        });
+      }
+      s.connect_and_start(stepper, 1, 2);
+      expect(static_cast<bool>(stepper.solve(s.u)));
+      return stepper.statistics().nonlinear_iterations;
+    };
+    const std::size_t expected = iterations(1, false);
+    expect(that % iterations(1024, true) == expected);
+    expect(that % iterations(1024, false) > expected) << "or the test shows nothing";
   };
 
   // Very small unknowns are solved as well as others if the absolute tolerance is as small.
@@ -302,6 +393,8 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
     ode::TimeStepper stepper({.end_time = 1, .time_step = 1, .method = backward_euler}, s.layout);
     const std::function<ode::EvaluationResult(double, const Vector&, const Vector&, Vector&)> no_residual;
     const std::function<ode::EvaluationResult(double, const Vector&, const Vector&)> no_setup;
+    const std::function<ode::EvaluationResult(const Vector&, Vector&)> no_weights;
+    const std::function<ode::EvaluationResult(double, const Vector&, const Vector&, Vector&)> no_scale;
     const std::function<ode::EvaluationResult(double, const Vector&, const Vector&, const Vector&, const Vector&, Vector&)> no_jvp;
     expect(that % fatal_message([&] { stepper.add_implicit_residual(no_residual); }) ==
            "the implicit residual is an empty function"sv);
@@ -309,6 +402,11 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
            "the setup for Jacobian-vector products is an empty function"sv);
     expect(that % fatal_message([&] { stepper.add_jvp(no_jvp); }) ==
            "the Jacobian-vector product is an empty function"sv);
+
+    expect(that % fatal_message([&] { stepper.add_error_weights(no_weights); }) ==
+           "the function for the error weights is an empty function"sv);
+    expect(that % fatal_message([&] { stepper.add_residual_scale(no_scale); }) ==
+           "the scale of the residual is an empty function"sv);
 
     const auto setup = [](double, const Vector&, const Vector&) -> ode::EvaluationResult { return core::ok(); };
     stepper.add_implicit_residual(decay).add_jvp(decay_jvp).add_jvp_setup(setup).add_nonlinear_solver(s.newton);
@@ -318,6 +416,12 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
            "the time stepper has a Jacobian-vector product already"sv);
     expect(that % fatal_message([&] { stepper.add_jvp_setup(setup); }) ==
            "the time stepper has a setup for Jacobian-vector products already"sv);
+    const auto scale = [](double, const Vector&, const Vector&, Vector&) -> ode::EvaluationResult { return core::ok(); };
+    stepper.add_error_weights(own_weights).add_residual_scale(scale);
+    expect(that % fatal_message([&] { stepper.add_error_weights(own_weights); }) ==
+           "the time stepper has error weights already"sv);
+    expect(that % fatal_message([&] { stepper.add_residual_scale(scale); }) ==
+           "the time stepper has a scale of the residual already"sv);
     expect(that % fatal_message([&] { stepper.add_nonlinear_solver(s.newton); }) ==
            "the time stepper has a nonlinear solver already"sv);
   };

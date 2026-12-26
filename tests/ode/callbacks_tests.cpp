@@ -71,6 +71,18 @@ static_assert(ode::JacobianVectorProduct<std::reference_wrapper<Jvp>, Vector>);
 static_assert(not ode::JacobianVectorProduct<JvpWithShift, Vector>);
 static_assert(not ode::JacobianVectorProduct<ImplicitResidual, Vector>);
 
+struct Weights {
+  ode::EvaluationResult operator()(const Vector& u, Vector& weights);
+};
+struct ResidualScale {
+  ode::EvaluationResult operator()(double dt, const Vector& u, const Vector& weights, Vector& scale);
+};
+static_assert(ode::ErrorWeights<Weights, Vector>);
+static_assert(ode::ErrorWeights<std::reference_wrapper<Weights>, Vector>);
+static_assert(not ode::ErrorWeights<Residual, Vector>);
+static_assert(ode::ResidualScale<ResidualScale, Vector>);
+static_assert(not ode::ResidualScale<Weights, Vector>);
+
 struct Limiter {
   ode::EvaluationResult operator()(double t, Vector& u);
 };
@@ -111,6 +123,10 @@ const suite<"callbacks"> callbacks_suite = [] {
   tag("fn:ansatz::ode::ImplicitResidual") / tag("fn:ansatz::ode::JacobianVectorProduct") /
       tag("fn:ansatz::ode::JacobianVectorProductSetup") /
       "tell which functions an implicit method takes"_test = [] {
+    expect(true) << "or this does not compile";
+  };
+  tag("fn:ansatz::ode::ErrorWeights") / tag("fn:ansatz::ode::ResidualScale") /
+      "tell which functions can scale the equation of a step"_test = [] {
     expect(true) << "or this does not compile";
   };
   tag("fn:ansatz::ode::TimeStepLimit") / "tells which functions can limit a step"_test = [] {
