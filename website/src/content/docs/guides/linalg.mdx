@@ -146,19 +146,6 @@ with the matrix from `ansatz::core::jacobian`:
 With a `ansatz::core::Simd` as `Real`, each lane is a separate problem with its own row exchanges,
 and `factorize` tells for each lane whether its matrix is singular.
 
-:::caution
-Use Enzyme 0.0.320 or newer. With 0.0.263, derivatives can be wrong without any error if an array is
-filled with constants and some of them are then replaced:
-
-```cpp
-linalg::SmallMatrix<Real, 8, 8> a(constants);
-a[0, 0] = temperature;
-```
-
-The small types avoid most such cases, but not all: matrices with 7 rows and more of `Simd` still
-gave wrong results. A plain `std::array` is not protected at all.
-:::
-
 ## Several ranks
 
 In a run with many processes, each rank owns a part of every vector. `dot` and the norms cover all

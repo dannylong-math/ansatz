@@ -33,10 +33,6 @@ namespace ansatz::linalg {
 /// It can be the argument and the result of a function whose derivative
 /// `ansatz::core::gradient` or `ansatz::core::jvp` takes.
 ///
-/// @warning With Enzyme 0.0.263, derivatives can be wrong without any error if a matrix is filled
-/// with constants and some of them are then replaced. This was seen with 7 rows and more of `Simd`.
-/// Use Enzyme 0.0.320 or newer.
-///
 /// @tparam T Type of the numbers: `float`, `double` or a `Simd` of them.
 /// @tparam Rows Number of rows.
 /// @tparam Columns Number of columns.
