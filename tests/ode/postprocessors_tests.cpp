@@ -4,6 +4,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/ode/callbacks.hpp>
 #include <ansatz/ode/time_stepper.hpp>
@@ -51,6 +52,17 @@ auto note(Calls& calls, std::string name) {
     return core::ok();
   };
 }
+
+// Whether a stepper takes a function to postprocess the accepted states.
+template <class F>
+concept TakenAsPostprocessor =
+    requires(Stepper& stepper, F f) { stepper.add_postprocessor(f, core::EverySteps(1)); };
+static_assert(TakenAsPostprocessor<decltype([](double, const Vector&) -> ode::EvaluationResult {
+  return core::ok();
+})>);
+static_assert(not TakenAsPostprocessor<decltype([](double, Vector&) -> ode::EvaluationResult {
+  return core::ok();
+})>);
 
 const suite<"postprocessors"> postprocessors_suite = [] {
   // Without a time derivative, the stages are u, 3/4 u + 1/4 a and 1/3 u + 2/3 b. With 1 added to
@@ -102,21 +114,53 @@ const suite<"postprocessors"> postprocessors_suite = [] {
         expect(approx(first(s.u), 7.0, tolerance));
       };
 
+  tag("fn:ansatz::ode::TimeStepper::add_postprocessor") /
+      "runs at the start and after the steps when its schedule is due"_test = [] {
+    Setup<double> s;
+    Stepper stepper({.end_time = 1.25, .time_step = 0.25}, s.layout);
+    stepper.add_explicit_residual(entrywise<double>([](double, double) { return 1.0; }));
+    std::vector<double> times;
+    std::vector<double> states;
+    std::vector<std::size_t> steps;
+    stepper.add_postprocessor([&](double t, const Vector& u) -> ode::EvaluationResult {
+      times.push_back(t);
+      states.push_back(first(u));
+      return core::ok();
+    }, core::EverySteps(2));
+    stepper.add_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+      steps.push_back(stepper.statistics().step);
+      return core::ok();
+    });
+    stepper.add_step_postprocessor(add(10));
+    s.start_from(stepper, 0, 0);
+    expect(static_cast<bool>(stepper.solve(s.u)));
+    expect(that % times == std::vector{0.0, 0.5, 1.0});
+    expect(that % states.size() == 3U) << fatal;
+    expect(that % states[0] == 0.0);
+    expect(approx(states[1], 20.5, tolerance)) << "after the changes of the step";
+    expect(approx(states[2], 41.0, 4 * tolerance));
+    expect(that % steps == std::vector<std::size_t>{0, 1, 2, 3, 4, 5}) << "always without a schedule";
+  };
+
   tag("fn:ansatz::ode::TimeStepper::solve") / "calls postprocessors in the order they were added"_test =
       [] {
         Setup<double> s;
         Stepper stepper({.end_time = 1, .time_step = 1}, s.layout);
         Calls calls;
         stepper.add_explicit_residual(no_change)
+            .add_postprocessor(note(calls, "first output"))
             .add_step_postprocessor(note(calls, "first step"))
             .add_stage_postprocessor(note(calls, "first stage"))
+            .add_postprocessor(note(calls, "second output"))
             .add_step_postprocessor(note(calls, "second step"))
             .add_stage_postprocessor(note(calls, "second stage"));
         s.start_from(stepper, 0, 0);
         expect(static_cast<bool>(stepper.solve(s.u)));
         expect(that % calls ==
-               Calls{"first stage", "second stage", "first stage", "second stage",  //
-                     "first stage", "second stage", "first step", "second step"});
+               Calls{"first output", "second output",                             // the start
+                     "first stage", "second stage", "first stage", "second stage",  //
+                     "first stage", "second stage", "first step", "second step",
+                     "first output", "second output"});
       };
 
   // Each one fails in the second of three steps. For a stage, also in the first two stages.
@@ -157,6 +201,49 @@ const suite<"postprocessors"> postprocessors_suite = [] {
         expect(that % others.size() == static_cast<std::size_t>(calls)) << "other ranks may need them";
       } | std::array{4, 5, 6, 0};
 
+  tag("fn:ansatz::ode::TimeStepper::solve") / "stops after a failing output, with the new state"_test =
+      [](std::size_t bad_step) {
+        Setup<double> s;
+        Stepper stepper({.end_time = 3, .time_step = 1}, s.layout);
+        stepper.add_explicit_residual(entrywise<double>([](double, double) { return 1.0; }));
+        Calls others;
+        stepper.add_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+          if (stepper.statistics().step == bad_step) {
+            return core::recoverable(core::EvaluationError::invalid_state, "disk full");
+          }
+          return core::ok();
+        });
+        stepper.add_postprocessor(note(others, "output"));
+        s.start_from(stepper, 0, 0);
+        const auto result = stepper.solve(s.u);
+        expect(not result) << fatal;
+        expect(that % result.error().message == "disk full"sv);
+        expect(approx(first(s.u), static_cast<double>(bad_step), tolerance));
+        expect(that % stepper.statistics().time == static_cast<double>(bad_step));
+        expect(that % stepper.statistics().step == bad_step);
+        expect(that % others.size() == bad_step + 1);
+      } | std::array<std::size_t, 3>{0, 1, 3};
+
+  tag("fn:ansatz::ode::TimeStepper::add_postprocessor") / "asks a schedule once for each step"_test = [] {
+    struct CountsQuestions {
+      std::vector<std::size_t>* steps;
+      bool is_due(const ode::StepStatistics& statistics) {
+        steps->push_back(statistics.step);
+        return steps->size() == 2;
+      }
+    };
+    Setup<double> s;
+    Stepper stepper({.end_time = 3, .time_step = 1}, s.layout);
+    std::vector<std::size_t> questions;
+    Calls calls;
+    stepper.add_explicit_residual(no_change).add_postprocessor(note(calls, "output"),
+                                                               CountsQuestions{&questions});
+    s.start_from(stepper, 0, 0);
+    expect(static_cast<bool>(stepper.solve(s.u)));
+    expect(that % questions == std::vector<std::size_t>{0, 1, 2, 3});
+    expect(that % calls.size() == 1U);
+  };
+
   tag("fn:ansatz::ode::TimeStepper::solve") / "sends a message only after functions that ran"_test = [] {
     using RecordingVector = linalg::Vector<double, core::backend::Serial, RecordingCommunication<>>;
     const auto reductions = [](auto add_functions) {
@@ -182,13 +269,17 @@ const suite<"postprocessors"> postprocessors_suite = [] {
     constexpr std::size_t stages = 4 * 3;
     expect(that % reductions([](auto&) {}) == stages);
     expect(that % reductions([&](auto& s) {
+      s.add_postprocessor(nothing, core::EverySteps(4)).add_postprocessor(nothing, core::EverySteps(4));
+    }) == stages + 2);
+    expect(that % reductions([&](auto& s) {
       s.add_step_postprocessor(nothing).add_step_postprocessor(nothing);
     }) == stages + 4);
     expect(that % reductions([&](auto& s) { s.add_stage_postprocessor(nothing); }) == 2 * stages);
   };
 
   tag("fn:ansatz::ode::TimeStepper::add_stage_postprocessor") /
-      tag("fn:ansatz::ode::TimeStepper::add_step_postprocessor") / "rejects an empty function"_test = [] {
+      tag("fn:ansatz::ode::TimeStepper::add_step_postprocessor") /
+      tag("fn:ansatz::ode::TimeStepper::add_postprocessor") / "rejects an empty function"_test = [] {
     Setup<double> s;
     Stepper stepper({.end_time = 1, .time_step = 1}, s.layout);
     const std::function<ode::EvaluationResult(double, const Vector&)> empty;
@@ -196,6 +287,8 @@ const suite<"postprocessors"> postprocessors_suite = [] {
            "the stage postprocessor is an empty function"sv);
     expect(that % fatal_message([&] { stepper.add_step_postprocessor(empty); }) ==
            "the step postprocessor is an empty function"sv);
+    expect(that % fatal_message([&] { stepper.add_postprocessor(empty); }) ==
+           "the postprocessor is an empty function"sv);
   };
 };
 }  // namespace

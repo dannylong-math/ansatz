@@ -45,6 +45,10 @@ static_assert(ode::StatePostprocessor<Limiter, Vector>);
 static_assert(ode::StatePostprocessor<Output, Vector>);
 static_assert(ode::StatePostprocessor<std::reference_wrapper<Limiter>, Vector>);
 static_assert(not ode::StatePostprocessor<OutputWithoutResult, Vector>);
+static_assert(ode::Postprocessor<Output, Vector>);
+static_assert(not ode::Postprocessor<Limiter, Vector>, "it must not change the state");
+static_assert(not ode::Postprocessor<OutputWithoutResult, Vector>);
+static_assert(not ode::Postprocessor<Output, archetype::Vector<>>);
 
 static_assert(ode::OutputMode<ode::Accumulate>);
 static_assert(ode::OutputMode<ode::Overwrite>);
@@ -54,8 +58,8 @@ const suite<"callbacks"> callbacks_suite = [] {
   tag("fn:ansatz::ode::ExplicitResidual") / "tells which functions a stepper takes"_test = [] {
     expect(true) << "or this does not compile";
   };
-  tag("fn:ansatz::ode::StatePostprocessor") /
-      "tells which functions may change the state"_test = [] {
+  tag("fn:ansatz::ode::StatePostprocessor") / tag("fn:ansatz::ode::Postprocessor") /
+      "tell which functions may change the state"_test = [] {
     expect(true) << "or this does not compile";
   };
 };
