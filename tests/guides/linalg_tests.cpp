@@ -47,6 +47,21 @@ typename V::value_type extrapolate(const V& before_last, const V& last, V& next)
 }
 //! [algebra]
 
+//! [basis]
+#include <ansatz/linalg/basis.hpp>
+
+// Removes from w what it has in common with the first vectors of the basis, one per number in
+// `products`. These have length 1 and are at right angles to each other. Afterwards, `products` holds
+// what each of them was multiplied by: the dot products with the opposite sign.
+template <class T, class S>
+void orthogonalize(const linalg::Basis<T>& basis, std::span<double> products,
+                   linalg::Vector<S>& w) {
+  basis.multi_dot(w, products);
+  for (double& product : products) product = -product;
+  w.add_scaled_basis(products, basis);
+}
+//! [basis]
+
 namespace {
 using namespace boost::ut;
 
@@ -91,6 +106,24 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
     const archetype::Vector b({3, 3, 3, 3});
     archetype::Vector c({0, 0, 0, 0});
     expect(that % extrapolate(a, b, c) == 4.0);
+  };
+
+  tag("fn:ansatz::linalg::Basis") / "a vector is orthogonalized"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 4}));
+    linalg::Basis basis = layout.create_basis<float>(3);
+    auto w = layout.create_vector<double>(core::Lifetime::scratch);
+    registry.allocate();
+    std::ranges::copy(std::vector{1.0, 1.0, 1.0, 1.0}, w.values().begin());
+    basis.set(0, 1 / w.norm(), w);
+    std::ranges::copy(std::vector{1.0, 1.0, -1.0, -1.0}, w.values().begin());
+    basis.set(1, 1 / w.norm(), w);
+    std::ranges::copy(std::vector{5.0, 3.0, 2.0, 2.0}, w.values().begin());
+    std::vector<double> products(2);
+    orthogonalize(basis, products, w);
+    expect(that % products == std::vector{-6.0, -2.0});
+    expect(that % std::vector(w.values().begin(), w.values().end()) == std::vector{1.0, -1.0, 0.0, 0.0});
   };
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "the size can change during a run"_test = [] {

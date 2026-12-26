@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <functional>
 #include <span>
+#include <type_traits>
 
 namespace ansatz::linalg::detail {
 
@@ -109,6 +110,34 @@ void multiply_transposed(const B& backend, Block<const T> block, std::span<const
     const Sums sums = backend.reduce(chunks_of(size), Sums{}, add, sums_of_chunk);
     std::copy_n(sums.begin(), count, products.begin() + static_cast<std::ptrdiff_t>(first));
   }
+}
+
+// Adds multiples of the first vectors of a block to y, one for each coefficient, in one loop.
+// After each group of vectors, y is rounded to its own type.
+// TODO(blas): gemv. BLAS needs equal precisions.
+template <core::Backend B, class S, class T>
+void add_multiplied(const B& backend, std::span<const double> coefficients, Block<const T> block,
+                    std::span<S> y) {
+  using Number = std::common_type_t<S, T>; // the more precise one
+  const auto size = static_cast<core::LocalIndex>(y.size());
+  // TODO: a GPU cannot run it, as the coefficients are in the memory of the host.
+  backend.for_each(chunks_of(size), [=, y = y.data()](core::LocalIndex chunk) {
+    const core::IndexRange range = values_of(chunk, size);
+    for_each_group(coefficients.size(), [&]<std::size_t Count>(std::size_t j) {
+      std::array<Number, Count> c;
+      std::array<const T*, Count> vectors;
+      for (std::size_t k = 0; k < Count; ++k) {
+        c[k] = static_cast<Number>(coefficients[j + k]);
+        vectors[k] = block.vector(j + k);
+      }
+      for (core::LocalIndex i = range.begin; i < range.end; ++i) {
+        Number sum = y[i];
+        for (std::size_t k = 0; k < Count; ++k) sum += c[k] * static_cast<Number>(vectors[k][i]);
+        y[i] = static_cast<S>(sum);
+      }
+    });
+  });
+  backend.wait();
 }
 
 } // namespace ansatz::linalg::detail

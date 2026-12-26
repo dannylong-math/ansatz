@@ -80,6 +80,25 @@ all functions and operators. An algorithm that creates vectors of its own asks f
 
 A vector type of your own gets the operators from `ansatz::core::VectorOperators`.
 
+## Many vectors at once
+
+Krylov methods such as GMRES combine one vector with many others in every step. A
+`ansatz::linalg::Basis` keeps these in one block of memory, and `multi_dot` and `add_scaled_basis`
+work on all of them in one go. This is faster than a loop over single vectors, as main memory limits
+the speed, and all products travel in one message:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="basis" />
+
+Because of rounding, the result is not quite at right angles to the basis, and the error grows with
+the number of vectors. A second call with the result removes most of what is left.
+
+- Create a basis with `layout.create_basis<float>(count)`, along with the vectors of a client. In the
+  report of the registry it is one array.
+- `basis.set(j, a, x)` stores `a * x` as vector `j`. `basis[j]` is a vector to read from, for example
+  to apply an operator to it.
+- The basis can hold `float` while the other vectors hold `double`. That halves its memory. The
+  products and sums are still computed in `double`.
+
 ## Small vectors and matrices
 
 A kernel works with a few numbers at one point. `ansatz::linalg::SmallVector` and

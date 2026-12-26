@@ -11,6 +11,7 @@
 #include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
+#include <ansatz/linalg/block_kernels.hpp>
 #include <ansatz/linalg/ghosts.hpp>
 
 #include <algorithm>
@@ -425,6 +426,30 @@ public:
         y[i] = sum;
       });
     }
+  }
+
+  /// Adds a multiple of each of the first vectors of a basis: \f$y = y + \sum_j c_j v_j\f$.
+  ///
+  /// It is a single loop, which reads and writes this vector in main memory once, however many
+  /// coefficients there are. It needs the header `ansatz/linalg/basis.hpp`.
+  ///
+  /// It computes in the more precise of both types. A `float` vector is still rounded to `float`
+  /// after every few terms, so large terms that cancel can leave an error, as in a loop over
+  /// `add_scaled`.
+  ///
+  /// To subtract projections, give it the results of `Basis::multi_dot` with the opposite sign.
+  ///
+  /// @tparam S Type of the numbers of the basis.
+  /// @param coefficients What each vector is multiplied by. Without any, nothing changes.
+  /// @param basis The basis.
+  /// @pre There are at most `basis.size()` coefficients, and the basis has the same layout.
+  template <core::RealNumber S>
+  void add_scaled_basis(std::span<const double> coefficients, const Basis<S, B, C>& basis) {
+    basis.check_layout(*this);
+    assert(coefficients.size() <= basis.vectors_.size() &&
+           "there are more coefficients than vectors");
+    detail::add_multiplied(layout_.context().backend(), coefficients, basis.block(),
+                           owned_values());
   }
 
   /// The sum of the products of the values of all ranks.
