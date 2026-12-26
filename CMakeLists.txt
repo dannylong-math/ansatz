@@ -63,13 +63,14 @@ add_subdirectory(eos)
 add_subdirectory(ode)
 add_subdirectory(phys)
 add_subdirectory(sbp)
+add_subdirectory(tensor) # uses sbp
 
 # Everything together, with derivatives.
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
 target_link_libraries(ansatz INTERFACE
   ansatz::core ansatz::derivatives ansatz::eos ansatz::linalg ansatz::mesh ansatz::nonlin
-  ansatz::ode ansatz::phys ansatz::sbp)
+  ansatz::ode ansatz::phys ansatz::sbp ansatz::tensor)
 
 if(PROJECT_IS_TOP_LEVEL)
   enable_testing()
