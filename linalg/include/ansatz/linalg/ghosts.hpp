@@ -12,6 +12,7 @@
 #include <ansatz/core/ranks_in_step.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -174,6 +176,24 @@ make_ghost_pattern(const core::Shape& shape, const C& communication,
   return pattern;
 }
 
+[[noreturn]] inline void fail_change_in_exchange() {
+  core::fatal("a vector was changed when other ranks may still read it: during an exchange of its "
+              "ghost values, or through values() from before the exchange. Get them anew after it. To "
+              "only read a vector that is not const, use std::as_const");
+}
+
+// A number that almost certainly differs once one of the values has other bits.
+template <core::RealNumber T>
+[[nodiscard]] std::uint64_t checksum(std::uint64_t start, std::span<const T> values) {
+  using Bits = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+  constexpr std::uint64_t prime = 1099511628211U; // of the hash function FNV-1a
+  for (const T value : values) {
+    start = (start ^ std::bit_cast<Bits>(value)) * prime;
+    start ^= start >> 32; // or two changes of a sign, which is the top bit, would cancel
+  }
+  return start;
+}
+
 } // namespace detail
 
 /// An exchange of ghost values that was started, and may not be done yet.
@@ -200,6 +220,9 @@ public:
   /// They do so at the latest when they next wait for other ranks, for this exchange or anything
   /// else, such as a sum. So each rank can wait in an order of its own. Only a program that calls MPI
   /// itself has to finish its exchanges before it waits there.
+  ///
+  /// @throws core::FatalError in builds with assertions, if the vector was changed in between
+  ///   through values that somebody got before. Without this check, others may get the new values.
   void wait() {
     Work& work = fixed_ != nullptr ? *fixed_ : work_;
     if (work.is_exchanging == nullptr) return;
@@ -231,6 +254,7 @@ private:
     std::optional<Pending> messages{};                   ///< Those between nodes, once started.
     /// Orders the copies between ranks that share memory. Empty if they do not.
     std::unique_ptr<core::detail::SharedCopy> copy{};
+    std::uint64_t checksum_at_start = 0; ///< Of what others read. Unused without assertions.
 
     /// Starts to exchange the values.
     ///
@@ -250,6 +274,11 @@ private:
 
     /// Copies ghost values from their owners on this node.
     void copy_from_node();
+
+    /// Computes a checksum of the values that other ranks read during the exchange.
+    ///
+    /// @return The checksum.
+    [[nodiscard]] std::uint64_t checksum_of_read_values() const;
 
     /// Combines the ghost values of other ranks with the owned values, one rank after the other.
     ///
@@ -327,6 +356,9 @@ void GhostExchange<T, C>::Work::start(const C& communication) {
     copy = values.node->start_copy(values.memory, [this] { take_values(); });
   }
   *is_exchanging = true;
+#ifndef NDEBUG
+  checksum_at_start = checksum_of_read_values();
+#endif
 }
 
 template <core::RealNumber T, core::Communication C> void GhostExchange<T, C>::Work::finish() {
@@ -336,6 +368,9 @@ template <core::RealNumber T, core::Communication C> void GhostExchange<T, C>::W
     take_values();
   }
   wait_for_messages();
+#ifndef NDEBUG
+  const bool is_unchanged = checksum_of_read_values() == checksum_at_start;
+#endif
   if (combine) {
     // Only now, as other ranks on this node have read them until here. The new values change
     // nothing when they are combined again.
@@ -344,6 +379,25 @@ template <core::RealNumber T, core::Communication C> void GhostExchange<T, C>::W
   }
   *is_exchanging = false;
   is_exchanging.reset();
+#ifndef NDEBUG
+  if (!is_unchanged) detail::fail_change_in_exchange();
+#endif
+}
+
+template <core::RealNumber T, core::Communication C>
+std::uint64_t GhostExchange<T, C>::Work::checksum_of_read_values() const {
+  if (combine) {
+    return detail::checksum(0, std::span<const T>(at(pattern->owned),
+                                                  static_cast<std::size_t>(pattern->ghost) *
+                                                      components));
+  }
+  std::uint64_t sum = 0;
+  for (const GhostNeighbor& neighbor : pattern->neighbors) {
+    for (const core::LocalIndex entry : neighbor.send) {
+      sum = detail::checksum(sum, std::span<const T>(at(entry), components));
+    }
+  }
+  return sum;
 }
 
 template <core::RealNumber T, core::Communication C>

@@ -1,11 +1,14 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/context.hpp>
+#include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/mpi.hpp>
+#include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/ghosts.hpp>
 #include <ansatz/linalg/vector.hpp>
 
+#include "../child_process.hpp"
 #include "ring.hpp"
 
 #include <algorithm>
@@ -18,6 +21,7 @@
 #include <random>
 #include <source_location>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -91,6 +95,17 @@ double contributions(const Ring& ring, int entry, int component) {
     }
   }
   return sum;
+}
+
+// What an action reports, if it ends with a fatal error.
+template <class Action>
+std::string error_of(const Action& action) {
+  try {
+    action();
+  } catch (const core::FatalError& error) {
+    return std::string(error.message());
+  }
+  return "no error";
 }
 
 const suite<"ghost exchange"> ghost_exchange_suite = [] {
@@ -244,6 +259,86 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
       expect_values(ring, u, number, number);
       expect_values(ring, sum, [&](int entry, int c) { return contributions(ring, entry, c); }, zero);
     }
+  } | setups;
+
+  tag("fn:ansatz::linalg::Vector::start_refresh_ghosts") / tag("fn:ansatz::linalg::Vector::values") /
+      "a vector cannot be changed during an exchange"_test = [](const Setup& setup) {
+    if (not has_assertions) {
+      expect(true);
+      return;
+    }
+    const Ring ring = create_ring(setup);
+    auto u = ring.create_vector<double>();
+    auto x = ring.create_vector<double>();
+    const auto rounded = ring.create_vector<float>();
+    const auto basis = ring.layout().create_basis<double>(1);
+    const std::array one{1.0};
+    fill(ring, u, number, unset);
+    const auto check = [&](const auto& change, int line) {
+      const auto expect_error = [&] {
+        const std::string error = error_of(change);
+        expect(error.starts_with("a vector was changed when other ranks")) << "line" << line << error;
+      };
+      {
+        const auto refresh = u.start_refresh_ghosts();
+        expect_error();
+      }
+      expect_values(ring, u, number, number);
+      {
+        const auto combine = u.start_combine_ghosts(Combine::max);
+        expect_error();
+      }
+      expect_values(ring, std::as_const(u), number, [](int, int) {
+        return -std::numeric_limits<double>::infinity();
+      });
+    };
+    check([&] { u.zero(); }, __LINE__);
+    check([&] { u = x; }, __LINE__);
+    check([&] { u = rounded; }, __LINE__);
+    check([&] { u *= 2.0; }, __LINE__);
+    check([&] { u += 2.0 * x; }, __LINE__);
+    check([&] { u = x + 2.0 * x; }, __LINE__);
+    check([&] { u.set_product(x, x); }, __LINE__);
+    check([&] { u.set_quotient(x, x); }, __LINE__);
+    check([&] { u.add_scaled_basis(one, basis); }, __LINE__);
+    check([&] { u.reset_ghosts(Combine::add); }, __LINE__);
+    check([&] { (void)u.values(); }, __LINE__);
+    check([&] { (void)u.owned_values(); }, __LINE__);
+
+    // Others may read it at the same time.
+    const auto refresh = u.start_refresh_ghosts();
+    x = u;
+    expect(that % error_of([&] { (void)std::as_const(u).values(); }) == std::string("no error"));
+  } | setups;
+
+  tag("fn:ansatz::linalg::GhostExchange::wait") / tag("fn:ansatz::linalg::Vector::start_refresh_ghosts") /
+      "a change through old values is found at the end"_test = [](const Setup& setup) {
+    if (not has_assertions) {
+      expect(true);
+      return;
+    }
+    const Ring ring = create_ring(setup);
+    auto u = ring.create_vector<double>();
+    fill(ring, u, number, unset);
+    const std::span<double> kept = u.values();
+    const std::string changed = "a vector was changed when other ranks";
+    {
+      auto refresh = u.start_refresh_ghosts();
+      if (not kept.empty()) { kept[0] += 1; }  // others have a ghost of the first entry
+      expect(error_of([&] { refresh.wait(); }).starts_with(kept.empty() ? "no error" : changed));
+    }
+    {
+      auto refresh = u.start_refresh_ghosts();
+      for (double& value : kept) { value = -value; }  // an even number in each entry
+      expect(error_of([&] { refresh.wait(); }).starts_with(kept.empty() ? "no error" : changed));
+    }
+    u.reset_ghosts(Combine::add);
+    {
+      auto combine = u.start_combine_ghosts(Combine::add);
+      if (not kept.empty()) { kept.back() += 1; }
+      expect(error_of([&] { combine.wait(); }).starts_with(kept.empty() ? "no error" : changed));
+    }
+    expect(that % error_of([&] { u.refresh_ghosts(); }) == std::string("no error"));
   } | setups;
 
   // Rank 0 owns one entry, and the others have a ghost of it. If the 1 of rank 3 is not added
