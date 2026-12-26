@@ -57,3 +57,27 @@ See `ansatz::core::Communication` for the exchange of messages between ranks.
 
 MPI is a [setting of the build](https://github.com/dannylong-math/ansatz#settings), and this is
 the only header that needs it.
+
+## Derivatives
+
+A model states one function, and its derivatives follow. They are exact, as
+[Enzyme](https://enzyme.mit.edu) derives them from the compiled code. Here everything comes from
+the Helmholtz energy per volume of an ideal gas:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="energy" />
+
+`ansatz::core::gradient` gives the derivatives of one number by all inputs. What the lambda
+captures is held constant, here the temperature:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="pressure" />
+
+A second derivative is the derivative of a derivative. `ansatz::core::jvp` differentiates along
+one direction, and gives the value as well:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="heat-capacity" />
+
+`ansatz::core::jacobian` gives all derivatives of several results, as a small matrix.
+
+The same code works with `ansatz::core::Simd` as `Real`, where each lane is a point of its own.
+Programs that take derivatives link to the CMake target <code>ansatz::derivatives</code> or
+<code>ansatz::ansatz</code>, and need a build with `-O1` or higher, but not `-Os`.

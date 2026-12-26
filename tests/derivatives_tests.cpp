@@ -10,6 +10,7 @@
 namespace {
 using namespace boost::ut;
 using ansatz::core::gradient;
+using ansatz::core::jacobian;
 using ansatz::core::jvp;
 using ansatz::core::PointFunction;
 using ansatz::core::Simd;
@@ -91,6 +92,18 @@ const suite<"derivatives"> derivatives_suite = [] {
     expect(approx(jvp(f, 1.0, 1.0).derivative, 2.0, tolerance));
   };
 
+  tag("fn:ansatz::core::gradient") / "stays finite where max limits a logarithm"_test =
+      []<class Real>() {
+        const auto f = [](Real c) {
+          return c * ansatz::core::log(ansatz::core::max(c, Real(1e-30)));
+        };
+        const double lanes = ansatz::core::reduce(Real(1));
+        const double got = ansatz::core::reduce(gradient(f, Real(0)));
+        expect(approx(got, lanes * std::log(1e-30), tolerance * 100));
+        const double present = ansatz::core::reduce(gradient(f, Real(2)));
+        expect(approx(present, lanes * (std::log(2.0) + 1), tolerance));
+      } | std::tuple<double, Simd<double, 4>>{};
+
   tag("fn:ansatz::core::gradient") / "differentiates each lane at its own point"_test = [] {
     using Real = Simd<double, 4>;
     const Real x([](int lane) { return lane - 1.0; });  // -1, 0, 1, 2
@@ -101,6 +114,19 @@ const suite<"derivatives"> derivatives_suite = [] {
     expect(approx(derivative[2], 3.0, tolerance));
     expect(approx(derivative[3], 12.0, tolerance));
   };
+
+  tag("fn:ansatz::core::jacobian") / "has a row for each result and a column for each input"_test =
+      [] {
+        const auto f = [](const Pair& x) { return std::array{x[0] * x[1], x[1] * x[1], x[0]}; };
+        const auto matrix = jacobian(f, Pair{2, 3});
+        expect(that % matrix.size() == 3u) << fatal;
+        expect(approx(matrix[0][0], 3.0, tolerance));
+        expect(approx(matrix[0][1], 2.0, tolerance));
+        expect(approx(matrix[1][0], 0.0, tolerance));
+        expect(approx(matrix[1][1], 6.0, tolerance));
+        expect(approx(matrix[2][0], 1.0, tolerance));
+        expect(approx(matrix[2][1], 0.0, tolerance));
+      };
 
   // In builds with assertions, if_any changes global counters, which Enzyme has to ignore.
   tag("fn:ansatz::core::gradient") / tag("fn:ansatz::core::jvp") / tag("fn:ansatz::core::if_any") /

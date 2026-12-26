@@ -9,6 +9,7 @@
 /// | --- | --- | --- |
 /// | `jvp(f, x, dx)` | \f$f(x)\f$ and \f$f'(x)\,dx\f$ | One direction, any number of results |
 /// | `gradient(f, x)` | \f$\nabla f(x)\f$ | One result, any number of inputs |
+/// | `jacobian(f, x)` | \f$\partial f_i / \partial x_j\f$ | Small matrices |
 ///
 /// `f` is a lambda or another function object. It takes one number or a small array, and what it
 /// captures is held constant:
@@ -29,6 +30,16 @@
 ///
 /// With `Simd`, each lane is a point of its own.
 ///
+/// Where a derivative is infinite, limit the argument with `max`. Choosing the result with
+/// `select` is not enough, and gives NaN, because the unused side is differentiated too:
+///
+/// | Instead of | Write |
+/// | --- | --- |
+/// | `core::select(c > 0, c * core::log(c), Real(0))` | `c * core::log(core::max(c, Real(1e-30)))` |
+///
+/// The same holds for `core::log(core::select(c > 0, c, Real(1)))` inside that `select`: the
+/// compiler sees that the inner choice changes nothing, and removes it.
+///
 /// The compiler has to see the body of every function that `f` calls. It also inlines them all,
 /// so do not mark one as `noinline`: with registers wider than 16 bytes, its local arrays of
 /// `Simd` can then crash the program in `gradient`.
@@ -37,6 +48,7 @@
 #include <ansatz/core/enzyme.hpp>
 #include <ansatz/core/simd.hpp>
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <tuple>
@@ -144,6 +156,32 @@ ANSATZ_FUNCTION X gradient(const F& f, const X& x) {
   Y seed = 1;
   detail::differentiate_reverse(f, x, derivatives, value, seed);
   return derivatives;
+}
+
+/// Derivatives of each result by each of the inputs.
+///
+/// It evaluates the derivative of `f` once for each input.
+///
+/// @param f Function that takes and returns a small array. What it captures is held constant.
+/// @param x Point where to take the derivatives.
+/// @return Matrix, one row for each result: `J[i][j]` is \f$\partial f_i / \partial x_j\f$.
+// TODO(benchmarks): let Enzyme calculate all columns at once, or use reverse mode if there are
+// fewer results than inputs.
+template <NumberArray X, PointFunction<X> F>
+  requires NumberArray<detail::ValueAt<F, X>>
+ANSATZ_FUNCTION auto jacobian(const F& f, const X& x) {
+  constexpr std::size_t columns = std::tuple_size_v<X>;
+  constexpr std::size_t rows = std::tuple_size_v<detail::ValueAt<F, X>>;
+  std::array<std::array<typename X::value_type, columns>, rows> matrix{};
+  for (std::size_t j = 0; j < columns; ++j) {
+    X direction{};
+    direction[j] = 1;
+    const auto column = jvp(f, x, direction).derivative;
+    for (std::size_t i = 0; i < rows; ++i) {
+      matrix[i][j] = column[i];
+    }
+  }
+  return matrix;
 }
 
 } // namespace ansatz::core
