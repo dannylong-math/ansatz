@@ -76,6 +76,21 @@ concept MemoryClient = requires(Client& client, Registry& registry) {
   { client.create_storage(registry) } -> std::same_as<void>;
 };
 
+/// A function that converts the values of a field to another size, for `MemoryRegistry::resize`.
+///
+/// `transfer(from, to)` reads the old values and writes the new ones. A registry calls it for the
+/// arrays of each number type, so it is a template, such as a lambda that takes
+/// `std::span<const T>` and `std::span<T>`. It is called as `const`.
+///
+/// @tparam F Type of the function.
+template <class F>
+concept Transfer =
+    requires(const F& transfer, std::span<const float> from_floats, std::span<float> to_floats,
+             std::span<const double> from_doubles, std::span<double> to_doubles) {
+      { transfer(from_floats, to_floats) } -> std::same_as<void>;
+      { transfer(from_doubles, to_doubles) } -> std::same_as<void>;
+    };
+
 namespace detail {
 
 // The name of a type as in the code, with its namespaces.
@@ -139,6 +154,10 @@ public:
   // Writes to all of it, as the operating system places a page near the core that first does.
   void allocate(const B& backend, LocalIndex count) {
     numbers_.emplace(backend.template allocate<T>(static_cast<std::size_t>(count)));
+    set_to_zero(backend, count);
+  }
+
+  void set_to_zero(const B& backend, LocalIndex count) {
     backend.for_each({.begin = 0, .end = count},
                      [values = data()] ANSATZ_FUNCTION(LocalIndex i) { values[i] = T(0); });
     backend.wait();
@@ -168,21 +187,24 @@ struct LayoutState {
   double headroom;
   LocalIndex capacity = choose_capacity(shape, headroom); // in values, for each of its arrays
   std::tuple<SpareArray<float, B>, SpareArray<double, B>> spares{};
+  bool is_transferring = false; // its arrays are being converted, and must not be used
 
   template <class T>
   [[nodiscard]] SpareArray<T, B>& spare() noexcept {
     return std::get<SpareArray<T, B>>(spares);
   }
 
-  // Of all spares that its arrays need, or only of those that have no memory yet.
-  [[nodiscard]] std::size_t spare_bytes(bool only_missing) const {
-    std::size_t sum = 0;
-    const auto add = [&]<class T>(const SpareArray<T, B>& spare) {
+  // For one number in each of the spares that its arrays need, or only in those without memory.
+  [[nodiscard]] std::size_t spare_bytes_per_number(bool only_missing) const noexcept {
+    const auto bytes = [&]<class T>(const SpareArray<T, B>& spare) {
       const bool counts = only_missing ? spare.is_missing() : spare.users > 0;
-      if (counts) add_bytes(sum, bytes_of(capacity, sizeof(T)));
+      return counts ? sizeof(T) : 0;
     };
-    std::apply([&](const auto&... spare) { (add(spare), ...); }, spares);
-    return sum;
+    return std::apply([&](const auto&... spare) { return (bytes(spare) + ...); }, spares);
+  }
+
+  [[nodiscard]] std::size_t spare_bytes(bool only_missing) const {
+    return bytes_of(capacity, spare_bytes_per_number(only_missing));
   }
 
   void allocate_missing_spares(const B& backend) {
@@ -191,6 +213,20 @@ struct LayoutState {
     };
     std::apply([&](auto&... spare) { (allocate(spare), ...); }, spares);
   }
+};
+
+// Waits for the backend at its end, also if that is an exception, so that memory which loops use
+// can then be released.
+template <Backend B>
+class WaitAtEnd {
+public:
+  explicit WaitAtEnd(const B& backend) noexcept : backend_(backend) {}
+  WaitAtEnd(const WaitAtEnd&) = delete;
+  WaitAtEnd& operator=(const WaitAtEnd&) = delete;
+  ~WaitAtEnd() { backend_.wait(); }
+
+private:
+  const B& backend_;
 };
 
 // What the registry knows about an array, whatever its number type. It is registered as long
@@ -207,7 +243,10 @@ public:
   [[nodiscard]] LayoutState<B, C>& layout() const noexcept { return *layout_; }
   [[nodiscard]] std::size_t client() const noexcept { return client_; }
   [[nodiscard]] Lifetime lifetime() const noexcept { return lifetime_; }
-  [[nodiscard]] virtual std::size_t bytes() const = 0;
+  [[nodiscard]] std::size_t bytes() const {
+    return bytes_of(layout_->capacity, bytes_per_number());
+  }
+  [[nodiscard]] virtual std::size_t bytes_per_number() const noexcept = 0;
   [[nodiscard]] virtual bool is_allocated() const noexcept = 0;
   virtual void allocate(const B& backend) = 0;
 
@@ -230,16 +269,28 @@ public:
     if (this->lifetime() == Lifetime::persistent && --spare().users == 0) spare().memory.release();
   }
 
-  [[nodiscard]] std::size_t bytes() const override {
-    return bytes_of(this->layout().capacity, sizeof(T));
-  }
+  [[nodiscard]] std::size_t bytes_per_number() const noexcept override { return sizeof(T); }
   [[nodiscard]] bool is_allocated() const noexcept override { return memory_.is_allocated(); }
   void allocate(const B& backend) override {
     memory_.allocate(backend, this->layout().capacity);
   }
 
+  // Converts the values into the spare array, which then holds the old ones. Allocates nothing,
+  // unless an earlier resize failed and left no spare.
+  template <Transfer F>
+  void convert_into_spare(const B& backend, const Shape& shape, const F& transfer) {
+    ArrayMemory<T, B>& target = spare().memory;
+    if (target.is_allocated()) {
+      target.set_to_zero(backend, count_values(shape));
+    } else {
+      target.allocate(backend, this->layout().capacity);
+    }
+    convert(backend, target, shape, transfer);
+  }
+
   // Null as long as there is no memory.
   [[nodiscard]] T* data() const {
+    assert(!this->layout().is_transferring && "an array was used during a transfer of its layout");
     assert(is_allocated() && "an array was used before MemoryRegistry::allocate()");
     return memory_.data();
   }
@@ -247,6 +298,22 @@ public:
 private:
   [[nodiscard]] SpareArray<T, B>& spare() const noexcept {
     return this->layout().template spare<T>();
+  }
+
+  // Swaps the memory only if the transfer succeeds.
+  template <Transfer F>
+  void convert(const B& backend, ArrayMemory<T, B>& target, const Shape& shape,
+               const F& transfer) {
+    const auto owned = [](T* values, const Shape& size) {
+      return std::span<T>(values, static_cast<std::size_t>(size.owned) *
+                                      static_cast<std::size_t>(size.components));
+    };
+    {
+      const WaitAtEnd wait(backend);
+      transfer(std::span<const T>(owned(memory_.data(), this->layout().shape)),
+               owned(target.data(), shape));
+    }
+    std::swap(memory_, target);
   }
 
   ArrayMemory<T, B> memory_;
@@ -464,13 +531,71 @@ public:
   /// @throws FatalError if there is not enough memory. If the backend can tell how much memory is
   ///   available, this is noticed before anything is allocated.
   MemoryReport allocate() {
+    assert(!is_transferring_ && "memory was allocated during a transfer");
     require_available_memory();
-    for (Record* record : records_) {
-      if (!record->is_allocated()) record->allocate(context_->backend());
-    }
-    for (LayoutState* layout : layouts()) layout->allocate_missing_spares(context_->backend());
+    allocate_missing();
     is_allocated_ = true;
     return report();
+  }
+
+  /// Changes the size of a layout, and converts its persistent arrays.
+  ///
+  /// ```cpp
+  /// registry.resize(layout, {.owned = cells + 1},
+  ///                 []<class T>(std::span<const T> from, std::span<T> to) {
+  ///                   std::ranges::copy(from, to.begin()); // the new cell is the last, and 0
+  ///                 });
+  /// ```
+  ///
+  /// The same transfer is applied to each persistent array over the layout, whoever created it,
+  /// one after the other. The contents of scratch arrays are undefined afterwards. All arrays,
+  /// layouts and vectors stay the same objects, but their memory may be another, so get the
+  /// values anew.
+  ///
+  /// The values have to fit into the room to grow, so nothing is allocated. Memory is not given
+  /// back when the size shrinks.
+  ///
+  /// Before `allocate()`, only the size changes, as there are no values to convert.
+  ///
+  /// All ranks call this together.
+  ///
+  /// @param layout The layout. All its copies get the new size.
+  /// @param shape The new size. The transfer is applied even if it is the old one, as the entries
+  ///   may have a new order.
+  /// @param transfer Called with the old and the new values of the entries that this rank owns.
+  ///   The new ones are 0 before. There are no ghost values, as the old ones may be outdated; the
+  ///   new ones are 0 until they are exchanged. It may start loops on the backend without
+  ///   waiting for them.
+  /// @throws FatalError if the values do not fit into the room to grow, or if a `LocalIndex` cannot
+  ///   count them. Nothing has changed then. After an exception from `transfer`, the program has
+  ///   to end, as some arrays may be converted and others not.
+  /// @pre No number in `shape` is negative, and there is at least one component. The layout comes
+  ///   from this registry. `transfer` uses no array over this layout, only its arguments. Work
+  ///   space and data computed from the old values belong in memory of its own, or in arrays over
+  ///   another layout. It does not create, move into, or destroy arrays, and calls neither
+  ///   `allocate` nor `resize`.
+  template <Transfer F>
+  void resize(const Layout<B, C>& layout, const Shape& shape, const F& transfer) {
+    assert(shape.owned >= 0 && shape.ghost >= 0 && shape.components >= 1);
+    assert(layout.state().registry == this && "a layout was resized with another registry");
+    assert(!is_transferring_ && "a layout was resized during a transfer");
+    LayoutState& state = *layout.state_;
+    // TODO: once ranks share memory, all of them have to replace their arrays if one has to.
+    const bool fits = detail::count_values(shape) <= state.capacity;
+    const bool has_values = std::ranges::any_of(records_, [&](const Record* record) {
+      return is_over(state, *record) && record->is_allocated();
+    });
+    if (!has_values || !fits) {
+      // TODO: replace the arrays by larger ones instead.
+      if (has_values) fatal("a layout cannot grow beyond its room to grow yet");
+      state.capacity = detail::choose_capacity(shape, state.headroom);
+    } else {
+      for_each_persistent(state, [&](auto& record) {
+        record.convert_into_spare(context_->backend(), shape, transfer);
+      });
+    }
+    state.shape = shape;
+    if (is_allocated_) allocate_missing();
   }
 
   /// What the arrays that exist now need, whether they are allocated or not.
@@ -522,11 +647,29 @@ private:
     std::size_t previous_;     ///< The client before.
   };
 
+  /// Marks that a transfer may be running, until its end.
+  class TransferScope {
+  public:
+    /// Sets the mark.
+    ///
+    /// @param mark The mark.
+    explicit TransferScope(bool& mark) noexcept : mark_(mark) { mark_ = true; }
+    TransferScope(const TransferScope&) = delete;
+    TransferScope& operator=(const TransferScope&) = delete;
+
+    /// Removes the mark.
+    ~TransferScope() { mark_ = false; }
+
+  private:
+    bool& mark_; ///< The mark.
+  };
+
   /// Registers an array.
   ///
   /// @param record The array.
   /// @return The place in `clients_` of the client that it belongs to.
   std::size_t add(Record& record) {
+    assert(!is_transferring_ && "an array was created during a transfer");
     records_.push_back(&record);
     return current_client_;
   }
@@ -534,7 +677,48 @@ private:
   /// Forgets an array, and keeps the order of the others.
   ///
   /// @param record The array.
-  void remove(const Record& record) noexcept { std::erase(records_, &record); }
+  void remove(const Record& record) noexcept {
+    assert(!is_transferring_ && "an array was destroyed during a transfer");
+    std::erase(records_, &record);
+  }
+
+  /// Whether an array belongs to a layout.
+  ///
+  /// @param layout The layout.
+  /// @param record The array.
+  /// @return True if the layout determines its size.
+  [[nodiscard]] static bool is_over(const LayoutState& layout, const Record& record) noexcept {
+    return &record.layout() == &layout;
+  }
+
+  /// Calls a function for each persistent array over a layout that has memory.
+  ///
+  /// @param layout The layout.
+  /// @param convert Called with the record of each array, whose type tells that of the numbers.
+  template <class Convert>
+  void for_each_persistent(LayoutState& layout, const Convert& convert) {
+    const TransferScope scope(is_transferring_);
+    const TransferScope layout_scope(layout.is_transferring);
+    for (Record* record : records_) {
+      if (!is_over(layout, *record) || record->lifetime() != Lifetime::persistent) continue;
+      if (!record->is_allocated()) continue;
+      if (auto* floats = dynamic_cast<detail::TypedArrayRecord<float, B, C>*>(record)) {
+        convert(*floats);
+      } else {
+        convert(static_cast<detail::TypedArrayRecord<double, B, C>&>(*record));
+      }
+    }
+  }
+
+  /// Allocates everything that has no memory yet.
+  ///
+  /// @throws FatalError if there is not enough memory.
+  void allocate_missing() {
+    for (Record* record : records_) {
+      if (!record->is_allocated()) record->allocate(context_->backend());
+    }
+    for (LayoutState* layout : layouts()) layout->allocate_missing_spares(context_->backend());
+  }
 
   /// The layouts that have arrays.
   ///
@@ -567,6 +751,14 @@ private:
     for (const LayoutState* layout : layouts()) {
       detail::add_bytes(needed, layout->spare_bytes(true));
     }
+    require_available_memory(needed);
+  }
+
+  /// Ends the run if there is less memory than needed.
+  ///
+  /// @param needed How many bytes will be allocated on top of what is in use.
+  /// @throws FatalError if there is less.
+  void require_available_memory(std::size_t needed) const {
     if constexpr (requires { context_->backend().available_memory(); }) {
       const std::optional<std::size_t> available = context_->backend().available_memory();
       if (available && needed > *available) {
@@ -581,6 +773,7 @@ private:
   std::vector<std::string> clients_{"(no client)"}; ///< Names, in the order of connecting.
   std::size_t current_client_ = 0;                  ///< Owner of new arrays, as in `clients_`.
   bool is_allocated_ = false;                       ///< Whether `allocate()` was called.
+  bool is_transferring_ = false;                    ///< Whether a transfer may be running.
 };
 
 } // namespace ansatz::core
