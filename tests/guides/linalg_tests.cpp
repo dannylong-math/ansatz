@@ -2,10 +2,13 @@
 
 #include <boost/ut.hpp>
 
+#include "../vector_archetypes.hpp"
+
 #include <cstdio>
 #include <string>
 #include <utility>
 //! [client]
+#include <ansatz/core/vector.hpp>
 #include <ansatz/linalg/vector.hpp>
 
 #include <vector>
@@ -31,6 +34,17 @@ private:
 };
 //! [client]
 
+//! [algebra]
+// Continues a series of solutions in a straight line. Returns the distance to the last one.
+template <core::Vector V>
+typename V::value_type extrapolate(const V& before_last, const V& last, V& next) {
+  next = last - before_last;
+  const auto distance = next.norm();
+  next += last;
+  return distance;
+}
+//! [algebra]
+
 namespace {
 using namespace boost::ut;
 
@@ -55,6 +69,25 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
                        "  (no client): 3.8 MiB persistent, 0.0 MiB scratch, arrays: 1\n"
                        "  stepper: 0.0 MiB persistent, 11.4 MiB scratch, arrays: 3"});
     expect(that % u.values().back() == 1.0);
+  };
+
+  tag("fn:ansatz::linalg::Vector") / "a solution is extrapolated"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 4}));
+    auto before_last = layout.create_vector<double>(core::Lifetime::persistent);
+    auto last = layout.create_vector<double>(core::Lifetime::persistent);
+    auto next = layout.create_vector<double>(core::Lifetime::persistent);
+    registry.allocate();
+    for (double& value : before_last.owned_values()) value = 1.0;
+    for (double& value : last.owned_values()) value = 3.0;
+    expect(that % extrapolate(before_last, last, next) == 4.0) << "2 in each of 4 values";
+    expect(that % next.values()[3] == 5.0);
+
+    const archetype::Vector a({1, 1, 1, 1});  // of another type
+    const archetype::Vector b({3, 3, 3, 3});
+    archetype::Vector c({0, 0, 0, 0});
+    expect(that % extrapolate(a, b, c) == 4.0);
   };
 };
 }  // namespace
