@@ -3,6 +3,7 @@
 #pragma once
 
 #include <ansatz/core/annotations.hpp>
+#include <ansatz/core/cell_batches.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
@@ -156,12 +157,17 @@ public:
 /// Numbers the unknowns of a field on a mesh, and tells which ones belong to each cell.
 ///
 /// Neighboring cells share the nodes between them, also across the periodic borders. Each node has
-/// one unknown, whatever number of cells it belongs to.
+/// one unknown, whatever number of cells it belongs to. An unknown can have several components,
+/// such as density, momentum and energy, which are next to each other in a field.
 ///
 /// ```cpp
 /// const mesh::CartesianMesh<3> box(context.communication(), {.cells = {64, 64, 64}});
-/// const mesh::FunctionSpace<3, mesh::ContinuousNodes<2>> space(box);
+/// const mesh::FunctionSpace<3, mesh::ContinuousNodes<2>, 5> space(box); // five components
 /// const linalg::Layout layout(registry.create_layout(space.shape()));
+/// // In a pass over the cells:
+/// core::run_pass(context, space.batches<4>(), kernel,
+///                std::tuple{core::gather_from(u, space.index_map())},
+///                core::scatter_into<core::Combine::add>(residual, space.index_map()));
 /// ```
 ///
 /// Any number of spaces can use the same mesh. A space does not refer to it after its construction.
@@ -171,7 +177,9 @@ public:
 ///
 /// @tparam Dimension Number of directions, from 1 to 3.
 /// @tparam Nodes Where the nodes are along each direction, such as `ContinuousNodes`.
-template <int Dimension, LineNodes Nodes>
+/// @tparam Components How many numbers each unknown consists of, at least 1.
+template <int Dimension, LineNodes Nodes, int Components = 1>
+  requires(Components >= 1)
 class FunctionSpace {
   /// The nodes of every cell.
   using Cell = detail::CellNodes<Dimension, Nodes>;
@@ -183,33 +191,50 @@ public:
   class IndexMap {
   public:
     /// Number of values of a cell.
-    static constexpr int size = Cell::node_count;
+    static constexpr int size = Cell::node_count * Components;
 
     /// The place of a value in a field.
     ///
     /// @param cell Number of the cell.
-    /// @param i Number of the node in the cell. It grows first along x, then y, then z.
+    /// @param i Number of the value in the cell. All nodes of the first component come first, then
+    ///   those of the next one. Nodes are counted first along x, then y, then z.
     /// @return The place among the values of the field.
     /// @pre The cell is one of the mesh of the space, and `i` is at least 0 and less than `size`.
     [[nodiscard]] ANSATZ_FUNCTION core::LocalIndex operator()(core::LocalIndex cell, int i) const {
       assert(cell >= 0 && i >= 0 && i < size);
       assert(static_cast<std::size_t>(cell) < first_.size() / Cell::groups.size() &&
              "the space has no such cell");
-      const auto node = Cell::nodes[static_cast<std::size_t>(i)];
-      return first_[static_cast<std::size_t>(cell) * Cell::groups.size() +
-                    static_cast<std::size_t>(node.group)] +
-             node.place;
+      const Value value = values[static_cast<std::size_t>(i)];
+      return first_[static_cast<std::size_t>(cell) * Cell::groups.size() + value.group] +
+             value.offset;
     }
 
   private:
     friend class FunctionSpace;
+
+    /// Where the table leads for one value of a cell.
+    struct Value {
+      std::size_t group;       ///< Its group of nodes.
+      core::LocalIndex offset; ///< How far it is behind the first value of the group.
+    };
+    /// All values of a cell. Computing them for each lookup would take a good part of a pass.
+    static constexpr auto values = [] {
+      std::array<Value, static_cast<std::size_t>(size)> all{};
+      for (std::size_t i = 0; i != all.size(); ++i) {
+        const auto node = Cell::nodes[i % Cell::nodes.size()];
+        const auto component = static_cast<core::LocalIndex>(i / Cell::nodes.size());
+        all[i] = {.group = static_cast<std::size_t>(node.group),
+                  .offset = node.place * Components + component};
+      }
+      return all;
+    }();
 
     /// Refers to the table of a space.
     ///
     /// @param first The table.
     explicit IndexMap(std::span<const core::LocalIndex> first) noexcept : first_(first) {}
 
-    std::span<const core::LocalIndex> first_; ///< The first unknown of each group of each cell.
+    std::span<const core::LocalIndex> first_; ///< The first value of each group of each cell.
   };
 
   /// Numbers the unknowns.
@@ -222,24 +247,27 @@ public:
     if (std::ranges::any_of(mesh.box().ranks, [](int ranks) { return ranks != 1; })) {
       core::fatal("a FunctionSpace does not support meshes that are split between ranks yet");
     }
-    const auto cells = mesh.owned_cells();
-    if (cells.end > std::numeric_limits<core::LocalIndex>::max() / Cell::numbered_by_cell) {
+    cell_count_ = mesh.owned_cells().end;
+    constexpr core::LocalIndex most_values = std::numeric_limits<core::LocalIndex>::max();
+    if (cell_count_ > most_values / Cell::numbered_by_cell / Components) {
       core::fatal("a rank has more values of a field than a LocalIndex can count");
     }
-    unknown_count_ = cells.end * Cell::numbered_by_cell;
     // TODO: a GPU needs this table in its own memory.
-    first_.reserve(static_cast<std::size_t>(cells.end) * Cell::groups.size());
-    for (core::LocalIndex cell = cells.begin; cell < cells.end; ++cell) {
+    first_.reserve(static_cast<std::size_t>(cell_count_) * Cell::groups.size());
+    for (core::LocalIndex cell = 0; cell < cell_count_; ++cell) {
       for (const auto& group : Cell::groups) {
-        first_.push_back(mesh.neighbor(cell, group.offset) * Cell::numbered_by_cell + group.first);
+        const core::LocalIndex neighbor = mesh.neighbor(cell, group.offset);
+        first_.push_back((neighbor * Cell::numbered_by_cell + group.first) * Components);
       }
     }
   }
 
   /// How much of a field this rank holds, for `ansatz::core::MemoryRegistry::create_layout`.
   ///
-  /// @return The number of unknowns.
-  [[nodiscard]] core::Shape shape() const noexcept { return {.owned = unknown_count_}; }
+  /// @return The number of unknowns, and of the components of each.
+  [[nodiscard]] core::Shape shape() const noexcept {
+    return {.owned = cell_count_ * Cell::numbered_by_cell, .components = Components};
+  }
 
   /// Where the values of each cell are, for `ansatz::core::gather_from` and
   /// `ansatz::core::scatter_into`.
@@ -247,8 +275,20 @@ public:
   /// @return The map. It is valid as long as this space.
   [[nodiscard]] IndexMap index_map() const noexcept { return IndexMap(first_); }
 
+  /// Cells to compute at once, for `ansatz::core::run_pass`.
+  ///
+  /// A pass that uses several spaces on the same mesh can take the batches of any of them.
+  ///
+  /// @tparam Lanes Number of cells in a batch, a power of two.
+  /// @return All cells of this rank, as an `ansatz::core::CellBatchList`. Its type can change, so
+  ///   store it with `auto`.
+  template <int Lanes>
+  [[nodiscard]] core::CellBatchList auto batches() const {
+    return core::CellBatches<Lanes>({.begin = 0, .end = cell_count_});
+  }
+
 private:
-  core::LocalIndex unknown_count_ = 0;  ///< Number of unknowns.
+  core::LocalIndex cell_count_ = 0;     ///< Number of cells.
   std::vector<core::LocalIndex> first_; ///< The table of the index map.
 };
 
