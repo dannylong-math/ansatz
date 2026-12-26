@@ -4,6 +4,7 @@
 
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
+#include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
@@ -85,6 +86,24 @@ public:
   }
 
 private:
+  template <core::RealNumber, core::Backend, core::Communication>
+  friend class Vector;
+
+  /// The neighbors, after a check that they fit the size.
+  ///
+  /// @return What to exchange with whom.
+  /// @throws core::FatalError if there are ghost entries that come from nowhere.
+  [[nodiscard]] const std::shared_ptr<const detail::GhostPattern>& ghosts() const {
+    static const auto nobody = std::make_shared<const detail::GhostPattern>();
+    const core::Shape& shape = this->shape();
+    if (!ghosts_ && shape.ghost == 0) return nobody;
+    if (!ghosts_ || ghosts_->owned != shape.owned || ghosts_->ghost != shape.ghost) {
+      core::fatal("ghost values cannot be exchanged, as the layout was created without neighbors "
+                  "or changed its size");
+    }
+    return ghosts_;
+  }
+
   std::shared_ptr<const detail::GhostPattern> ghosts_; ///< Null if it was created without neighbors.
 };
 
@@ -137,7 +156,7 @@ public:
   /// @return This vector.
   /// @pre Both vectors have the same layout and have memory, and neither was moved from.
   Vector& operator=(const Vector& other) {
-    copy(other);
+    if (this != &other) copy(other);
     return *this;
   }
 
@@ -196,6 +215,42 @@ public:
   /// @return The values, without those of ghost entries.
   /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
   [[nodiscard]] std::span<const T> owned_values() const { return values().first(owned_size()); }
+
+  /// @}
+
+  /// @name Ghost values
+  /// The exchange of ghost values with the ranks that own them. All ranks start the same exchanges
+  /// in the same order. Several can be on their way at once, but only one for each vector.
+  ///
+  /// The layout has to know the neighbors.
+  /// @{
+
+  /// Gives each ghost entry the values that its owner has now.
+  ///
+  /// Owners do not change their values from the refresh until the loop that reads the ghost values
+  /// has ended. After a change, ghost values are not valid until the next refresh.
+  ///
+  /// It works for a `const` vector, as it does not change what the vector stands for.
+  ///
+  /// @throws core::FatalError if the layout does not know where its ghost values come from.
+  void refresh_ghosts() const { start_refresh_ghosts().wait(); }
+
+  /// Starts what `refresh_ghosts` does, and returns without waiting.
+  ///
+  /// Ghost values are not used until it is done. Owners do not change their values from the start
+  /// until the loop that reads the ghost values has ended. After a change, ghost values are not
+  /// valid until the next refresh.
+  ///
+  /// @return Waits for the ghost values.
+  /// @throws core::FatalError if the layout does not know where its ghost values come from.
+  /// @pre No other exchange of this vector is on its way.
+  GhostExchange<T, C> start_refresh_ghosts() const {
+    // Ghost values are copies, which may be renewed in a vector that is not changed. Its memory is
+    // never const.
+    T* const all = const_cast<T*>(values().data());
+    return GhostExchange<T, C>(layout_.context().communication(), layout_.ghosts(), all,
+                               layout_.shape().components, is_exchanging_);
+  }
 
   /// @}
 
@@ -411,7 +466,7 @@ private:
   ///
   /// @param layout The layout.
   /// @param array Holds the values.
-  Vector(layout_type layout, core::Array<T, B, C> array) noexcept
+  Vector(layout_type layout, core::Array<T, B, C> array)
       : layout_(std::move(layout)), array_(std::move(array)) {}
 
   /// How many values belong to this rank.
@@ -481,6 +536,8 @@ private:
 
   layout_type layout_;         ///< Determines the size.
   core::Array<T, B, C> array_; ///< Holds the values.
+  /// Whether an exchange of ghost values is on its way. Shared with it, as this object may move.
+  std::shared_ptr<bool> is_exchanging_ = std::make_shared<bool>(false);
 };
 
 } // namespace ansatz::linalg
