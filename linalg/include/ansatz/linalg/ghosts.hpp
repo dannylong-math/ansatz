@@ -8,6 +8,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -97,6 +98,7 @@ void check_both_sides(const C& communication, const std::vector<GhostNeighbor>& 
     count(other, here, std::ssize(send));
     count(here, other, std::int64_t{receive.begin} - receive.end);
   }
+  core::detail::check_in_step(communication, core::detail::Step::layout);
   communication.sum(differences);
   for (std::size_t rank = 0; rank < ranks; ++rank) {
     if (differences[rank] != 0 || differences[ranks + rank] != 0) {
@@ -197,6 +199,8 @@ private:
         components_(static_cast<std::size_t>(components)), combine_(combine),
         is_exchanging_(std::move(is_exchanging)) {
     assert(!*is_exchanging_ && "a vector can only be in one exchange of ghost values at a time");
+    core::detail::check_in_step(communication, combine_ ? core::detail::Step::combine
+                                                        : core::detail::Step::refresh);
     std::size_t entries = 0;
     for (const GhostNeighbor& neighbor : pattern_->neighbors) entries += neighbor.send.size();
     buffer_.resize(entries * components_);

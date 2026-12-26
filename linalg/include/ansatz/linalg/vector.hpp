@@ -8,6 +8,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
 #include <ansatz/linalg/ghosts.hpp>
@@ -448,7 +449,9 @@ public:
     // The maximum over the ranks may lose a NaN as well, so whether there is one travels along.
     const bool is_nan = std::isnan(largest);
     std::array<double, 2> numbers{is_nan ? 0.0 : largest, is_nan ? 1.0 : 0.0};
-    layout_.context().communication().max(numbers);
+    const C& communication = layout_.context().communication();
+    core::detail::check_in_step(communication, core::detail::Step::maximum);
+    communication.max(numbers);
     return numbers[1] > 0 ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(numbers[0]);
   }
 
