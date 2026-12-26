@@ -177,6 +177,8 @@ copy ghost values directly from each other's memory. This is a setting of the la
 The results are the same, bit by bit, and nothing else in the program changes. Which is faster
 depends on the computer, so try both. Vectors are then in shared memory:
 
+- Do not change a vector between `start_refresh_ghosts` and `wait()`. Other ranks may still read it,
+  and would get the new values without any error.
 - There is less of it: on Linux, half of the memory by default, and often only 64 MiB in a
   container. `allocate()` checks this. In Docker, `--shm-size` sets it.
 - Creating and destroying a vector are steps that all ranks take together, in the same order.
