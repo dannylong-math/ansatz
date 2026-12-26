@@ -709,8 +709,10 @@ public:
       check_in_step();
       node = node_ranks(options.sharing_ranks);
     }
-    const LocalIndex capacity = choose_capacity(shape, options.headroom, node != nullptr);
     std::string problem;
+    const LocalIndex capacity = count_with_others(node != nullptr, problem, [&] {
+      return choose_capacity(shape, options.headroom, node != nullptr);
+    });
     auto parts = detail::divide_among_ranks(std::move(node), capacity, problem);
     if (parts.node != nullptr) fail_together(problem);
     return Layout<B, C>(std::make_shared<LayoutState>(this, shape, options.headroom, capacity,
@@ -839,16 +841,20 @@ public:
     assert(!is_transferring_ && "a layout was resized during a transfer");
     LayoutState& state = *layout.state_;
     if (state.parts.node != nullptr) check_in_step();
-    const bool fits = fits_on_all(state.parts, detail::count_values(shape) <= state.capacity);
+    const bool is_shared = state.parts.node != nullptr;
+    std::string problem;
+    const LocalIndex count =
+        count_with_others(is_shared, problem, [&] { return detail::count_values(shape); });
+    const bool fits = fits_on_all(state.parts, problem.empty() && count <= state.capacity);
     const bool has_values = std::ranges::any_of(records_, [&](const Record* record) {
       return is_over(state, *record) && record->is_allocated();
     });
     if (!has_values || !fits) {
-      const bool is_shared = state.parts.node != nullptr;
-      LocalIndex capacity = choose_capacity(shape, state.headroom, is_shared);
+      LocalIndex capacity = count_with_others(is_shared, problem, [&] {
+        return choose_capacity(shape, state.headroom, is_shared);
+      });
       // This rank may only take part because another one has to, and never gives memory back.
       if (is_shared) capacity = std::max(capacity, state.capacity);
-      std::string problem;
       auto parts = detail::divide_among_ranks(state.parts.node, capacity, problem);
       if (has_values) {
         replace_arrays(state, shape, capacity, parts, problem, transfer);
@@ -1200,6 +1206,25 @@ private:
   /// first message about it.
   void check_in_step() const {
     detail::check_in_step(context_->communication(), detail::Step::memory);
+  }
+
+  /// Counts the values of an array. If ranks share memory, an error becomes a problem that
+  /// `fail_together` reports, as the others would wait for this rank.
+  ///
+  /// @param is_shared Whether ranks share the memory.
+  /// @param problem Is set to the message of the error.
+  /// @param count Returns the number, or throws a FatalError.
+  /// @return The number, or 0 if there is a problem.
+  template <class F>
+  [[nodiscard]] static LocalIndex count_with_others(bool is_shared, std::string& problem,
+                                                    const F& count) {
+    if (!is_shared) return count();
+    try {
+      return count();
+    } catch (const FatalError& error) {
+      problem = error.message();
+      return 0;
+    }
   }
 
   /// Ends the run on all ranks if there is a problem on one of them. All call it together.
