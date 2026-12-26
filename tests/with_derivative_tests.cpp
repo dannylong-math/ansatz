@@ -7,6 +7,8 @@
 #include <cmath>
 #include <tuple>
 
+#include "derivative_error.hpp"
+
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
@@ -14,6 +16,9 @@ using core::gradient;
 using core::jvp;
 using core::Simd;
 using core::WithDerivative;
+using derivative_checks::is_single;
+using derivative_checks::lane_of;
+using derivative_checks::lanes;
 
 constexpr double tolerance = 1e-12;
 
@@ -42,6 +47,27 @@ struct TripledProducts {
 };
 constexpr WithDerivative tripled_products{TripledProducts{}};
 
+// Holds a pointer to its coefficient, as a function that needs a table would.
+struct ScaledProduct {
+  const double* factor;
+
+  template <class Real>
+  Real operator()(const std::array<Real, 2>& x) const { return Real(*factor) * x[0] * x[0] * x[1]; }
+
+  template <class Real>
+  Real derivative(const std::array<Real, 2>& x, const std::array<Real, 2>& dx) const {
+    return 3 * Real(*factor) * (2 * x[0] * x[1] * dx[0] + x[0] * x[0] * dx[1]);
+  }
+};
+constexpr double global_factor = 2;
+
+struct ScaledSquare {
+  double factor;
+
+  double operator()(double x) const { return factor * x * x; }
+  double derivative(double x, double dx) const { return 2 * factor * x * dx; }
+};
+
 // Its derivative uses the value, which is given to it.
 struct DoubledExp {
   template <class Real>
@@ -51,24 +77,6 @@ struct DoubledExp {
   Real derivative(Real /*x*/, Real dx, Real value) const { return 2 * value * dx; }
 };
 constexpr WithDerivative doubled_exp{DoubledExp{}};
-
-// A plain number has one lane.
-template <class Real>
-constexpr int lanes = 1;
-template <class T, int N>
-constexpr int lanes<Simd<T, N>> = N;
-
-template <class Real>
-double lane_of(Real x, int lane) {
-  if constexpr (requires { x[lane]; }) {
-    return x[lane];
-  } else {
-    return x;
-  }
-}
-
-template <class Real>
-constexpr bool is_single = sizeof(Real) == lanes<Real> * sizeof(float);
 
 template <class Real, class Want>
 void expect_each_lane(Real got, Real x, const Want& want) {
@@ -180,5 +188,42 @@ const suite<"with derivative"> with_derivative_suite = [] {
         expect_each_lane(jvp(by_gradient, x, Real(1)).derivative, x, want);
         expect_each_lane(jvp(by_jvp, x, Real(1)).derivative, x, want);
       } | all_types{};
+
+  tag("fn:ansatz::core::WithDerivative") / tag("fn:ansatz::core::jacobian") /
+      tag("fn:ansatz::core::gradient") / "differentiates small arrays twice"_test =
+      []<class Real>() {
+        const Real x = sample<Real>();
+        const auto sum = [](const std::array<Real, 2>& y) {
+          const auto products = tripled_products(y);
+          return products[0] + products[1];
+        };
+        const auto slopes = [&](const std::array<Real, 2>& y) { return gradient(sum, y); };
+        const auto matrix = core::jacobian(slopes, std::array<Real, 2>{x, x + 1});
+        expect_each_lane(matrix[0][0], x, [](double) { return 0; });
+        expect_each_lane(matrix[0][1], x, [](double) { return 3; });
+        expect_each_lane(matrix[1][0], x, [](double) { return 3; });
+        expect_each_lane(matrix[1][1], x, [](double) { return 6; });
+      } | all_types{};
+
+  tag("fn:ansatz::core::WithDerivative") / "holds what the function points to constant"_test =
+      []<class Real>() {
+        const Real x = sample<Real>();
+        const double local_factor = 2;
+        for (const double* factor : {&global_factor, &local_factor}) {
+          const WithDerivative product{ScaledProduct{factor}};
+          const auto f = [&](Real y) { return product(std::array<Real, 2>{y, Real(1.7)}); };
+          const auto slope = [&](Real y) { return gradient(f, y); };
+          expect_each_lane(slope(x), x, [](double at) { return 3 * 4 * at * 1.7; });
+          expect_each_lane(jvp(slope, x, Real(1)).derivative, x, [](double) { return 12 * 1.7; });
+        }
+      } | all_types{};
+
+  tag("fn:ansatz::core::WithDerivative") / "holds the function itself constant"_test = [] {
+    const auto by_factor = [](double factor) {
+      return factor * WithDerivative{ScaledSquare{factor}}(5.0);
+    };
+    expect(approx(jvp(by_factor, 2.0, 1.0).derivative, 50.0, tolerance));
+    expect(approx(gradient(by_factor, 2.0), 50.0, tolerance));
+  };
 };
 }  // namespace

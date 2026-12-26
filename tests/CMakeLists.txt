@@ -167,7 +167,10 @@ endif()
 ansatz_test(derivatives_native_tests.cpp DERIVATIVES LIBRARIES ansatz::core misaligned_malloc)
 ansatz_test(ideal_gas_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::core misaligned_malloc)
+ansatz_test(stated_derivatives_enzyme_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::core misaligned_malloc)
 set_source_files_properties(derivatives_native_tests.cpp ideal_gas_derivatives_native_tests.cpp
+                            stated_derivatives_enzyme_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)
@@ -199,6 +202,8 @@ ansatz_test(simd_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(sum_over_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(vector_operators_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(vector_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(stated_derivatives_enzyme_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
+ansatz_test(stated_derivatives_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(with_derivative_edge_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(with_derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 
