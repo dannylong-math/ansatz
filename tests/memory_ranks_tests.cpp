@@ -103,6 +103,36 @@ const suite<"memory of several ranks"> memory_ranks_suite = [] {
         expect(that % array.values()[0] == 0.0) << "the registry can still be used";
       };
 
+  // The MPI library needs some memory for itself.
+  tag("fn:ansatz::core::MemoryRegistry::allocate") / "counts two more pages for each rank and array"_test = [] {
+    const core::Context context{UnknownMemory(), Mpi()};
+    const Mpi& ranks = context.communication();
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1 << 27}, shared);
+    constexpr std::size_t count = 4096;  // of 1 GiB each
+    std::vector<core::Array<double, UnknownMemory, Mpi>> arrays;
+    arrays.reserve(count);
+    while (arrays.size() < count) { arrays.push_back(layout.create_array<double>(Lifetime::scratch)); }
+    const std::string message = expect_all_fail(ranks, [&] { registry.allocate(); });
+    const std::size_t needed = static_cast<std::size_t>(ranks.size()) * count * ((1U << 30) + (2 * page));
+    expect(message.contains(": " + std::to_string(needed) + " bytes needed on this node, ")) << message;
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") /
+      "a rank that shrinks keeps its memory if another one outgrows its room"_test = [] {
+    const core::Context context{Serial(), Mpi()};
+    const Mpi& ranks = context.communication();
+    core::MemoryRegistry registry(context);
+    const auto in_page = static_cast<LocalIndex>(page / sizeof(float));
+    const core::Layout layout = registry.create_layout({.owned = 2 * in_page}, shared);
+    const auto array = layout.create_array<float>(Lifetime::scratch);
+    registry.allocate();
+    const bool grows = ranks.rank() == ranks.size() - 1;
+    registry.resize(layout, {.owned = grows ? 3 * in_page : 1},
+                    []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
+    expect(that % registry.report().clients[0].scratch == (grows ? 3 : 2) * page);
+  };
+
   tag("fn:ansatz::core::MemoryRegistry::allocate") /
       "counts what all ranks of the node need"_test = [] {
     const core::Context context{RecordingBackend(), Mpi()};

@@ -1,9 +1,12 @@
 // Programs in which rank 1 has a problem while the others wait for it. mpi_run_end.cmake checks
 // that all of them end. The first argument chooses the problem.
+#include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/memory.hpp>
 #include <ansatz/core/mpi.hpp>
+#include <ansatz/core/result.hpp>
 
 #include <array>
 #include <cstddef>
@@ -26,6 +29,25 @@ void out_of_memory_on_rank_1(const core::comm::Mpi& communication) {
   if (communication.rank() == 1) core::fatal("out of memory");
   std::array numbers{1.0};
   communication.sum(numbers);
+}
+
+// An error in a destructor ends the run at once, so other tests cannot see it.
+void end_arrays_out_of_step(const MpiContext& context, bool alone) {
+#ifdef NDEBUG
+  core::fatal("the ranks went separate ways, but nothing notices without assertions");
+#endif
+  core::MemoryRegistry registry(context);
+  const core::Layout layout = registry.create_layout({.owned = 1}, {.sharing = core::Sharing::shared_copy});
+  std::array<std::optional<core::Array<double, core::backend::Serial, core::comm::Mpi>>, 2> arrays;
+  for (auto& array : arrays) { array = layout.create_array<double>(core::Lifetime::scratch); }
+  registry.allocate();
+  const bool is_different = context.communication().rank() == 1;
+  if (not alone) {
+    arrays[is_different ? 1 : 0].reset();
+  } else if (is_different) {
+    arrays[0].reset();
+  }
+  core::agree_on_failure(context, core::Result<void, core::EvaluationError>(core::ok())).ignore();
 }
 
 // The end of the copy waits for the other ranks, which wait for rank 1 in the sum.
@@ -103,6 +125,10 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "caught: %s\n", error.what());
       core::comm::Mpi::end_run();
     }
+  } else if (problem == "arrays_end_in_another_order") {
+    end_arrays_out_of_step(context, false);
+  } else if (problem == "array_ends_alone") {
+    end_arrays_out_of_step(context, true);
   } else if (problem == "shorter_message") {
     exchange_with_rank_0(communication, 1);
   } else if (problem == "longer_message" or problem == "errors_return") {

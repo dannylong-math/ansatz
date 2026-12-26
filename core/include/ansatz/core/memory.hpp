@@ -29,10 +29,12 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <string>
 #include <string_view>
@@ -371,6 +373,11 @@ public:
   TypedArrayRecord(const TypedArrayRecord&) = delete;
   TypedArrayRecord& operator=(const TypedArrayRecord&) = delete;
   ~TypedArrayRecord() override {
+    // Not if an exception ends it, as the memory then stays, see SharedMemory.
+    const bool is_shared = this->layout().parts.node != nullptr && is_allocated();
+    if (is_shared && std::uncaught_exceptions() == 0) {
+      this->layout().registry->check_end_in_step(*this);
+    }
     if (this->lifetime() == Lifetime::persistent && --spare().users == 0) spare().memory.release();
   }
 
@@ -836,6 +843,8 @@ private:
   using LayoutState = detail::LayoutState<B, C>;
 
   friend Record;
+  template <RealNumber, Backend, Communication>
+  friend class detail::TypedArrayRecord;
   friend class Layout<B, C>;
 
   /// An object that was connected.
@@ -892,6 +901,19 @@ private:
     assert(!is_transferring_ && "an array was created during a transfer");
     records_.push_back(&record);
     return current_client_;
+  }
+
+  /// Checks in builds with assertions that all ranks destroy the same array next. They free shared
+  /// memory together, and would otherwise wait for each other forever.
+  ///
+  /// @param record The array.
+  void check_end_in_step([[maybe_unused]] const Record& record) const {
+#ifndef NDEBUG
+    const auto found = std::ranges::find(records_, &record);
+    const auto place = std::ranges::distance(records_.begin(), found);
+    detail::check_in_step(context_->communication(), detail::Step::array_end,
+                          std::source_location::current(), static_cast<std::int32_t>(place));
+#endif
   }
 
   /// Forgets an array, and keeps the order of the others.
@@ -1022,7 +1044,10 @@ private:
       std::size_t bytes = detail::bytes_of(capacity, missing);
       detail::add_bytes(bytes, detail::bytes_of(capacity - layout.capacity, existing));
       detail::add_bytes(needed, bytes);
-      if (layout.parts.node != nullptr) detail::add_bytes(needed_shared, bytes);
+      if (layout.parts.node != nullptr && bytes > 0) {
+        // Up to one page puts the start in place, and the MPI library keeps some data of its own.
+        detail::add_bytes(needed_shared, bytes + (2 * detail::page_size()));
+      }
     };
     for (const Record* record : records_) {
       const std::size_t bytes = record->bytes_per_number();
