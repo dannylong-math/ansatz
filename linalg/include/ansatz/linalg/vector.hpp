@@ -6,16 +6,18 @@
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
 
-#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <span>
+#include <tuple>
 #include <utility>
 
 namespace ansatz::linalg {
@@ -79,7 +81,8 @@ public:
 /// vectors in a statement have the same layout, and the one on the left may also be on the right.
 /// Ghost values are neither used nor changed.
 ///
-/// `dot` and the norms exist only in a run with a single process so far.
+/// `dot` and the norms are those of the whole vector. All ranks call them together, as each sends
+/// one message. To get several results with a single message, see `local_dot`.
 ///
 /// @tparam T Type of the numbers.
 /// @tparam B Type of the backend.
@@ -257,32 +260,22 @@ public:
     }
   }
 
-  /// The sum of the products of the values.
+  /// The sum of the products of the values of all ranks.
   ///
-  /// Like the norms, it adds up in `double` also for vectors of `float`.
+  /// Like the norms, it adds up in `double` also for vectors of `float`. All ranks call it
+  /// together, and all get the same result.
   ///
   /// @param x The other vector. It may be this one.
   /// @return The dot product.
   /// @pre Both vectors have the same layout.
-  // TODO: over all ranks, here and in the norms. Until then they do not exist in other runs.
-  // TODO(blas): dot.
-  [[nodiscard]] T dot(const Vector& x) const
-    requires std::same_as<C, core::comm::Single>
-  {
-    return static_cast<T>(sum_of_products(x));
-  }
+  [[nodiscard]] T dot(const Vector& x) const { return over_ranks(local_dot(x)); }
 
   /// The 2-norm.
   ///
-  /// @return The square root of the sum of the squares.
-  // TODO(blas): nrm2.
-  [[nodiscard]] T norm() const
-    requires std::same_as<C, core::comm::Single>
-  {
-    return static_cast<T>(std::sqrt(sum_of_products(*this)));
-  }
+  /// @return The square root of the sum of the squares on all ranks.
+  [[nodiscard]] T norm() const { return over_ranks(local_norm()); }
 
-  /// The weighted root mean square norm: that of the values times their weights.
+  /// The weighted root mean square norm: that of the values of all ranks times their weights.
   ///
   /// With the weights 1 / (tolerance of the value), a norm below 1 means that an error is within
   /// its tolerance on average.
@@ -290,9 +283,62 @@ public:
   /// @param weights What each value is multiplied by.
   /// @return The norm, or 0 for a vector without values.
   /// @pre Both vectors have the same layout.
-  [[nodiscard]] T wrms_norm(const Vector& weights) const
-    requires std::same_as<C, core::comm::Single>
-  {
+  [[nodiscard]] T wrms_norm(const Vector& weights) const {
+    return over_ranks(local_wrms_norm(weights));
+  }
+
+  /// The largest absolute value on any rank after multiplication with the weights.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The norm, or 0 for a vector without values. NaN if one of the products is.
+  /// @pre Both vectors have the same layout.
+  // TODO: in a form that shares a message with other maxima, once a solver needs several.
+  [[nodiscard]] T weighted_max_norm(const Vector& weights) const {
+    check_layout(weights);
+    const T* const x = owned_values().data();
+    const T* const w = weights.owned_values().data();
+    // A comparison with NaN is false, so std::max would lose one.
+    const auto larger = [](double a, double b) { return b > a || std::isnan(b) ? b : a; };
+    const double largest = reduce_owned(larger, [x, w](core::LocalIndex i) {
+      return static_cast<double>(std::abs(x[i] * w[i]));
+    });
+    // The maximum over the ranks may lose a NaN as well, so whether there is one travels along.
+    const bool is_nan = std::isnan(largest);
+    std::array<double, 2> numbers{is_nan ? 0.0 : largest, is_nan ? 1.0 : 0.0};
+    layout_.context().communication().max(numbers);
+    return numbers[1] > 0 ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(numbers[0]);
+  }
+
+  /// @}
+
+  /// @name Parts of shared sums
+  /// What this rank adds to a dot product or norm. Give several to `ansatz::core::sum_over_ranks`
+  /// to get all results with one message, or to `ansatz::core::start_sum_over_ranks` to work on
+  /// something else while it travels.
+  /// @{
+
+  /// The part of this rank in `dot`.
+  ///
+  /// @param x The other vector. It may be this one.
+  /// @return The sum of the products on this rank.
+  /// @pre Both vectors have the same layout.
+  // TODO(blas): dot.
+  [[nodiscard]] core::LocalSum<T> local_dot(const Vector& x) const {
+    return {{sum_of_products(x)}};
+  }
+
+  /// The part of this rank in `norm`.
+  ///
+  /// @return The sum of the squares on this rank.
+  // TODO(blas): nrm2.
+  [[nodiscard]] core::LocalNorm<T> local_norm() const { return {{sum_of_products(*this)}}; }
+
+  /// The part of this rank in `wrms_norm`.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The sum of the squares on this rank, and how many there are.
+  /// @pre Both vectors have the same layout.
+  [[nodiscard]] core::LocalRootMeanSquare<T> local_wrms_norm(const Vector& weights) const {
     check_layout(weights);
     const T* const x = owned_values().data();
     const T* const w = weights.owned_values().data();
@@ -300,26 +346,7 @@ public:
       const double scaled = static_cast<double>(x[i]) * static_cast<double>(w[i]);
       return scaled * scaled;
     });
-    const std::size_t count = std::max<std::size_t>(owned_size(), 1);
-    return static_cast<T>(std::sqrt(sum / static_cast<double>(count)));
-  }
-
-  /// The largest absolute value after multiplication with the weights.
-  ///
-  /// @param weights What each value is multiplied by.
-  /// @return The norm, or 0 for a vector without values. NaN if one of the products is.
-  /// @pre Both vectors have the same layout.
-  [[nodiscard]] T weighted_max_norm(const Vector& weights) const
-    requires std::same_as<C, core::comm::Single>
-  {
-    check_layout(weights);
-    const T* const x = owned_values().data();
-    const T* const w = weights.owned_values().data();
-    // A comparison with NaN is false, so std::max would lose one.
-    const auto larger = [](double a, double b) { return b > a || std::isnan(b) ? b : a; };
-    return static_cast<T>(reduce_owned(larger, [x, w](core::LocalIndex i) {
-      return static_cast<double>(std::abs(x[i] * w[i]));
-    }));
+    return {{sum, static_cast<double>(owned_size())}};
   }
 
   /// @}
@@ -354,6 +381,14 @@ private:
   /// @return The range, starting at 0.
   [[nodiscard]] core::IndexRange owned_range() const {
     return {.begin = 0, .end = static_cast<core::LocalIndex>(owned_size())};
+  }
+
+  /// Adds one part over all ranks.
+  ///
+  /// @param part What this rank adds.
+  /// @return The result.
+  [[nodiscard]] T over_ranks(const core::LocalPart auto& part) const {
+    return std::get<0>(core::sum_over_ranks(layout_.context(), part));
   }
 
   /// Runs a loop over the values that this rank owns, and waits for it.
