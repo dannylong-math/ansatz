@@ -16,6 +16,7 @@ using ansatz::core::jacobian;
 using ansatz::core::jvp;
 using ansatz::core::PointFunction;
 using ansatz::core::Simd;
+using ansatz::core::value_and_gradient;
 
 constexpr double tolerance = 1e-12;
 
@@ -109,6 +110,15 @@ const suite<"derivatives"> derivatives_suite = [] {
     expect(approx(derivatives[1], 27.0, tolerance));
     expect(approx(derivatives[2], 30.0, tolerance));
   };
+
+  tag("fn:ansatz::core::value_and_gradient") / "gives both at each lane"_test = []<class Real>() {
+    using Inputs = std::array<Real, 2>;
+    const auto f = [](const Inputs& x) { return x[0] * x[0] * x[1]; };
+    const auto [value, slopes] = value_and_gradient(f, Inputs{3, 5});
+    expect(ansatz::core::all_of(value == Real(45)));
+    expect(ansatz::core::all_of(slopes[0] == Real(30)));
+    expect(ansatz::core::all_of(slopes[1] == Real(9)));
+  } | std::tuple<double, float, Simd<double, 4>>{};
 
   tag("fn:ansatz::core::gradient") / "differentiates through the standard maths functions"_test =
       [] {

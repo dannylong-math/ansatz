@@ -9,6 +9,7 @@
 /// | --- | --- | --- |
 /// | `jvp(f, x, dx)` | \f$f(x)\f$ and \f$f'(x)\,dx\f$ | One direction, any number of results |
 /// | `gradient(f, x)` | \f$\nabla f(x)\f$ | One result, any number of inputs |
+/// | `value_and_gradient(f, x)` | \f$f(x)\f$ and \f$\nabla f(x)\f$ | The same, if the value is needed too |
 /// | `jacobian(f, x)` | \f$\partial f_i / \partial x_j\f$ | Small matrices |
 ///
 /// `f` is a lambda or another function object. It takes one number, or a small array
@@ -152,6 +153,34 @@ jvp(const F& f, const X& x, const std::type_identity_t<X>& dx) {
   return result;
 }
 
+/// Value of a function and its derivatives by each of the inputs.
+/// @tparam Y Type of the function's result.
+/// @tparam X Type of its argument.
+template <Number Y, PointValue X> struct ValueAndGradient {
+  /// Value \f$f(x)\f$.
+  Y value;
+
+  /// Derivative by each number in the argument.
+  X gradient;
+};
+
+/// Value of `f` and its derivatives by each of the inputs.
+///
+/// It costs the same as `gradient`, which has to calculate the value in any case.
+///
+/// @param f Function that returns one number. What it captures is held constant.
+/// @param x Point where to take the derivatives.
+/// @return Value \f$f(x)\f$, and the derivative by each number in `x`.
+template <class X, PointFunction<X> F>
+  requires Number<detail::ValueAt<F, X>>
+ANSATZ_FUNCTION ValueAndGradient<detail::ValueAt<F, X>, X> value_and_gradient(const F& f,
+                                                                             const X& x) {
+  ValueAndGradient<detail::ValueAt<F, X>, X> result{};
+  detail::ValueAt<F, X> seed = 1;
+  detail::differentiate_reverse(f, x, result.gradient, result.value, seed);
+  return result;
+}
+
 /// Derivatives of one number by each of the inputs.
 ///
 /// It costs a small multiple of evaluating `f`, however many inputs there are.
@@ -162,12 +191,7 @@ jvp(const F& f, const X& x, const std::type_identity_t<X>& dx) {
 template <class X, PointFunction<X> F>
   requires Number<detail::ValueAt<F, X>>
 ANSATZ_FUNCTION X gradient(const F& f, const X& x) {
-  using Y = detail::ValueAt<F, X>;
-  X derivatives{};
-  Y value{};
-  Y seed = 1;
-  detail::differentiate_reverse(f, x, derivatives, value, seed);
-  return derivatives;
+  return value_and_gradient(f, x).gradient;
 }
 
 /// Derivatives of each result by each of the inputs.
