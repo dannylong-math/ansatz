@@ -428,6 +428,34 @@ public:
     }
   }
 
+  /// Multiplies two vectors entry by entry: \f$y_i = w_i x_i\f$.
+  ///
+  /// @param w The first vector. It may be this one.
+  /// @param x The second vector. It may be this one.
+  /// @pre All vectors have the same layout.
+  void set_product(const Vector& w, const Vector& x) {
+    T* const y = owned_values().data();
+    check_layout(w);
+    check_layout(x);
+    for_each_owned([y, w = w.owned_values().data(), x = x.owned_values().data()](
+                       core::LocalIndex i) { y[i] = w[i] * x[i]; });
+  }
+
+  /// Divides a vector by another one, entry by entry: \f$y_i = x_i / w_i\f$.
+  ///
+  /// It undoes the scaling by `set_product`.
+  ///
+  /// @param x The vector to divide. It may be this one.
+  /// @param w What it is divided by. It may be this one.
+  /// @pre All vectors have the same layout.
+  void set_quotient(const Vector& x, const Vector& w) {
+    T* const y = owned_values().data();
+    check_layout(w);
+    check_layout(x);
+    for_each_owned([y, w = w.owned_values().data(), x = x.owned_values().data()](
+                       core::LocalIndex i) { y[i] = x[i] / w[i]; });
+  }
+
   /// Adds a multiple of each of the first vectors of a basis: \f$y = y + \sum_j c_j v_j\f$.
   ///
   /// It is a single loop, which reads and writes this vector in main memory once, however many
