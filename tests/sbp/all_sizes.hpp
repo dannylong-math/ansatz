@@ -24,4 +24,23 @@ void for_each_size(const Check& check) {
   }(std::make_index_sequence<largest_size - 1>());
 }
 
+// Value and slope of the Chebyshev polynomial of a degree, on the interval from 0 to 1. The library
+// does not use them. All values are between -1 and 1, and unlike powers of x they differ much from
+// each other, so that a small error in a matrix shows.
+struct Sample {
+  double value;
+  double slope;
+};
+inline Sample polynomial(int degree, double x) {
+  const double z = 2 * x - 1;
+  Sample before{z, 2};  // degree -1
+  Sample p{1, 0};
+  for (int k = 0; k < degree; ++k) {
+    const Sample next{2 * z * p.value - before.value, 4 * p.value + 2 * z * p.slope - before.slope};
+    before = p;
+    p = next;
+  }
+  return p;
+}
+
 }  // namespace sbp_support
