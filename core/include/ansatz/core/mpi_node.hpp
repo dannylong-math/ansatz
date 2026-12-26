@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ansatz/core/available_memory.hpp>
+#include <ansatz/core/error.hpp>
 #include <ansatz/core/node_ranks.hpp>
 
 #include <mpi.h>
@@ -241,5 +242,35 @@ private:
   int rank_ = 0;
   std::vector<int> ranks_of_run_; // the number in the run of each rank, in increasing order
 };
+
+// The ranks that share memory with this one because their cores are in the same processor. All
+// ranks of `run` call it together, and all fail if one does.
+[[nodiscard]] inline std::shared_ptr<const NodeRanks>
+find_socket_ranks([[maybe_unused]] MPI_Comm run,
+                  [[maybe_unused]] std::shared_ptr<const void> keep_alive) {
+#if MPI_VERSION >= 4
+  make_started_copies();
+  // The standard leaves the names to the library.
+  for (const char* name : {"hwloc://Package", "Package", "package", "Socket", "socket"}) {
+    MPI_Info info = MPI_INFO_NULL;
+    MPI_Info_create(&info);
+    MPI_Info_set(info, "mpi_hw_resource_type", name);
+    MPI_Comm ranks = MPI_COMM_NULL;
+    MPI_Comm_split_type(run, MPI_COMM_TYPE_HW_GUIDED, 0, info, &ranks);
+    MPI_Info_free(&info);
+    int is_known = ranks == MPI_COMM_NULL ? 0 : 1;
+    MPI_Allreduce(MPI_IN_PLACE, &is_known, 1, MPI_INT, MPI_MIN, run);
+    if (is_known != 0) {
+      return std::make_shared<const MpiNodeRanks>(run, ranks, std::move(keep_alive));
+    }
+    if (ranks != MPI_COMM_NULL) MPI_Comm_free(&ranks);
+  }
+  fatal("the MPI library does not know which ranks are on the same socket. Bind the ranks to "
+        "cores, or let all ranks of a node share memory");
+#else
+  fatal("sharing memory within a socket needs an MPI library of version 4 or newer. Let all ranks "
+        "of a node share memory instead");
+#endif
+}
 
 } // namespace ansatz::core::detail

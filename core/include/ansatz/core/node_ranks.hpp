@@ -8,7 +8,17 @@
 #include <memory>
 #include <vector>
 
-namespace ansatz::core::detail {
+namespace ansatz::core {
+
+/// Which ranks use memory together.
+enum class SharingRanks : std::uint8_t {
+  node, ///< All ranks on the same computer.
+  /// Only those that are bound to the same processor. This needs an MPI library of version 4 or
+  /// newer that knows the processors. Otherwise it is an error.
+  socket,
+};
+
+namespace detail {
 
 // Memory of all ranks of a node. All of them create it together, and end it together.
 class SharedMemory {
@@ -72,4 +82,5 @@ public:
   start_copy(std::shared_ptr<const SharedMemory> memory, std::function<void()> copy) const = 0;
 };
 
-} // namespace ansatz::core::detail
+} // namespace detail
+} // namespace ansatz::core

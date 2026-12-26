@@ -19,6 +19,8 @@
 #include "../pretended_nodes.hpp"
 #include "../recording_communication.hpp"
 
+#include <mpi.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -272,6 +274,26 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       // Without MPI, nobody can share, and nothing else changes.
       expect_same(diffuse<Single>(cells, shared), diffuse<Single>(cells), 0);
     }
+  };
+
+  // MPI libraries before version 4 do not know sockets. With others it depends on the library, and
+  // on how the ranks were started.
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::SharingRanks") /
+      "sharing within a socket gives the same bits, or is an error on all ranks"_test = [] {
+    constexpr core::LayoutOptions shared{.sharing = core::Sharing::shared_copy,
+                                         .sharing_ranks = core::SharingRanks::socket};
+    const Mpi ranks;
+    std::array failures{0.0};
+    try {
+      const std::vector<double> got = diffuse<Mpi>(large, shared);
+      expect(got == diffuse<Mpi>(large));
+    } catch (const core::FatalError& error) {
+      expect(error.message().contains("socket")) << error.message();
+      failures[0] = 1;
+    }
+    ranks.sum(failures);
+    const bool all_failed = failures[0] == ranks.size();
+    expect(all_failed or (MPI_VERSION >= 4 and failures[0] == 0.0)) << failures[0] << "ranks failed";
   };
 
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::Sharing") /

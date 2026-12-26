@@ -31,8 +31,9 @@ class PretendedNodes {
   }
   static void end_run() noexcept { ansatz::core::comm::Mpi::end_run(); }
 
-  [[nodiscard]] std::shared_ptr<const ansatz::core::detail::NodeRanks> node_ranks() const {
-    return node_;
+  [[nodiscard]] std::shared_ptr<const ansatz::core::detail::NodeRanks> node_ranks(
+      ansatz::core::SharingRanks which = ansatz::core::SharingRanks::node) const {
+    return which == ansatz::core::SharingRanks::socket ? run_.node_ranks(which) : node_;
   }
 
  private:
