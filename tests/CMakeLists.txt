@@ -75,7 +75,9 @@ if(ANSATZ_MPI)
     OMPI_MCA_mpi_yield_when_idle=1
     # Tests that run at the same time would otherwise all be bound to the same first cores.
     OMPI_MCA_hwloc_base_binding_policy=none
-    PRTE_MCA_hwloc_default_binding_policy=none)
+    PRTE_MCA_hwloc_default_binding_policy=none
+    # With shared memory, some builds of UCX otherwise print an error that means nothing.
+    OMPI_MCA_osc=^ucx)
   if(CPP_CHECKS STREQUAL "asan")
     list(APPEND mpi_environment
       # Open MPI replaces the first instructions of munmap and the like, as does
@@ -92,6 +94,10 @@ function(set_mpi_properties name ranks)
     LABELS mpi
     PROCESSORS ${ranks}
     TIMEOUT 60 # a rank may wait forever for another one
+    # Lets mpirun stop the ranks. If it was killed at once, they would go on, and the MPI library
+    # would leave its files in shared memory.
+    TIMEOUT_SIGNAL_NAME SIGTERM
+    TIMEOUT_SIGNAL_GRACE_PERIOD 10
     ENVIRONMENT "${mpi_environment}")
 endfunction()
 
@@ -239,6 +245,7 @@ set_source_files_properties(nonlin/bracketed_derivatives_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
 set_source_files_properties(nonlin/bracketed_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(nonlin/bracketed_tests.cpp LIBRARIES ansatz::nonlin)
+ansatz_test(node_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(ode/callbacks_tests.cpp LIBRARIES ansatz::ode)
