@@ -8,6 +8,7 @@
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
+#include <ansatz/linalg/ghosts.hpp>
 
 #include <array>
 #include <cassert>
@@ -16,9 +17,11 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <span>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace ansatz::linalg {
 
@@ -38,7 +41,6 @@ class Vector;
 ///
 /// @tparam B Type of the backend.
 /// @tparam C Type of the communication.
-// TODO: hold the communication pattern, which says what is sent to which rank.
 template <core::Backend B = core::backend::Serial, core::Communication C = core::comm::Single>
 class Layout : public core::Layout<B, C> {
 public:
@@ -46,6 +48,26 @@ public:
   ///
   /// @param sizes How much of a vector this rank holds.
   explicit Layout(core::Layout<B, C> sizes) noexcept : core::Layout<B, C>(std::move(sizes)) {}
+
+  /// Also says where ghost values come from, so that they can be exchanged.
+  ///
+  /// All ranks create it together, each with its own neighbors. If a rank lists another one, that
+  /// one has to list it as well, or an exchange waits forever. Builds with assertions check this,
+  /// for which all ranks communicate.
+  ///
+  /// The values of one entry have to be next to each other in the vectors: component `c` of entry
+  /// `i` is number `i * components + c`.
+  ///
+  /// @param sizes How much of a vector this rank holds.
+  /// @param neighbors The ranks to exchange with, in any order, each of them once.
+  /// @throws core::FatalError if a rank does not exist or is listed twice, if an entry to send is
+  ///   not owned, or if the entries to receive are not exactly the ghost entries.
+  /// @pre Each rank expects as many entries from another one as that one sends to it.
+  // TODO: replace the neighbors after a change of the size.
+  Layout(core::Layout<B, C> sizes, std::vector<GhostNeighbor> neighbors)
+      : core::Layout<B, C>(std::move(sizes)),
+        ghosts_(detail::make_ghost_pattern(this->shape(), this->context().communication(),
+                                           std::move(neighbors))) {}
 
   /// Creates a vector and registers it.
   ///
@@ -61,6 +83,9 @@ public:
   [[nodiscard]] Vector<T, B, C> create_vector(core::Lifetime lifetime) const {
     return Vector<T, B, C>(*this, this->template create_array<T>(lifetime));
   }
+
+private:
+  std::shared_ptr<const detail::GhostPattern> ghosts_; ///< Null if it was created without neighbors.
 };
 
 /// A vector of which each rank holds a part.

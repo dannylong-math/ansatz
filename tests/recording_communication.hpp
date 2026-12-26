@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <utility>
 #include <vector>
@@ -19,8 +20,12 @@ class RecordingCommunication {
   };
   std::shared_ptr<Log> log = std::make_shared<Log>();
 
+  RecordingCommunication() = default;
+  // Reports another number of ranks, for checks that send no messages.
+  explicit RecordingCommunication(int pretended_size) : pretended_size_(pretended_size) {}
+
   [[nodiscard]] int rank() const { return communication_.rank(); }
-  [[nodiscard]] int size() const { return communication_.size(); }
+  [[nodiscard]] int size() const { return pretended_size_.value_or(communication_.size()); }
   template <class R>
   void sum(R&& numbers) const {
     record(numbers);
@@ -54,4 +59,5 @@ class RecordingCommunication {
   void record(const auto& numbers) const { log->reductions.push_back(std::ranges::size(numbers)); }
 
   C communication_;
+  std::optional<int> pretended_size_;
 };
