@@ -96,7 +96,7 @@ struct VibratingMixture {
       {{30, 8}, {0, 5}, {600, 1e-3}}};
 };
 
-// A mixture of real molecules. It stays above the temperatures where it could become liquid.
+// Mixtures of real molecules, above the temperatures where they could become liquid.
 struct VanDerWaalsMixture {
   static constexpr eos::TemperatureRange range{.lower = 300, .upper = 4500};
   static auto gas() {
@@ -106,6 +106,15 @@ struct VanDerWaalsMixture {
       {{3000, 1500, 2500}, {0, 500, 0}, {7000, 0, 100}, {1e-25, 40, 1e-3}}};
 };
 
-using all = std::tuple<OneSpecies, Mixture, RealMixture, VibratingMixture, VanDerWaalsMixture>;
+struct PengRobinsonMixture {
+  static constexpr eos::TemperatureRange range = VanDerWaalsMixture::range;
+  static auto gas() {
+    return cubic_fluids::peng_robinson(real_molecules::mixture, real_molecules::pairs);
+  }
+  static constexpr auto concentrations = VanDerWaalsMixture::concentrations;
+};
+
+using all = std::tuple<OneSpecies, Mixture, RealMixture, VibratingMixture, VanDerWaalsMixture,
+                       PengRobinsonMixture>;
 
 }  // namespace fluids

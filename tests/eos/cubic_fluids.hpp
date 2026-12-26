@@ -3,6 +3,7 @@
 
 #include <ansatz/eos/constant_heat_capacity.hpp>
 #include <ansatz/eos/equation_of_state.hpp>
+#include <ansatz/eos/peng_robinson.hpp>
 #include <ansatz/eos/van_der_waals.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
 
@@ -39,5 +40,18 @@ auto van_der_waals(const std::array<Molecule, N>& molecules,
   return eos::EquationOfState{ideal_part<N>(), eos::VanDerWaals{species, pairs}};
 }
 inline auto van_der_waals(const Molecule& molecule) { return van_der_waals(std::array{molecule}); }
+
+template <std::size_t N>
+auto peng_robinson(const std::array<Molecule, N>& molecules,
+                   const SmallMatrix<double, N, N>& pairs = {}) {
+  std::array<eos::PengRobinsonSpecies, N> species;
+  for (std::size_t i = 0; i < N; ++i) {
+    species[i] = {.critical_temperature = molecules[i].critical_temperature,
+                  .critical_pressure = molecules[i].critical_pressure,
+                  .acentric_factor = molecules[i].acentric_factor};
+  }
+  return eos::EquationOfState{ideal_part<N>(), eos::PengRobinson{species, pairs}};
+}
+inline auto peng_robinson(const Molecule& molecule) { return peng_robinson(std::array{molecule}); }
 
 }  // namespace cubic_fluids

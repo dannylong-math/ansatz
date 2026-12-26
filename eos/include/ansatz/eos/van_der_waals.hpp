@@ -28,7 +28,7 @@ struct VanDerWaalsSpecies {
 /// Residual part of a fluid after van der Waals, the simplest model of molecules that take up room
 /// and attract each other.
 ///
-/// It shows what real gases do, but is not accurate.
+/// It shows what real gases do, but is not accurate. `PengRobinson` is better for calculations.
 /// The Helmholtz energy per volume is
 ///
 /// \f[ -c R T \ln(1 - B) - \sum_{i,j} a_{ij} \rho_i \rho_j, \qquad
