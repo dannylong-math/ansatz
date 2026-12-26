@@ -15,9 +15,12 @@
 #include <ansatz/core/simd.hpp>
 
 #include <array>
+#include <cassert>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <source_location>
 #include <span>
 #include <string>
@@ -30,6 +33,7 @@ namespace ansatz::core {
 /// How the results of neighboring cells for the same value of a field are combined.
 enum class Combine : std::uint8_t {
   add, ///< Their sum, added to what the field held before.
+  max, ///< The largest of them and of what the field held before. NaN if any of them is.
 };
 
 /// Where the values of a cell are in a field.
@@ -53,6 +57,12 @@ concept CellMap = std::copy_constructible<M> && requires(const M& map, LocalInde
 /// For a field that is only read, use the `const` type.
 template <class F>
 concept CellField = requires(F& field) { std::span(field.values()); };
+
+/// A field whose numbers can be changed, so that a pass can write it.
+template <class F>
+concept WritableCellField =
+    CellField<F> &&
+    !std::is_const_v<typename decltype(std::span(std::declval<F&>().values()))::element_type>;
 
 namespace detail {
 
@@ -78,6 +88,7 @@ struct GatherLoop {
     for (int i = 0; i < Map::size; ++i) {
       local[static_cast<std::size_t>(i)] = Simd<T, Batch::lanes>([&](int lane) {
         const auto place = static_cast<std::size_t>(map(batch[lane], i));
+        assert(place < values.size() && "a map leads outside of a field that a pass reads");
         return values[place];
       });
     }
@@ -95,7 +106,7 @@ struct ScatterLoop {
   template <int Lanes>
   [[nodiscard]] static ANSATZ_FUNCTION LocalValues<T, Lanes, Map> neutral() {
     LocalValues<T, Lanes, Map> local;
-    local.fill(T(0));
+    local.fill(combine == Combine::add ? T(0) : -std::numeric_limits<T>::infinity());
     return local;
   }
 
@@ -119,12 +130,26 @@ struct ScatterLoop {
     for (int i = 0; i < Map::size; ++i) {
       for (int lane = 0; lane < cells; ++lane) {
         const auto place = static_cast<std::size_t>(map(batch[lane], i));
+        assert(place < values.size() && "a map leads outside of the field that a pass writes");
         const T value = local[static_cast<std::size_t>(i)][lane];
-        if constexpr (combine == Combine::add) values[place] += value;
+        T& target = values[place];
+        if constexpr (combine == Combine::add) {
+          target += value;
+        } else if (value > target || value != value) { // the second is true for NaN
+          target = value;
+        }
       }
     }
   }
 };
+
+// Whether two arrays have a number in common.
+template <class T, class U>
+[[nodiscard]] bool overlap(std::span<const T> a, std::span<U> b) {
+  const std::less<const void*> before; // unlike <, defined for addresses in different arrays
+  return !a.empty() && !b.empty() && before(a.data(), b.data() + b.size()) &&
+         before(b.data(), a.data() + a.size());
+}
 
 template <CellBatch Batch>
 [[nodiscard]] std::string describe_cells(const Batch& batch) {
@@ -169,7 +194,7 @@ private:
 /// @tparam combine How results for the same value are combined.
 /// @tparam Field Type of the field.
 /// @tparam Map Type of the map.
-template <Combine combine, CellField Field, CellMap Map>
+template <Combine combine, WritableCellField Field, CellMap Map>
 class Scatter {
 public:
   /// Type of the numbers.
@@ -195,6 +220,9 @@ private:
 
 /// States that a pass reads a field.
 ///
+/// The result refers to the field. Create it in the call of `run_pass` if the field is a temporary
+/// object, as that ends with the statement.
+///
 /// @param field The field. It has to live until the pass is done.
 /// @param map Where the values of each cell are.
 /// @return What `run_pass` takes in its list of fields to read.
@@ -210,7 +238,7 @@ template <class Field, CellMap Map>
 /// @param field The field. It has to live until the pass is done.
 /// @param map Where the results of each cell go.
 /// @return What `run_pass` takes as the field to write.
-template <Combine combine, CellField Field, CellMap Map>
+template <Combine combine, WritableCellField Field, CellMap Map>
 [[nodiscard]] Scatter<combine, Field, Map> scatter_into(Field& field, Map map) {
   return Scatter<combine, Field, Map>(field, std::move(map));
 }
@@ -234,8 +262,8 @@ template <Combine combine, CellField Field, CellMap Map>
 ///
 /// - the `CellBatch`,
 /// - a `std::tuple` with an array of `Simd` for each field in `reads`, in the same order,
-/// - an array of `Simd` for its results. They start at 0, so results that it does not write
-///   change nothing.
+/// - an array of `Simd` for its results. They start at 0 for `Combine::add` and at minus infinity
+///   for `Combine::max`, so results that it does not write change nothing.
 ///
 /// It returns `EvaluationError::none` or what went wrong.
 ///
@@ -267,11 +295,13 @@ template <Combine combine, CellField Field, CellMap Map>
 /// @param where Where the result was created. Leave it out to use the place of the call.
 /// @return A success, or a failure with the code of the first failing batch and a message that
 ///   names the batch and its cells.
-/// @pre `kernel` does not throw, and the field that is written is not among those that are read.
+/// @pre `kernel` does not throw, and the field that is written shares no numbers with those that
+///   are read.
 // TODO: with several ranks, refresh the ghost values of `reads` before the loop and combine those
 // of `write` with their owners after it, also if a batch failed. Both have the fields for that.
 template <Backend B, Communication C, CellBatchList Batches, std::copy_constructible Kernel,
-          class... Fields, CellMap... Maps, Combine combine, CellField Output, CellMap OutputMap>
+          class... Fields, CellMap... Maps, Combine combine, WritableCellField Output,
+          CellMap OutputMap>
 Result<void, EvaluationError>
 run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& kernel,
          const std::tuple<Gather<Fields, Maps>...>& reads,
@@ -280,6 +310,12 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
   const auto scatter = write.loop();
   const auto gathers =
       std::apply([](const auto&... read) { return std::tuple(read.loop()...); }, reads);
+  std::apply(
+      [&](const auto&... gather) {
+        assert((!detail::overlap(gather.values, scatter.values) && ...) &&
+               "a pass writes a field that it reads");
+      },
+      gathers);
 
   const auto [index, error] = detail::find_first_failure(
       context.backend(), {.begin = 0, .end = batches.size()},
