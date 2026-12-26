@@ -8,17 +8,21 @@
 #include "../allocation_counter.hpp"
 #include "../linalg/small_support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <limits>
+#include <tuple>
 
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
 using ansatz::nonlin::PointSolveError;
+using ansatz::nonlin::PointSolveSettings;
 using ansatz::nonlin::solve_bracketed;
+using core::Simd;
 using core::ValueAndDerivative;
 using small_support::all_types;
 using small_support::lane;
@@ -222,5 +226,159 @@ const suite<"bracketed solve"> bracketed_suite = [] {
         expect(that % x >= 1.0);
         expect(approx(x, 1.0, 1e-10));
       };
+
+  tag("fn:ansatz::nonlin::solve_bracketed") / "stops as the settings say"_test = [] {
+    int evaluations = 0;
+    const auto f = [&](double x) {
+      ++evaluations;
+      return ValueAndDerivative<double>{x * x * x, 3 * x * x};
+    };
+    const auto solve = [&](double& x, const PointSolveSettings<double>& settings) {
+      evaluations = 0;
+      return solve_bracketed(f, -1, 1.5, x, settings);
+    };
+    // Each step of Newton's method leaves 2/3 of the error.
+    double x = 1;
+    expect(solve(x, {.max_iterations = 5}) == PointSolveError::too_many_iterations);
+    expect(that % evaluations == 7) << "two of them at the bounds";
+    expect(that % x == 1.0);
+    expect(solve(x, {.absolute_tolerance = 1e-3}) == PointSolveError::none);
+    expect(that % std::abs(x) <= 2e-3);
+    const int few = evaluations;
+    x = 1;
+    expect(solve(x, {.absolute_tolerance = 1e-9}) == PointSolveError::none);
+    expect(that % std::abs(x) <= 2e-9);
+    expect(that % evaluations > few);
+    x = 1;
+    expect(solve(x, {.relative_tolerance = 0.5}) == PointSolveError::none);
+    expect(that % evaluations == 4) << "the step after the first one is enough";
+    x = 2000;
+    const auto far = [&](double x) { return f(x - 1000); };
+    expect(solve_bracketed(far, 0, 3000, x, {.relative_tolerance = 1e-3}) == PointSolveError::none);
+    expect(approx(x, 1000.0, 3.0));
+    expect(that % x > 1000.1) << "stopped once a step was below 1";
+  };
+
+  tag("fn:ansatz::nonlin::solve_bracketed") /
+      "does not take a tiny first step for the last one"_test = [] {
+        const auto log = [](double x) { return ValueAndDerivative<double>{std::log(x), 1 / x}; };
+        double x = 0;
+        for (const double tolerance : {1e-10, 1e-9}) {  // the second also allows the second step
+          x = 1e-12;
+          expect(solve_bracketed(log, 1e-15, 10, x, {.absolute_tolerance = tolerance}) ==
+                 PointSolveError::none);
+          expect(approx(x, 1.0, 1e-9));
+        }
+
+        // Very steep at 1, close to the guess. The root is 1 + 0.5^5.
+        const auto steep = [](double x) {
+          const double root = std::pow(std::abs(x - 1), 0.2);
+          return ValueAndDerivative<double>{std::copysign(root, x - 1) - 0.5,
+                                            0.2 * root / std::abs(x - 1)};
+        };
+        x = 1 + 1e-13;
+        expect(solve_bracketed(steep, 0, 3, x) == PointSolveError::none);
+        expect(approx(x, 1.03125, 1e-9));
+
+        // The first step leads to 2, where the slope is infinite and the next step 0.
+        const auto spike = [](double x) {
+          return ValueAndDerivative<double>{x - 3, x == 2 ? infinity : 2.0};
+        };
+        x = 1;
+        expect(solve_bracketed(spike, 0, 5, x) == PointSolveError::none);
+        expect(approx(x, 3.0, 1e-9));
+      };
+
+  tag("fn:ansatz::nonlin::solve_bracketed") / "is fast for an ordinary function"_test = [] {
+    // Newton's method alone needs a step for each unit of the distance from above.
+    for (int guess = -20; guess <= 20; ++guess) {
+      int evaluations = 0;
+      const auto f = [&](double x) {
+        ++evaluations;
+        return ValueAndDerivative<double>{std::exp(x) - 3, std::exp(x)};
+      };
+      double x = guess;
+      expect(solve_bracketed(f, -20, 20, x) == PointSolveError::none);
+      expect(that % evaluations <= 20) << "guess=" << guess;
+    }
+  };
+
+  tag("fn:ansatz::nonlin::solve_bracketed") /
+      "needs few more evaluations than bisection, however flat the function is"_test = [] {
+        for (const double power : {0.2, 3.0, 7.0, 15.0}) {
+          for (const double upper : {1e2, 1e6, 1e8}) {
+            for (const double part : {1e-6, 1e-3, 0.1, 0.3, 0.77}) {
+              const double root = part * upper;
+              int evaluations = 0;
+              const auto f = [&](double x) {
+                ++evaluations;
+                const double distance = std::abs(x - root);
+                return ValueAndDerivative<double>{
+                    std::copysign(std::pow(distance, power), x - root),
+                    power * std::pow(distance, power - 1)};
+              };
+              double x = 0.9 * upper;
+              expect(solve_bracketed(f, 0, upper, x) == PointSolveError::none);
+              const double halvings = std::log2(upper / (1e-10 * root));
+              expect(that % evaluations <= halvings + 13) << power << upper << root;
+              expect(approx(x, root, 1e-8 * root)) << power << upper;
+            }
+          }
+        }
+      };
+
+  tag("fn:ansatz::nonlin::solve_bracketed") /
+      "a tolerance of 0 means as exact as rounding allows"_test = []<class T>() {
+        for (int square = 2; square < 100; ++square) {
+          const auto f = [&](T x) { return ValueAndDerivative<T>{x * x - T(square), 2 * x}; };
+          T x = 1;
+          expect(solve_bracketed(f, 0, 20, x, {.relative_tolerance = 0}) == PointSolveError::none);
+          const T want = std::sqrt(T(square));
+          expect(approx(x, want, 4 * std::numeric_limits<T>::epsilon() * want)) << square;
+        }
+      } | std::tuple<float, double>{};
+
+  tag("fn:ansatz::nonlin::solve_bracketed") / "a lane does not depend on the others"_test = [] {
+    using Batch = Simd<double, 4>;
+    for (const auto& problem : hard_problems) {
+      const Batch guesses([&](int l) {
+        return l == 0 ? problem.guess
+                      : problem.lower + (problem.upper - problem.lower) * (l * l + 1) / 11;
+      });
+      int evaluations = 0;
+      const auto f = in_bounds<Batch>(problem, evaluations);
+      Batch together = guesses;
+      expect(solve_bracketed(f, problem.lower, problem.upper, together) == PointSolveError::none);
+      const int longest = evaluations;
+      int longest_alone = 0;
+      for (int l = 0; l < 4; ++l) {
+        evaluations = 0;
+        Batch alone = guesses[l];
+        expect(solve_bracketed(f, problem.lower, problem.upper, alone) == PointSolveError::none);
+        expect(that % together[l] == alone[l]) << problem.name << "lane=" << l;
+        longest_alone = std::max(longest_alone, evaluations);
+      }
+      expect(that % longest == longest_alone) << problem.name << "waits for the slowest lane";
+    }
+  };
+
+  tag("fn:ansatz::nonlin::solve_bracketed") / "a finished lane ignores its function"_test =
+      [](double wrong) {
+        // Lane 0 finishes with its second step, to 0.5625, where its function was never evaluated.
+        using Batch = Simd<double, 2>;
+        const auto f = [&](const Batch& x) {
+          const double first = x[0] == 0.5625 ? wrong : x[0] - 0.5;
+          const double second = x[1] * x[1] * x[1] - 2;
+          return ValueAndDerivative<Batch>{
+              Batch([&](int l) { return l == 0 ? first : second; }),
+              Batch([&](int l) { return l == 0 ? 2 : 3 * x[1] * x[1]; })};
+        };
+        const Batch tolerances([](int l) { return l == 0 ? 0.25 : 1e-10; });
+        Batch x([](int l) { return l == 0 ? 0.75 : 3.0; });
+        expect(solve_bracketed(f, 0, 4, x, {.relative_tolerance = tolerances}) ==
+               PointSolveError::none);
+        expect(that % x[0] == 0.5625);
+        expect(approx(x[1], std::cbrt(2.0), 1e-15));
+      } | std::array{nan, 1.0, -1.0};
 };
 }  // namespace
