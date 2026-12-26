@@ -8,6 +8,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/node_ranks.hpp>
 #include <ansatz/core/ranks_in_step.hpp>
 
 #include <algorithm>
@@ -42,11 +43,19 @@ struct GhostNeighbor {
 
 namespace detail {
 
+// What this rank reads from the memory of a neighbor, if both share it.
+struct NeighborOnNode {
+  int place = -1;                        // its number on the node, or -1 if it sends messages
+  std::vector<core::LocalIndex> sources; // its owned entries that are ghost entries here
+  core::LocalIndex first_ghost = 0;      // its first ghost entry that this rank owns
+};
+
 // The neighbors of a layout, checked and in order of their rank.
 struct GhostPattern {
   core::LocalIndex owned = 0; // sizes of the layout that it was made for
   core::LocalIndex ghost = 0;
   std::vector<GhostNeighbor> neighbors;
+  std::vector<NeighborOnNode> on_node; // for each of the neighbors
 };
 
 inline void check_sent_entries(const GhostNeighbor& neighbor, core::LocalIndex owned) {
@@ -108,10 +117,40 @@ void check_both_sides(const C& communication, const std::vector<GhostNeighbor>& 
   }
 }
 
+// Learns from the neighbors on this node where the values are that this rank reads. All ranks call
+// it together. `node` is null if they share no memory.
+template <core::Communication C>
+[[nodiscard]] std::vector<NeighborOnNode>
+find_neighbors_on_node(const C& communication, const core::detail::NodeRanks* node,
+                       const std::vector<GhostNeighbor>& neighbors) {
+  std::vector<NeighborOnNode> result(neighbors.size());
+  if (node == nullptr) return result;
+  // Each tells the other one its first ghost entry, and then the entries that it would send.
+  std::vector<std::vector<core::LocalIndex>> told(neighbors.size());
+  std::vector<std::vector<core::LocalIndex>> heard(neighbors.size());
+  std::vector<core::comm::Neighbor<core::LocalIndex>> messages;
+  for (std::size_t i = 0; i < neighbors.size(); ++i) {
+    const auto& [rank, send, receive] = neighbors[i];
+    result[i].place = node->find(rank);
+    if (result[i].place < 0) continue;
+    told[i].push_back(receive.begin);
+    told[i].append_range(send);
+    heard[i].resize(1 + static_cast<std::size_t>(receive.end - receive.begin));
+    messages.push_back({rank, told[i], heard[i]});
+  }
+  communication.start_exchange(messages).wait();
+  for (std::size_t i = 0; i < neighbors.size(); ++i) {
+    if (heard[i].empty()) continue;
+    result[i].first_ghost = heard[i].front();
+    result[i].sources.assign(heard[i].begin() + 1, heard[i].end());
+  }
+  return result;
+}
+
 template <core::Communication C>
 [[nodiscard]] std::shared_ptr<const GhostPattern>
 make_ghost_pattern(const core::Shape& shape, const C& communication,
-                   std::vector<GhostNeighbor> neighbors) {
+                   const core::detail::NodeRanks* node, std::vector<GhostNeighbor> neighbors) {
   // A rank without anything to exchange may be listed on one side only, and is not waited for.
   std::erase_if(neighbors, [](const GhostNeighbor& neighbor) {
     return neighbor.send.empty() && neighbor.receive.begin == neighbor.receive.end;
@@ -125,11 +164,13 @@ make_ghost_pattern(const core::Shape& shape, const C& communication,
   if (twice != neighbors.end()) {
     core::fatal("rank " + std::to_string(twice->rank) + " is listed twice as a neighbor");
   }
-  auto pattern = std::make_shared<GhostPattern>(shape.owned, shape.ghost, std::move(neighbors));
+  auto pattern = std::make_shared<GhostPattern>(shape.owned, shape.ghost, std::move(neighbors),
+                                                std::vector<NeighborOnNode>());
   check_received_entries(*pattern);
 #ifndef NDEBUG
   check_both_sides(communication, pattern->neighbors);
 #endif
+  pattern->on_node = find_neighbors_on_node(communication, node, pattern->neighbors);
   return pattern;
 }
 
@@ -145,15 +186,8 @@ make_ghost_pattern(const core::Shape& shape, const C& communication,
 template <core::RealNumber T, core::Communication C>
 class [[nodiscard]] GhostExchange {
 public:
-  /// Takes over what the other object waits for.
-  ///
-  /// @param other The exchange, which then has nothing to wait for.
-  GhostExchange(GhostExchange&& other) noexcept
-      : pattern_(std::move(other.pattern_)), values_(other.values_), components_(other.components_),
-        combine_(other.combine_), buffer_(std::move(other.buffer_)),
-        pending_(std::move(other.pending_)), is_exchanging_(std::move(other.is_exchanging_)) {
-    other.pending_.reset();
-  }
+  /// Takes over what the other object waits for, which then has nothing to wait for.
+  GhostExchange(GhostExchange&&) noexcept = default;
   GhostExchange& operator=(GhostExchange&&) = delete;
 
   /// Finishes the exchange if nobody did, as other ranks count on it.
@@ -161,12 +195,16 @@ public:
 
   /// Returns once the ghost values, or the values combined with them, are there. Does nothing
   /// when called again.
+  ///
+  /// If ranks copy from shared memory, it also waits until the others have copied from this one.
+  /// They do so at the latest when they next wait for other ranks, for this exchange or anything
+  /// else, such as a sum. So each rank can wait in an order of its own. Only a program that calls MPI
+  /// itself has to finish its exchanges before it waits there.
   void wait() {
-    if (!pending_) return;
-    pending_->wait();
-    pending_.reset();
-    *is_exchanging_ = false;
-    if (combine_) combine_received(*combine_);
+    Work& work = fixed_ != nullptr ? *fixed_ : work_;
+    if (work.is_exchanging == nullptr) return;
+    work.finish();
+    fixed_.reset();
   }
 
 private:
@@ -178,90 +216,179 @@ private:
   /// What the communication returns.
   using Pending = decltype(std::declval<const C&>().start_exchange(std::declval<Messages&>()));
 
+  /// What is left to do.
+  ///
+  /// Ghost values are sent and received in place. The others are copied to or from a buffer. Ranks
+  /// on the same node that share memory send nothing. They read the owned values, or the ghost
+  /// values to combine, where they are.
+  struct Work {
+    std::shared_ptr<const detail::GhostPattern> pattern; ///< What is exchanged with whom.
+    core::detail::NodeValues<T> values;                  ///< The values of the vector.
+    std::size_t components;                              ///< How many values each entry has.
+    std::optional<core::Combine> combine;                ///< Nothing if ghost values are replaced.
+    std::shared_ptr<bool> is_exchanging; ///< Shared with the vector. Null once all is done.
+    std::vector<T> buffer{};                             ///< Owned values, sent or received.
+    std::optional<Pending> messages{};                   ///< Those between nodes, once started.
+    /// Orders the copies between ranks that share memory. Empty if they do not.
+    std::unique_ptr<core::detail::SharedCopy> copy{};
+
+    /// Starts to exchange the values.
+    ///
+    /// @param communication Connects the ranks.
+    void start(const C& communication);
+
+    /// Waits for the messages from other nodes.
+    void wait_for_messages() {
+      if (messages) messages->wait();
+    }
+
+    /// Waits for the other ranks, and takes their values.
+    void finish();
+
+    /// Takes the values of the other ranks. All of them have started.
+    void take_values();
+
+    /// Copies ghost values from their owners on this node.
+    void copy_from_node();
+
+    /// Combines the ghost values of other ranks with the owned values, one rank after the other.
+    ///
+    /// @param how How they are combined.
+    void combine_received(core::Combine how);
+
+    /// The place of an entry on this rank.
+    ///
+    /// @param entry Its local index.
+    /// @return Its first value.
+    [[nodiscard]] T* at(core::LocalIndex entry) const {
+      return values.own + (static_cast<std::size_t>(entry) * components);
+    }
+
+    /// The place of an entry on another rank of this node.
+    ///
+    /// @param place The number of the rank on the node.
+    /// @param entry The local index there.
+    /// @return Its first value.
+    [[nodiscard]] const T* at(int place, core::LocalIndex entry) const {
+      return values.of_rank(place) + (static_cast<std::size_t>(entry) * components);
+    }
+  };
+
   /// Starts to exchange the values of one vector.
   ///
-  /// Ghost values are sent and received in place. The others are copied to or from a buffer.
-  ///
   /// @param communication Connects the ranks.
-  /// @param pattern What to exchange with whom.
-  /// @param values The values of the vector.
-  /// @param components How many values each entry has.
-  /// @param is_exchanging Whether an exchange of the vector is on its way. Set to true until this
-  ///   one is done.
-  /// @param combine How ghost values change those of the owner, or nothing if the owner's values
-  ///   replace them.
-  // TODO: pack and unpack on the backend. An entry can be in a list twice, so adding needs care.
-  // TODO(benchmarks): keep the buffer for the next exchange instead of allocating it each time.
-  GhostExchange(const C& communication, std::shared_ptr<const detail::GhostPattern> pattern,
-                T* values, core::LocalIndex components, std::shared_ptr<bool> is_exchanging,
-                std::optional<core::Combine> combine)
-      : pattern_(std::move(pattern)), values_(values),
-        components_(static_cast<std::size_t>(components)), combine_(combine),
-        is_exchanging_(std::move(is_exchanging)) {
-    assert(!*is_exchanging_ && "a vector can only be in one exchange of ghost values at a time");
-    core::detail::check_in_step(communication, combine_ ? core::detail::Step::combine
-                                                        : core::detail::Step::refresh);
-    std::size_t entries = 0;
-    for (const GhostNeighbor& neighbor : pattern_->neighbors) entries += neighbor.send.size();
-    buffer_.resize(entries * components_);
-
-    Messages messages;
-    messages.reserve(pattern_->neighbors.size());
-    T* next = buffer_.data();
-    for (const auto& [rank, send, receive] : pattern_->neighbors) {
-      const std::span<T> packed(next, send.size() * components_);
-      if (!combine_) {
-        for (const core::LocalIndex entry : send) next = std::copy_n(at(entry), components_, next);
-      }
-      next = packed.data() + packed.size();
-      const std::span<T> ghosts(at(receive.begin),
-                                static_cast<std::size_t>(receive.end - receive.begin) * components_);
-      messages.push_back(combine_ ? core::comm::Neighbor<T>{rank, ghosts, packed}
-                                  : core::comm::Neighbor<T>{rank, packed, ghosts});
+  /// @param work What to exchange.
+  GhostExchange(const C& communication, Work work) : work_(std::move(work)) {
+    if (work_.values.node == nullptr) {
+      work_.start(communication);
+    } else {
+      fixed_ = std::make_unique<Work>(std::move(work_));
+      fixed_->start(communication);
     }
-    pending_.emplace(communication.start_exchange(messages));
-    *is_exchanging_ = true;
   }
 
-  /// The place of an entry.
-  ///
-  /// @param entry Its local index.
-  /// @return Its first value.
-  [[nodiscard]] T* at(core::LocalIndex entry) const {
-    return values_ + (static_cast<std::size_t>(entry) * components_);
-  }
+  Work work_;
+  /// Used instead if ranks share memory. A copy refers to it, and this object may move.
+  std::unique_ptr<Work> fixed_;
+};
 
-  /// Combines what arrived with the owned values, one rank after the other, and leaves ghost
-  /// values that change nothing when they are combined again.
-  ///
-  /// @param combine How they are combined.
-  void combine_received(core::Combine combine) {
-    const bool add = combine == core::Combine::add;
-    const T* next = buffer_.data();
-    for (const GhostNeighbor& neighbor : pattern_->neighbors) {
-      for (const core::LocalIndex entry : neighbor.send) {
-        for (std::size_t c = 0; c < components_; ++c) {
-          T& value = at(entry)[c];
-          const T other = *next++;
-          if (add) {
-            value += other;
-          } else if (other > value || std::isnan(other)) { // std::max could lose a NaN
-            value = other;
-          }
+// TODO: pack and unpack on the backend. An entry can be in a list twice, so adding needs care.
+// TODO(benchmarks): keep the buffer for the next exchange instead of allocating it each time.
+template <core::RealNumber T, core::Communication C>
+void GhostExchange<T, C>::Work::start(const C& communication) {
+  assert(!*is_exchanging && "a vector can only be in one exchange of ghost values at a time");
+  core::detail::check_in_step(communication, combine ? core::detail::Step::combine
+                                                     : core::detail::Step::refresh);
+  const std::vector<GhostNeighbor>& neighbors = pattern->neighbors;
+  std::size_t entries = 0;
+  for (std::size_t i = 0; i < neighbors.size(); ++i) {
+    if (pattern->on_node[i].place < 0) entries += neighbors[i].send.size();
+  }
+  buffer.resize(entries * components);
+
+  Messages list;
+  list.reserve(neighbors.size());
+  T* next = buffer.data();
+  for (std::size_t i = 0; i < neighbors.size(); ++i) {
+    if (pattern->on_node[i].place >= 0) continue;
+    const auto& [rank, send, receive] = neighbors[i];
+    const std::span<T> packed(next, send.size() * components);
+    if (!combine) {
+      for (const core::LocalIndex entry : send) next = std::copy_n(at(entry), components, next);
+    }
+    next = packed.data() + packed.size();
+    const std::span<T> ghosts(at(receive.begin),
+                              static_cast<std::size_t>(receive.end - receive.begin) * components);
+    list.push_back(combine ? core::comm::Neighbor<T>{rank, ghosts, packed}
+                           : core::comm::Neighbor<T>{rank, packed, ghosts});
+  }
+  messages.emplace(communication.start_exchange(list));
+  if (values.node != nullptr) {
+    copy = values.node->start_copy(values.memory, [this] { take_values(); });
+  }
+  *is_exchanging = true;
+}
+
+template <core::RealNumber T, core::Communication C> void GhostExchange<T, C>::Work::finish() {
+  if (copy != nullptr) {
+    copy->wait(); // calls take_values
+  } else {
+    take_values();
+  }
+  wait_for_messages();
+  if (combine) {
+    // Only now, as other ranks on this node have read them until here. The new values change
+    // nothing when they are combined again.
+    std::fill(at(pattern->owned), at(pattern->owned + pattern->ghost),
+              core::neutral_value<T>(*combine));
+  }
+  *is_exchanging = false;
+  is_exchanging.reset();
+}
+
+template <core::RealNumber T, core::Communication C>
+void GhostExchange<T, C>::Work::take_values() {
+  if (combine) {
+    const core::Combine how = *combine;
+    wait_for_messages(); // as all ranks are combined in order, those on other nodes among them
+    combine_received(how);
+  } else {
+    copy_from_node(); // the messages go directly to the ghost entries
+  }
+}
+
+template <core::RealNumber T, core::Communication C>
+void GhostExchange<T, C>::Work::copy_from_node() {
+  for (std::size_t i = 0; i < pattern->neighbors.size(); ++i) {
+    const detail::NeighborOnNode& other = pattern->on_node[i];
+    T* next = at(pattern->neighbors[i].receive.begin);
+    for (const core::LocalIndex entry : other.sources) {
+      next = std::copy_n(at(other.place, entry), components, next);
+    }
+  }
+}
+
+template <core::RealNumber T, core::Communication C>
+void GhostExchange<T, C>::Work::combine_received(core::Combine how) {
+  const bool add = how == core::Combine::add;
+  const T* in_buffer = buffer.data();
+  for (std::size_t i = 0; i < pattern->neighbors.size(); ++i) {
+    const detail::NeighborOnNode& neighbor = pattern->on_node[i];
+    const bool is_on_node = neighbor.place >= 0;
+    const T* next = is_on_node ? at(neighbor.place, neighbor.first_ghost) : in_buffer;
+    for (const core::LocalIndex entry : pattern->neighbors[i].send) {
+      for (std::size_t c = 0; c < components; ++c) {
+        T& value = at(entry)[c];
+        const T other = *next++;
+        if (add) {
+          value += other;
+        } else if (other > value || std::isnan(other)) { // std::max could lose a NaN
+          value = other;
         }
       }
     }
-    std::fill(at(pattern_->owned), at(pattern_->owned + pattern_->ghost),
-              core::neutral_value<T>(combine));
+    if (!is_on_node) in_buffer = next;
   }
-
-  std::shared_ptr<const detail::GhostPattern> pattern_; ///< What is exchanged with whom.
-  T* values_;                                           ///< The values of the vector.
-  std::size_t components_;                              ///< How many values each entry has.
-  std::optional<core::Combine> combine_;                ///< Nothing if ghost values are replaced.
-  std::vector<T> buffer_;                               ///< Owned values, sent or received.
-  std::optional<Pending> pending_;                      ///< Empty once the exchange is done.
-  std::shared_ptr<bool> is_exchanging_;                 ///< Shared with the vector.
-};
+}
 
 } // namespace ansatz::linalg

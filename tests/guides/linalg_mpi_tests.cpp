@@ -131,6 +131,23 @@ const suite<"linalg guide with several ranks"> linalg_mpi_guide_suite = [] {
         expect(that % before_first == (rank + size - 1) % size);
       };
 
+  tag("fn:ansatz::core::Sharing") / "ranks on one computer copy from shared memory"_test = [] {
+    const core::Context context{core::backend::Serial(), core::comm::Mpi()};
+    core::MemoryRegistry registry(context);
+    const int rank = context.communication().rank();
+    const int size = context.communication().size();
+    //! [sharing]
+    const linalg::Layout layout(
+        registry.create_layout({.owned = 100, .ghost = 1}, {.sharing = core::Sharing::shared_copy}),
+        neighbors_in_a_row(context.communication(), 100));
+    //! [sharing]
+    auto u = layout.create_vector<double>(core::Lifetime::persistent);
+    registry.allocate();
+    for (double& value : u.owned_values()) value = rank;
+    u.refresh_ghosts();
+    expect(that % u.values()[100] == (rank + size - 1) % size);
+  };
+
   tag("fn:ansatz::core::run_pass") / "flow crosses the borders between ranks"_test = [] {
     const core::Context context{core::backend::Serial(), core::comm::Mpi()};
     core::MemoryRegistry registry(context);

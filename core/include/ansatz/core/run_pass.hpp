@@ -399,7 +399,7 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
   const auto gathers =
       std::apply([](const auto&... read) { return std::tuple(read.loop()...); }, reads);
   std::apply(
-      [&](const auto&... gather) {
+      [&]([[maybe_unused]] const auto&... gather) {
         assert((!detail::overlap(gather.values, scatter.values) && ...) &&
                "a pass writes a field that it reads");
       },

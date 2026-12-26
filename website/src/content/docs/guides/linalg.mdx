@@ -167,6 +167,24 @@ ghost entries, `r.combine_ghosts(core::Combine::add)` adds them to the values of
 Both have a form that does not wait, so that you can work while the messages travel. See
 `start_refresh_ghosts` of `ansatz::linalg::Vector`.
 
+### Ranks on the same computer
+
+By default, ranks on the same computer send messages to each other, like all others. They can also
+copy ghost values directly from each other's memory. This is a setting of the layout:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="sharing" />
+
+The results are the same, bit by bit, and nothing else in the program changes. Which is faster
+depends on the computer, so try both. Vectors are then in shared memory:
+
+- There is less of it: on Linux, half of the memory by default, and often only 64 MiB in a
+  container. `allocate()` checks this. In Docker, `--shm-size` sets it.
+- Creating and destroying a vector are steps that all ranks take together, in the same order.
+- Start the run with each rank bound to a core, as with `mpirun --bind-to core`. Memory is placed near
+  the core that writes to it first. A warning appears if ranks may run on the same cores.
+- If the program calls MPI itself, finish the exchanges from `start_refresh_ghosts` and
+  `start_combine_ghosts` with `wait()` before a call that waits for other ranks.
+
 ## Passes over cells
 
 `ansatz::core::run_pass` does both by itself. It refreshes the ghost values of the vectors that it
