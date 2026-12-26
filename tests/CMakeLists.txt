@@ -199,6 +199,7 @@ ansatz_test(simd_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(sum_over_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(vector_operators_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(vector_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(with_derivative_edge_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(with_derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 
 # result_compile_test(<name> [<macro> <regex>]) compiles compile_failures/result.cpp as a
