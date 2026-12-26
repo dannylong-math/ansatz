@@ -12,6 +12,7 @@
 #include <ansatz/linalg/small_vector.hpp>
 
 #include <cstddef>
+#include <limits>
 #include <type_traits>
 
 namespace ansatz::eos {
@@ -73,6 +74,43 @@ public:
     return ideal_.molar_masses();
   }
 
+  /// Whether the fluid can be in a state.
+  ///
+  /// It cannot if the temperature is not positive, if a concentration is negative, if all of them
+  /// are 0, or if a number is infinite or NaN. Each part of the energy can reject more, such as
+  /// molecules that are packed too densely.
+  ///
+  /// `evaluate` does not check this. A kernel that may meet such a state does it once, before:
+  ///
+  /// ```cpp
+  /// if (!core::all_of(gas.is_valid(rho, T))) return core::EvaluationError::invalid_state;
+  /// ```
+  ///
+  /// A valid state need not be stable: a real fluid might split into liquid and gas there.
+  ///
+  /// @tparam Real Type of the numbers.
+  /// @param rho Molar concentration of each species [mol/m^3].
+  /// @param T Temperature [K].
+  /// @return The answer: a `bool`, or for `Simd` a `SimdMask` with one for each lane.
+  template <core::Number Real>
+  [[nodiscard]] ANSATZ_FUNCTION auto
+  is_valid(const linalg::SmallVector<Real, component_count>& rho,
+           const std::type_identity_t<Real>& T) const {
+    const Real infinity = Real(std::numeric_limits<float>::infinity());
+    auto valid = T > 0 && T < infinity; // false for NaN
+    Real concentration = 0;
+    for (std::size_t i = 0; i < component_count; ++i) {
+      valid = valid && rho[i] >= 0;
+      concentration += rho[i];
+    }
+    valid = valid && concentration > 0 && concentration < infinity;
+    if constexpr (detail::HasValidStates<Ideal, Real>) valid = valid && ideal_.is_valid(rho, T);
+    if constexpr (detail::HasValidStates<Residual, Real>) {
+      valid = valid && residual_.is_valid(rho, T);
+    }
+    return valid;
+  }
+
   /// The wanted properties at one point.
   ///
   /// Ask for all that are needed there in one call, as they share their work. Only the derivatives
@@ -87,8 +125,8 @@ public:
   ///
   /// With `Simd`, each lane is a point of its own.
   ///
-  /// The state is not checked: an impossible one, such as a negative temperature, can give NaN or
-  /// meaningless numbers. So can the heat capacity at constant pressure and the speed of sound
+  /// The state is not checked, see `is_valid`: an impossible one can give NaN or meaningless
+  /// numbers. So can the heat capacity at constant pressure and the speed of sound
   /// where a real fluid would split into liquid and gas.
   ///
   /// `ansatz::core::jvp` and `ansatz::core::gradient` can differentiate the properties once more, as
