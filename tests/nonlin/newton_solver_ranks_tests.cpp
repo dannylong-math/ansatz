@@ -150,9 +150,11 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
     expect(is_same(statistics.residual_max));
     expect(is_same(statistics.residual_norm));
     expect(is_same(statistics.step_norm));
+    expect(is_same(statistics.relative_step));
+    expect(approx(statistics.relative_step, alone.solver.last_statistics().relative_step, 1e-12));
   };
 
-  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "sends three messages for each step"_test = [] {
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "sends four messages for each step"_test = [] {
     Problem<Recording> problem;
     const auto& log = *problem.context.communication().log;
     const std::size_t before = log.reductions.size();
@@ -162,7 +164,7 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
     const int of_gmres = 2 * statistics.linear_iterations + 2 * statistics.step;
     const int of_guess = 2;
     expect(that % (log.reductions.size() - before) ==
-           static_cast<std::size_t>(3 * statistics.step + of_guess + of_gmres));
+           static_cast<std::size_t>(4 * statistics.step + of_guess + of_gmres));
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a failure on one rank ends the solve on all"_test =

@@ -155,6 +155,10 @@ struct NonlinearSolveStatistics {
   double residual_max = std::numeric_limits<double>::quiet_NaN();
   double residual_norm = std::numeric_limits<double>::quiet_NaN(); ///< 2-norm of the residual.
   double step_norm = 0;         ///< 2-norm of the last step, or 0 before the first one.
+  /// Largest entry of the last step relative to the unknown \f$u_i\f$ after it: that of
+  /// \f$\lvert \Delta u_i \rvert / (1 / d_i + \lvert u_i \rvert)\f$, where \f$d_i\f$ is the scale of the
+  /// unknown. 0 before the first step.
+  double relative_step = 0;
 };
 
 } // namespace ansatz::nonlin
