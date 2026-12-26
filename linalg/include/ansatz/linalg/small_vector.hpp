@@ -227,4 +227,22 @@ private:
 template <core::Number T, std::same_as<T>... More>
 SmallVector(T, More...) -> SmallVector<T, 1 + sizeof...(More)>;
 
+/// Chooses between two vectors in each lane, where a kernel for plain numbers would branch.
+///
+/// @tparam T Type of the numbers: `float`, `double` or a `Simd` of them.
+/// @tparam N Number of values.
+/// @param mask Which vector to take: a `bool`, or a `ansatz::core::SimdMask` with one answer for
+///   each lane.
+/// @param if_true Vector for the lanes where `mask` is true.
+/// @param if_false Vector for the other lanes.
+/// @return The chosen values.
+template <core::Number T, std::size_t N>
+[[nodiscard]] ANSATZ_FUNCTION SmallVector<T, N>
+select(const decltype(T() == T())& mask, const SmallVector<T, N>& if_true,
+       const SmallVector<T, N>& if_false) {
+  SmallVector<T, N> chosen;
+  for (std::size_t i = 0; i < N; ++i) chosen[i] = core::select(mask, if_true[i], if_false[i]);
+  return chosen;
+}
+
 } // namespace ansatz::linalg

@@ -145,6 +145,20 @@ const suite<"small vector"> small_vector_suite = [] {
     }
   };
 
+  tag("fn:ansatz::linalg::select") / "chooses a vector in each lane"_test = []<class T>() {
+    const SmallVector<T, 2> x{1, 2};
+    const SmallVector<T, 2> unused{T(static_cast<float>(nan)), 4};
+    T number = 0;
+    for (int l = 0; l < lanes<T>; ++l) { small_support::set_lane(number, l, l); }
+    const auto chosen = select(number < 1, x, unused);  // x in lane 0 only
+    static_assert(std::same_as<decltype(chosen), const SmallVector<T, 2>>);
+    for (int l = 0; l < lanes<T>; ++l) {
+      expect(that % (lane(chosen[0], l) == 1) == (l == 0)) << "lane=" << l;
+      expect(that % lane(chosen[1], l) == (l == 0 ? 2 : 4)) << "lane=" << l;
+    }
+    expect(core::all_of(select(number < 0, unused, x)[0] == 1));
+  } | all_types{};
+
   tag("fn:ansatz::linalg::SmallVector") / "reports an index that is too large"_test = [] {
     expect_asserts("i < N", [] {
       const SmallVector x{1.0, 2.0};
