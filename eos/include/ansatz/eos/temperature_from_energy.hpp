@@ -5,6 +5,7 @@
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/simd.hpp>
+#include <ansatz/core/with_derivative.hpp>
 #include <ansatz/eos/concepts.hpp>
 #include <ansatz/eos/equation_of_state.hpp>
 #include <ansatz/eos/properties.hpp>
@@ -12,6 +13,7 @@
 #include <ansatz/nonlin/bracketed.hpp>
 #include <ansatz/nonlin/point_solve.hpp>
 
+#include <cstddef>
 #include <limits>
 #include <type_traits>
 
@@ -27,6 +29,53 @@ struct TemperatureRange {
   double upper = std::numeric_limits<double>::quiet_NaN(); ///< Highest temperature [K].
 };
 
+namespace detail {
+
+// The temperature as a function of the concentrations and the energy, which are in one vector as
+// it states its derivative by all of them. Everything else is a constant for derivatives.
+template <class Fluid, core::Number Real> struct TemperatureFromEnergy {
+  static constexpr std::size_t N = Fluid::component_count;
+  using Concentrations = linalg::SmallVector<Real, N>;
+  using Point = linalg::SmallVector<Real, N + 1>;
+
+  const Fluid* fluid;
+  TemperatureRange range;
+  Real guess;
+  nonlin::PointSolveError* error; // a function that Enzyme differentiates returns only numbers
+
+  Real operator()(const Point& x) const {
+    const Concentrations rho = concentrations(x);
+    const auto excess = [&](const Real& T) {
+      const auto found = fluid->evaluate(prop::internal_energy + prop::heat_capacity_v, rho, T);
+      return core::ValueAndDerivative<Real>{found.internal_energy() - x[N],
+                                            found.heat_capacity_v()};
+    };
+    Real T = guess;
+    *error = nonlin::solve_increasing(excess, Real(range.lower), Real(range.upper), T);
+    return T;
+  }
+
+  // dT = (de - sum of dU/drho_i drho_i) / c_v, where dU/drho_i is at constant temperature.
+  Real derivative(const Point& x, const Point& dx, const Real& T) const {
+    const Concentrations rho = concentrations(x);
+    const auto energy = [&](const Concentrations& at) {
+      return fluid->evaluate(prop::internal_energy, at, T).internal_energy();
+    };
+    // TODO(benchmarks): both derivatives of the energy could come from one pass over the model.
+    const Real by_rho = core::jvp(energy, rho, concentrations(dx)).derivative;
+    return (dx[N] - by_rho) / fluid->evaluate(prop::heat_capacity_v, rho, T).heat_capacity_v();
+  }
+
+private:
+  static Concentrations concentrations(const Point& x) {
+    Concentrations rho;
+    for (std::size_t i = 0; i < N; ++i) rho[i] = x[i];
+    return rho;
+  }
+};
+
+} // namespace detail
+
 /// Finds the temperature at which a fluid has a given internal energy.
 ///
 /// ```cpp
@@ -39,7 +88,19 @@ struct TemperatureRange {
 /// It works for every equation of state with a positive heat capacity, and for any guess. A good
 /// guess makes it faster, such as the temperature that the point had before.
 ///
-/// Do not differentiate a kernel through this function yet: that would follow the iterations.
+/// Its derivatives do not follow the iterations. They come from
+///
+/// \f[ dT = \frac{de - \sum_i (\partial U / \partial \rho_i)_T \, d\rho_i}{c_v} \f]
+///
+/// where \f$e\f$ is the energy, \f$U\f$ that of the fluid as a function of concentrations and
+/// temperature, and \f$c_v\f$ its heat capacity per volume. So `ansatz::core::jvp` and
+/// `ansatz::core::gradient` can differentiate a kernel that contains the solve, by the energy and
+/// the concentrations. The guess counts as a constant. If the solve fails, so that `T` is still the
+/// guess, the derivatives mean nothing.
+///
+/// Second derivatives of the temperature do not compile. Where a kernel needs a derivative of the
+/// temperature, such as its gradient for a heat flux, write out the formula above in the kernel.
+/// That can be differentiated once more.
 ///
 /// With `Simd`, each lane is a point of its own. If one lane fails, the solve fails.
 ///
@@ -65,12 +126,13 @@ temperature_from_energy(const EquationOfState<Ideal, Residual>& fluid,
                         const linalg::SmallVector<Real, Ideal::component_count>& rho,
                         const std::type_identity_t<Real>& energy, const TemperatureRange& range,
                         Real& T) {
-  const auto excess = [&](const Real& at) {
-    const auto found = fluid.evaluate(prop::internal_energy + prop::heat_capacity_v, rho, at);
-    return core::ValueAndDerivative<Real>{found.internal_energy() - energy,
-                                          found.heat_capacity_v()};
-  };
-  return nonlin::solve_increasing(excess, Real(range.lower), Real(range.upper), T);
+  using Solve = detail::TemperatureFromEnergy<EquationOfState<Ideal, Residual>, Real>;
+  typename Solve::Point x;
+  for (std::size_t i = 0; i < Ideal::component_count; ++i) x[i] = rho[i];
+  x[Ideal::component_count] = energy;
+  auto error = nonlin::PointSolveError::none;
+  T = core::WithDerivative{Solve{&fluid, range, T, &error}}(x);
+  return error;
 }
 
 } // namespace ansatz::eos
