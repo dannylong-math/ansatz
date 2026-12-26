@@ -81,3 +81,14 @@ one direction, and gives the value as well:
 The same code works with `ansatz::core::Simd` as `Real`, where each lane is a point of its own.
 Programs that take derivatives link to the CMake target <code>ansatz::derivatives</code> or
 <code>ansatz::ansatz</code>, and need a build with `-O1` or higher, but not `-Os`.
+
+## Schedules
+
+A schedule decides when something is due, such as output. It is asked after each step, and sees
+the statistics of the loop:
+
+<CppSnippet file="guides/core_tests.cpp" tag="schedule" />
+
+`run(100, EverySteps(10))` records every tenth residual. `ansatz::core::EverySteps` works with all
+statistics that have a member `step`, and `ansatz::core::Always` with any. For other rules, write
+a class with a function `is_due`, see `ansatz::core::Schedule`.
