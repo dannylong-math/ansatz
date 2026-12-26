@@ -28,6 +28,26 @@ void out_of_memory_on_rank_1(const core::comm::Mpi& communication) {
   communication.sum(numbers);
 }
 
+// The end of the copy waits for the other ranks, which wait for rank 1 in the sum.
+void out_of_memory_during_a_copy(const core::comm::Mpi& communication) {
+  const auto node = communication.node_ranks();
+  const auto copy = node->start_copy(node->allocate(1), [] {});
+  out_of_memory_on_rank_1(communication);
+}
+
+// The sum makes the copies. The one in the middle fails, and the others end after it.
+void out_of_memory_in_a_copy(const core::comm::Mpi& communication) {
+  const auto node = communication.node_ranks();
+  const auto memory = node->allocate(1);
+  const auto first = node->start_copy(memory, [] {});
+  const auto fails = node->start_copy(memory, [&communication] {
+    if (communication.rank() == 1) core::fatal("out of memory");
+  });
+  const auto last = node->start_copy(memory, [] {});
+  std::array numbers{1.0};
+  communication.sum(numbers);
+}
+
 // Every rank expects two numbers from rank 1, which sends "count" to rank 0 and none to the others.
 void exchange_with_rank_0(const core::comm::Mpi& communication, std::size_t count) {
   std::array<double, 3> sent{};
@@ -73,9 +93,11 @@ int main(int argc, char** argv) {
   const MpiContext context{core::backend::Serial(), core::comm::Mpi()};
   if (problem == "single_last") own.emplace();
   const auto& communication = context.communication();
-  if (problem == "caught_in_context") {
+  if (problem.starts_with("caught_")) {
     // Without end_run(), the end of the context would wait for the other ranks.
     try {
+      if (problem == "caught_during_a_copy") { out_of_memory_during_a_copy(communication); }
+      if (problem == "caught_in_a_copy") { out_of_memory_in_a_copy(communication); }
       out_of_memory_on_rank_1(communication);
     } catch (const core::FatalError& error) {
       std::fprintf(stderr, "caught: %s\n", error.what());
