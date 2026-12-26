@@ -25,6 +25,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -68,6 +69,11 @@ class MemoryRegistry;
 ///
 /// It gets its layout in its constructor, and creates its arrays in `create_storage(registry)`,
 /// which `MemoryRegistry::connect` calls once it is configured.
+///
+/// It can also have a public function `after_resize()`, which is called whenever a layout has
+/// changed its size, for example to mark a preconditioner as out of date. An object with this
+/// function must stay at its place in memory until `MemoryRegistry::disconnect` or the last
+/// change of a size.
 ///
 /// @tparam Client Type of the object.
 /// @tparam Registry Type of the `MemoryRegistry`.
@@ -524,9 +530,36 @@ public:
   /// @pre The object was not connected before. Connect each object once.
   template <MemoryClient<MemoryRegistry> Client>
   void connect(Client& client, std::string name = std::string(detail::type_name<Client>())) {
-    clients_.push_back(std::move(name));
-    const ClientScope scope(*this, clients_.size() - 1);
-    client.create_storage(*this);
+    const std::size_t index = clients_.size();
+    clients_.push_back({.name = std::move(name)});
+    {
+      const ClientScope scope(*this, index);
+      client.create_storage(*this);
+    }
+    clients_[index].object = &client;
+    clients_[index].type = detail::type_name<Client>();
+    if constexpr (requires { client.after_resize(); }) {
+      clients_[index].after_resize = [&client] { client.after_resize(); };
+    }
+  }
+
+  /// Stops calling `after_resize()` of an object, which can then be moved or end.
+  ///
+  /// Its arrays stay registered as long as they exist, and are still listed under its name. Once
+  /// there are none, the report leaves it out. Objects that the client connected itself have to be
+  /// disconnected on their own. Does nothing if the object is not connected.
+  ///
+  /// @param client The object.
+  template <MemoryClient<MemoryRegistry> Client>
+  void disconnect(const Client& client) noexcept {
+    for (ConnectedClient& connected : clients_) {
+      // An object and its first member have the same address, but not the same type.
+      if (connected.object == &client && connected.type == detail::type_name<Client>()) {
+        connected.object = nullptr;
+        connected.after_resize = nullptr;
+        connected.is_connected = false;
+      }
+    }
   }
 
   /// Allocates all arrays created so far with their room to grow, and sets them to 0.
@@ -574,6 +607,14 @@ public:
   ///
   /// Before `allocate()`, only the size changes, as there are no values to convert.
   ///
+  /// At the end, `after_resize()` of each client that has it is called, in the order in which they
+  /// were connected, whatever layouts they use. A client may resize a layout of its own there,
+  /// such as that of a coarser level. This does not call the functions again. It may also create
+  /// arrays and connect other clients, which are not told, as they have the new size already.
+  ///
+  /// `after_resize()` is also called before `allocate()`, when arrays have no memory yet. If one
+  /// throws, the clients after it are not told.
+  ///
   /// All ranks call this together.
   ///
   /// @param layout The layout. All its copies get the new size.
@@ -615,6 +656,7 @@ public:
     }
     state.shape = shape;
     if (is_allocated_) allocate_missing();
+    notify_clients();
   }
 
   /// What the arrays that exist now need, whether they are allocated or not.
@@ -624,7 +666,9 @@ public:
   // TODO: add the totals of all ranks, once the communication has sums.
   [[nodiscard]] MemoryReport report() const {
     MemoryReport report;
-    for (const std::string& name : clients_) report.clients.push_back({.client = name});
+    for (const ConnectedClient& client : clients_) {
+      report.clients.push_back({.client = client.name});
+    }
     for (const Record* record : records_) {
       ClientMemory& client = report.clients[record->client()];
       ++client.arrays;
@@ -632,7 +676,10 @@ public:
           record->bytes();
     }
     for (const LayoutState* layout : layouts()) report.spare += layout->spare_bytes();
-    if (report.clients.front().arrays == 0) report.clients.erase(report.clients.begin());
+    for (std::size_t i = clients_.size(); i-- > 0;) {
+      if (clients_[i].is_connected || report.clients[i].arrays > 0) continue;
+      report.clients.erase(report.clients.begin() + static_cast<std::ptrdiff_t>(i));
+    }
     return report;
   }
 
@@ -645,6 +692,15 @@ private:
 
   friend Record;
   friend class Layout<B, C>;
+
+  /// An object that was connected.
+  struct ConnectedClient {
+    std::string name;                     ///< Its name in the report.
+    const void* object = nullptr;         ///< Its address, to find it again.
+    std::string_view type{};              ///< The name of its type.
+    std::function<void()> after_resize{}; ///< Calls its `after_resize()`. Empty if it has none.
+    bool is_connected = true;             ///< Whether the report lists it without arrays, too.
+  };
 
   /// Makes new arrays belong to a client, and at its end to the one before.
   class ClientScope {
@@ -666,18 +722,18 @@ private:
     std::size_t previous_;     ///< The client before.
   };
 
-  /// Marks that a transfer may be running, until its end.
-  class TransferScope {
+  /// Sets a mark, and removes it at its end, also if that is an exception.
+  class MarkScope {
   public:
     /// Sets the mark.
     ///
     /// @param mark The mark.
-    explicit TransferScope(bool& mark) noexcept : mark_(mark) { mark_ = true; }
-    TransferScope(const TransferScope&) = delete;
-    TransferScope& operator=(const TransferScope&) = delete;
+    explicit MarkScope(bool& mark) noexcept : mark_(mark) { mark_ = true; }
+    MarkScope(const MarkScope&) = delete;
+    MarkScope& operator=(const MarkScope&) = delete;
 
     /// Removes the mark.
-    ~TransferScope() { mark_ = false; }
+    ~MarkScope() { mark_ = false; }
 
   private:
     bool& mark_; ///< The mark.
@@ -716,8 +772,8 @@ private:
   /// @param convert Called with the record of each array, whose type tells that of the numbers.
   template <class Convert>
   void for_each_persistent(LayoutState& layout, const Convert& convert) {
-    const TransferScope scope(is_transferring_);
-    const TransferScope layout_scope(layout.is_transferring);
+    const MarkScope scope(is_transferring_);
+    const MarkScope layout_scope(layout.is_transferring);
     for (Record* record : records_) {
       if (!is_over(layout, *record) || record->lifetime() != Lifetime::persistent) continue;
       if (!record->is_allocated()) continue;
@@ -753,6 +809,20 @@ private:
     for_each_persistent(layout, [&](auto& record) {
       record.convert_into_new(context_->backend(), shape, capacity, transfer);
     });
+  }
+
+  /// Tells the clients that a layout has another size, unless they are being told already.
+  void notify_clients() {
+    if (is_notifying_) return;
+    const MarkScope scope(is_notifying_);
+    // By index and with a copy, as a client may connect or disconnect others. New ones have
+    // the new size already.
+    const std::size_t count = clients_.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::function<void()> after_resize = clients_[i].after_resize;
+      const ClientScope owner(*this, i); // for the arrays that it creates
+      if (after_resize) after_resize();
+    }
   }
 
   /// Allocates everything that has no memory yet.
@@ -820,12 +890,14 @@ private:
     }
   }
 
-  const Context<B, C>* context_;                    ///< Provides the memory.
-  std::vector<Record*> records_;                    ///< All arrays, in the order of creation.
-  std::vector<std::string> clients_{"(no client)"}; ///< Names, in the order of connecting.
-  std::size_t current_client_ = 0;                  ///< Owner of new arrays, as in `clients_`.
-  bool is_allocated_ = false;                       ///< Whether `allocate()` was called.
-  bool is_transferring_ = false;                    ///< Whether a transfer may be running.
+  const Context<B, C>* context_; ///< Provides the memory.
+  std::vector<Record*> records_; ///< All arrays, in the order of creation.
+  /// In the order of connecting. The first stands for arrays that no client created.
+  std::vector<ConnectedClient> clients_{{.name = "(no client)", .is_connected = false}};
+  std::size_t current_client_ = 0; ///< Owner of new arrays, as in `clients_`.
+  bool is_allocated_ = false;      ///< Whether `allocate()` was called.
+  bool is_transferring_ = false;   ///< Whether a transfer may be running.
+  bool is_notifying_ = false;      ///< Whether clients are being told about a change of size.
 };
 
 } // namespace ansatz::core

@@ -47,6 +47,25 @@ when the object is connected:
 
 Create the registry before everything that uses it, so that it ends last.
 
+## Changing the size during a run
+
+When the mesh changes, so does the number of unknowns. `resize` gives a layout its new size, and
+applies one *transfer* to every persistent vector over it, also to those inside of solvers:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="resize" />
+
+- The transfer gets the values that this rank owns. The new ones are 0 before. Exchange the ghost
+  values afterwards.
+- The transfer must not use other vectors over the same layout, not even as work space, as their
+  memory changes at the same time.
+- Scratch vectors lose their contents.
+- As long as the vectors have room to grow, nothing is allocated. Otherwise they get new memory,
+  one after the other. In both cases, spans from `values()` that were taken before are no longer
+  valid.
+- An object with a public function `after_resize()` is told when it is all done, for example to
+  mark a preconditioner as out of date. It must not move while it is connected. If it ends before
+  the last `resize`, disconnect it first with `registry.disconnect(object)`.
+
 ## Algebra
 
 Sums of vectors are written as in mathematics. Each statement is one loop, however many terms it
