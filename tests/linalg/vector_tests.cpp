@@ -108,7 +108,7 @@ const suite<"vector"> vector_suite = [] {
   };
 
   tag("fn:ansatz::linalg::Vector::operator=") / "another layout is caught"_test = [] {
-    expect_asserts("another layout", [] {
+    expect_asserts("different layouts", [] {
       const core::Context context;
       core::MemoryRegistry registry(context);
       const linalg::Layout layout(registry.create_layout({.owned = 2}));
