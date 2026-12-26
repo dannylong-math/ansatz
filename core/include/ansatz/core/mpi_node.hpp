@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -98,15 +99,32 @@ private:
 // copy before or after it has made this one.
 //
 // Ranks may wait in different orders, also one of them for a copy and another one in a sum. For
-// that, make_started_copies() comes before everything that waits for other ranks. Why they never
-// wait in a circle: all ranks start copies, sums, messages and so on in one common order. Suppose
-// that all are stuck, and look at the rank that is behind in that order. All others have started
-// what it has, so it can only wait for the second barrier of a copy that another rank has not made.
-// That rank is not stuck in anything else that waits, as it would have made the copy before. Nor is
-// it stuck while it makes this copy or an earlier one, as all ranks have started those. So it waits
-// for the second barrier of an earlier copy. The same holds for that one, and so on, but there is a
-// first copy. The groups of ranks that share memory do not matter for this, as each process has one
-// list of copies for all of its groups.
+// that, make_started_copies() comes before everything that waits for other ranks. It cannot end
+// reads without a copy (MpiSharedRead), as only the loop that reads knows its end. These have a rule
+// instead: a rank starts a group of reads, maybe with copies and messages, waits for those, reads,
+// and ends all reads of the group before it starts or waits for anything else. Only one thing is
+// allowed in between: to wait for the end of reads of earlier groups, before a value changes or is
+// read again. Builds with assertions also compare the steps of the ranks at the start of each read,
+// which counts as a message of the group.
+// TODO: report a sum that breaks the rule, which now lets ranks wait forever.
+//
+// Why ranks never wait in a circle: all start copies, reads, sums, messages and so on in one common
+// order. Suppose that all are stuck, and let R be a rank that is behind in that order, so that all
+// others have started what R has.
+//
+// 1. All ranks have made all copies that R has started. Otherwise, take the first copy that some
+//    rank Q has not made. Q is not stuck in anything else that waits, as it would have made the copy
+//    before. Nor is it stuck while it makes this copy or an earlier one, as all have started those.
+//    Nor does it wait for the second barrier of an earlier copy, as all have made that one.
+// 2. So R can only wait for the end of a read, which another rank S has not ended. If R had started
+//    something after the group of this read, S would have as well, and by the rule would have ended
+//    the read. So R has started just the whole group, and S is still in it. S waits for first
+//    barriers, messages and copies of this group, which all ranks have started, and by 1 have made
+//    the copies. Or it waits for the end of a read of an earlier group. But all ranks have started
+//    this group, and so have ended the earlier ones. So S is not stuck.
+//
+// The groups of ranks that share memory do not matter for this, as each process has one list of
+// copies for all of its groups.
 class MpiSharedCopy final : public SharedCopy {
 public:
   MpiSharedCopy(MPI_Comm started, MPI_Comm copied, std::shared_ptr<const MpiSharedMemory> memory,
@@ -176,6 +194,82 @@ private:
 
 inline void make_started_copies() { MpiSharedCopy::make_all(); }
 
+// Reads values of other ranks where they are. It has the two barriers of MpiSharedCopy, and the
+// same order: write, sync, first barrier, sync, read, sync, second barrier, sync, write. But the
+// second barrier starts in end(), which returns at once. Only wait_for_readers() waits for it, which
+// a rank calls before it writes again. So no rank waits because another one reads for longer, unless
+// it has to write.
+//
+// The second barriers have a communicator of their own, so that their order does not depend on when
+// this rank makes its copies. They start in the order in which the reads were started, whichever ends
+// first. MpiSharedCopy explains why ranks never wait in a circle.
+class MpiSharedRead final : public SharedRead {
+public:
+  MpiSharedRead(MPI_Comm started, MPI_Comm ended, std::shared_ptr<const MpiSharedMemory> memory)
+      : memory_(std::move(memory)), ended_(ended) {
+    going_on().push_back(this);
+    memory_->sync();
+    MPI_Ibarrier(started, &request_);
+  }
+  MpiSharedRead(const MpiSharedRead&) = delete;
+  MpiSharedRead& operator=(const MpiSharedRead&) = delete;
+
+  ~MpiSharedRead() override {
+    MpiSharedRead::end();
+    // If an exception ends its use on this rank, the others may still wait for it in the same group
+    // of reads, and never end them.
+    if (std::uncaught_exceptions() == 0) MpiSharedRead::wait_for_readers();
+  }
+
+  void wait() override {
+    if (can_read_) return;
+    make_started_copies();
+    MPI_Wait(&request_, MPI_STATUS_IGNORE);
+    memory_->sync();
+    can_read_ = true;
+  }
+
+  void end() override {
+    if (has_ended_) return;
+    wait(); // as a request of MPI has to be completed
+    has_ended_ = true;
+    std::deque<MpiSharedRead*>& reads = going_on();
+    for (; !reads.empty() && reads.front()->has_ended_; reads.pop_front()) {
+      reads.front()->tell_others();
+    }
+  }
+
+  void wait_for_readers() override {
+    if (is_done_) return;
+    assert(has_told_others_ && "this rank waits for the end of reads that it has not ended itself");
+    make_started_copies();
+    MPI_Wait(&request_, MPI_STATUS_IGNORE);
+    memory_->sync();
+    is_done_ = true;
+  }
+
+private:
+  // Those of this process whose second barrier has not started, in the order of their start.
+  [[nodiscard]] static std::deque<MpiSharedRead*>& going_on() {
+    static std::deque<MpiSharedRead*> reads;
+    return reads;
+  }
+
+  void tell_others() {
+    memory_->sync();
+    MPI_Ibarrier(ended_, &request_);
+    has_told_others_ = true;
+  }
+
+  std::shared_ptr<const MpiSharedMemory> memory_;
+  MPI_Comm ended_;
+  MPI_Request request_ = MPI_REQUEST_NULL; // the first barrier, and then the second
+  bool can_read_ = false;
+  bool has_ended_ = false;
+  bool has_told_others_ = false;
+  bool is_done_ = false;
+};
+
 class MpiNodeRanks final : public NodeRanks {
 public:
   // `ranks` are those that share memory, in the order of `run`. Takes over that communicator.
@@ -183,7 +277,8 @@ public:
   MpiNodeRanks(MPI_Comm run, MPI_Comm ranks, std::shared_ptr<const void> keep_alive = nullptr)
       : keep_alive_(std::move(keep_alive)), ranks_(ranks) {
     MPI_Comm_dup(ranks_, &copied_);
-    for (MPI_Comm communicator : {ranks_, copied_}) {
+    MPI_Comm_dup(ranks_, &ended_);
+    for (MPI_Comm communicator : {ranks_, copied_, ended_}) {
       MPI_Comm_set_errhandler(communicator, MPI_ERRORS_ARE_FATAL);
     }
     MPI_Comm_rank(ranks_, &rank_);
@@ -200,6 +295,7 @@ public:
   ~MpiNodeRanks() override {
     if (std::uncaught_exceptions() > 0) return; // as in MpiSession
     make_started_copies();
+    MPI_Comm_free(&ended_);
     MPI_Comm_free(&copied_);
     MPI_Comm_free(&ranks_);
   }
@@ -235,10 +331,17 @@ public:
         std::move(copy));
   }
 
+  [[nodiscard]] std::unique_ptr<SharedRead>
+  start_read(std::shared_ptr<const SharedMemory> memory) const override {
+    return std::make_unique<MpiSharedRead>(
+        ranks_, ended_, std::static_pointer_cast<const MpiSharedMemory>(std::move(memory)));
+  }
+
 private:
   std::shared_ptr<const void> keep_alive_;
-  MPI_Comm ranks_;                   // its barriers mean that a copy was started
-  MPI_Comm copied_ = MPI_COMM_NULL;  // and these that it was made
+  MPI_Comm ranks_;                   // its barriers mean that a copy or a read was started
+  MPI_Comm copied_ = MPI_COMM_NULL;  // these that a copy was made
+  MPI_Comm ended_ = MPI_COMM_NULL;   // and these that a read has ended
   int rank_ = 0;
   std::vector<int> ranks_of_run_; // the number in the run of each rank, in increasing order
 };

@@ -46,9 +46,31 @@ public:
   virtual void wait() = 0;
 };
 
+// Something that each rank of a node reads in the memory of others, without a copy. The start says
+// that this rank has written. Its end calls end(), and waits for the others.
+class SharedRead {
+public:
+  SharedRead() = default;
+  SharedRead(const SharedRead&) = delete;
+  SharedRead& operator=(const SharedRead&) = delete;
+  virtual ~SharedRead() = default;
+
+  // Returns once the others have written, so that this rank can read. Does nothing when called
+  // again.
+  virtual void wait() = 0;
+
+  // Says that this rank reads no more. Does not wait for the others to say so. Does nothing when
+  // called again.
+  virtual void end() = 0;
+
+  // Returns once no rank reads anymore, so that this one can write again. Comes after end(), and
+  // after that of all reads that this rank has started before. Does nothing when called again.
+  virtual void wait_for_readers() = 0;
+};
+
 // The ranks that use memory together. Their numbers on the node start at 0, and have the same order
-// as in the run. All of them call `gather`, `allocate` and `start_copy` together, and in the same
-// order.
+// as in the run. All of them call `gather`, `allocate`, `start_copy` and `start_read` together,
+// and in the same order.
 class NodeRanks {
 public:
   NodeRanks() = default;
@@ -80,6 +102,14 @@ public:
   // other ranks call the functions `copy` of all copies that this rank has started.
   [[nodiscard]] virtual std::unique_ptr<SharedCopy>
   start_copy(std::shared_ptr<const SharedMemory> memory, std::function<void()> copy) const = 0;
+
+  // Lets each rank read in the memory of the others what they have written until now.
+  //
+  // Several reads can go on together: a rank starts them all, along with copies and messages, waits
+  // for these, and reads. It ends all reads before it starts anything else, and before it waits for
+  // anything else. Otherwise ranks could wait for each other forever.
+  [[nodiscard]] virtual std::unique_ptr<SharedRead>
+  start_read(std::shared_ptr<const SharedMemory> memory) const = 0;
 };
 
 } // namespace detail
