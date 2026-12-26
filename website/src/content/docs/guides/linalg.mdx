@@ -41,3 +41,16 @@ when the object is connected:
 <CppSnippet file="guides/linalg_tests.cpp" tag="client" />
 
 Create the registry before everything that uses it, so that it ends last.
+
+## Algebra
+
+Sums of vectors are written as in mathematics. Each statement is one loop, however many terms it
+has, and creates no vector on the way:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="algebra" />
+
+This function works for every type that satisfies the concept `ansatz::core::Vector`, which lists
+all functions and operators. An algorithm that creates vectors of its own asks for
+`ansatz::core::DistributedVector` instead.
+
+A vector type of your own gets the operators from `ansatz::core::VectorOperators`.
