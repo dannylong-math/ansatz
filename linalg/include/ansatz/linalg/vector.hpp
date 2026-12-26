@@ -3,6 +3,7 @@
 #pragma once
 
 #include <ansatz/core/backend.hpp>
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
@@ -19,6 +20,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -244,13 +246,35 @@ public:
   /// @return Waits for the ghost values.
   /// @throws core::FatalError if the layout does not know where its ghost values come from.
   /// @pre No other exchange of this vector is on its way.
-  GhostExchange<T, C> start_refresh_ghosts() const {
-    // Ghost values are copies, which may be renewed in a vector that is not changed. Its memory is
-    // never const.
-    T* const all = const_cast<T*>(values().data());
-    return GhostExchange<T, C>(layout_.context().communication(), layout_.ghosts(), all,
-                               layout_.shape().components, is_exchanging_);
-  }
+  GhostExchange<T, C> start_refresh_ghosts() const { return start_exchange(std::nullopt); }
+
+  /// Combines the values of ghost entries into those of their owners.
+  ///
+  /// This is for loops that write results for entries of other ranks to the ghost entries. The
+  /// owner starts with its own value and takes those of the other ranks in the order of their
+  /// numbers, so the result is the same each time.
+  ///
+  /// A loop combines its results with what the ghost entries hold, so these have to be 0 before it
+  /// for `core::Combine::add`, and minus infinity for `core::Combine::max`. This function leaves
+  /// them so. Set them yourself in all other cases, or old values count as results:
+  ///
+  /// - after `refresh_ghosts`
+  /// - after a change between `add` and `max`
+  /// - for `max`, in a new vector and after a resize, as ghost values are then 0
+  ///
+  /// @param combine How they are combined.
+  /// @throws core::FatalError if the layout does not know whom its ghost entries belong to.
+  void combine_ghosts(core::Combine combine) { start_combine_ghosts(combine).wait(); }
+
+  /// Starts what `combine_ghosts` does, and returns without waiting.
+  ///
+  /// Until it is done, the vector is neither read nor changed.
+  ///
+  /// @param combine How they are combined.
+  /// @return Waits for the values, and then combines them.
+  /// @throws core::FatalError if the layout does not know whom its ghost entries belong to.
+  /// @pre No other exchange of this vector is on its way.
+  GhostExchange<T, C> start_combine_ghosts(core::Combine combine) { return start_exchange(combine); }
 
   /// @}
 
@@ -490,6 +514,18 @@ private:
   /// @return The range, starting at 0.
   [[nodiscard]] core::IndexRange owned_range() const {
     return {.begin = 0, .end = static_cast<core::LocalIndex>(owned_size())};
+  }
+
+  /// Starts to exchange ghost values.
+  ///
+  /// @param combine How they change the values of the owner, or nothing to replace them.
+  /// @return Waits for the exchange.
+  [[nodiscard]] GhostExchange<T, C> start_exchange(std::optional<core::Combine> combine) const {
+    // Ghost values are copies, which may be renewed in a vector that is not changed. Its memory is
+    // never const.
+    T* const all = const_cast<T*>(values().data());
+    return GhostExchange<T, C>(layout_.context().communication(), layout_.ghosts(), all,
+                               layout_.shape().components, is_exchanging_, combine);
   }
 
   /// Adds one part over all ranks.

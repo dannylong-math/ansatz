@@ -3,6 +3,7 @@
 #pragma once
 
 #include <ansatz/core/backend.hpp>
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
@@ -10,9 +11,11 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -133,8 +136,8 @@ make_ghost_pattern(const core::Shape& shape, const C& communication,
 
 /// An exchange of ghost values that was started, and may not be done yet.
 ///
-/// `Vector::start_refresh_ghosts` returns one. The vector has to exist, and keep its size, until the
-/// exchange is done. It may be moved.
+/// `Vector::start_refresh_ghosts` and `Vector::start_combine_ghosts` return one. The vector has to
+/// exist, and keep its size, until the exchange is done. It may be moved.
 ///
 /// @tparam T Type of the numbers.
 /// @tparam C Type of the communication.
@@ -146,8 +149,8 @@ public:
   /// @param other The exchange, which then has nothing to wait for.
   GhostExchange(GhostExchange&& other) noexcept
       : pattern_(std::move(other.pattern_)), values_(other.values_), components_(other.components_),
-        buffer_(std::move(other.buffer_)), pending_(std::move(other.pending_)),
-        is_exchanging_(std::move(other.is_exchanging_)) {
+        combine_(other.combine_), buffer_(std::move(other.buffer_)),
+        pending_(std::move(other.pending_)), is_exchanging_(std::move(other.is_exchanging_)) {
     other.pending_.reset();
   }
   GhostExchange& operator=(GhostExchange&&) = delete;
@@ -155,12 +158,14 @@ public:
   /// Finishes the exchange if nobody did, as other ranks count on it.
   ~GhostExchange() { wait(); }
 
-  /// Returns once the ghost values are there. Does nothing when called again.
+  /// Returns once the ghost values, or the values combined with them, are there. Does nothing
+  /// when called again.
   void wait() {
     if (!pending_) return;
     pending_->wait();
     pending_.reset();
     *is_exchanging_ = false;
+    if (combine_) combine_received(*combine_);
   }
 
 private:
@@ -174,7 +179,7 @@ private:
 
   /// Starts to exchange the values of one vector.
   ///
-  /// Ghost values are received in place. The others are copied to a buffer first.
+  /// Ghost values are sent and received in place. The others are copied to or from a buffer.
   ///
   /// @param communication Connects the ranks.
   /// @param pattern What to exchange with whom.
@@ -182,12 +187,15 @@ private:
   /// @param components How many values each entry has.
   /// @param is_exchanging Whether an exchange of the vector is on its way. Set to true until this
   ///   one is done.
-  // TODO: pack on the backend.
+  /// @param combine How ghost values change those of the owner, or nothing if the owner's values
+  ///   replace them.
+  // TODO: pack and unpack on the backend. An entry can be in a list twice, so adding needs care.
   // TODO(benchmarks): keep the buffer for the next exchange instead of allocating it each time.
   GhostExchange(const C& communication, std::shared_ptr<const detail::GhostPattern> pattern,
-                T* values, core::LocalIndex components, std::shared_ptr<bool> is_exchanging)
+                T* values, core::LocalIndex components, std::shared_ptr<bool> is_exchanging,
+                std::optional<core::Combine> combine)
       : pattern_(std::move(pattern)), values_(values),
-        components_(static_cast<std::size_t>(components)),
+        components_(static_cast<std::size_t>(components)), combine_(combine),
         is_exchanging_(std::move(is_exchanging)) {
     assert(!*is_exchanging_ && "a vector can only be in one exchange of ghost values at a time");
     std::size_t entries = 0;
@@ -199,10 +207,14 @@ private:
     T* next = buffer_.data();
     for (const auto& [rank, send, receive] : pattern_->neighbors) {
       const std::span<T> packed(next, send.size() * components_);
-      for (const core::LocalIndex entry : send) next = std::copy_n(at(entry), components_, next);
+      if (!combine_) {
+        for (const core::LocalIndex entry : send) next = std::copy_n(at(entry), components_, next);
+      }
+      next = packed.data() + packed.size();
       const std::span<T> ghosts(at(receive.begin),
                                 static_cast<std::size_t>(receive.end - receive.begin) * components_);
-      messages.push_back({.rank = rank, .send = packed, .receive = ghosts});
+      messages.push_back(combine_ ? core::comm::Neighbor<T>{rank, ghosts, packed}
+                                  : core::comm::Neighbor<T>{rank, packed, ghosts});
     }
     pending_.emplace(communication.start_exchange(messages));
     *is_exchanging_ = true;
@@ -216,10 +228,35 @@ private:
     return values_ + (static_cast<std::size_t>(entry) * components_);
   }
 
+  /// Combines what arrived with the owned values, one rank after the other, and leaves ghost
+  /// values that change nothing when they are combined again.
+  ///
+  /// @param combine How they are combined.
+  void combine_received(core::Combine combine) {
+    const bool add = combine == core::Combine::add;
+    const T* next = buffer_.data();
+    for (const GhostNeighbor& neighbor : pattern_->neighbors) {
+      for (const core::LocalIndex entry : neighbor.send) {
+        for (std::size_t c = 0; c < components_; ++c) {
+          T& value = at(entry)[c];
+          const T other = *next++;
+          if (add) {
+            value += other;
+          } else if (other > value || std::isnan(other)) { // std::max could lose a NaN
+            value = other;
+          }
+        }
+      }
+    }
+    std::fill(at(pattern_->owned), at(pattern_->owned + pattern_->ghost),
+              add ? T(0) : -std::numeric_limits<T>::infinity());
+  }
+
   std::shared_ptr<const detail::GhostPattern> pattern_; ///< What is exchanged with whom.
   T* values_;                                           ///< The values of the vector.
   std::size_t components_;                              ///< How many values each entry has.
-  std::vector<T> buffer_;                               ///< Owned values to send.
+  std::optional<core::Combine> combine_;                ///< Nothing if ghost values are replaced.
+  std::vector<T> buffer_;                               ///< Owned values, sent or received.
   std::optional<Pending> pending_;                      ///< Empty once the exchange is done.
   std::shared_ptr<bool> is_exchanging_;                 ///< Shared with the vector.
 };
