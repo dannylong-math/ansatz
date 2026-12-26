@@ -42,7 +42,12 @@
     { "name": "cpp-checks-mpi", "hidden": true, "inherits": "cpp-checks", "cacheVariables": { "ANSATZ_MPI": "ON" } },
     { "name": "asan", "inherits": "cpp-checks-mpi", "displayName": "AddressSanitizer and UndefinedBehaviorSanitizer" },
     { "name": "tsan", "inherits": "cpp-checks", "displayName": "ThreadSanitizer" },
-    { "name": "coverage", "inherits": "cpp-checks-mpi", "displayName": "Line and branch coverage" },
+    {
+      "name": "coverage",
+      "inherits": "cpp-checks-mpi",
+      "displayName": "Line and branch coverage",
+      "cacheVariables": { "ANSATZ_DERIVATIVE_TESTS": "ON" }
+    },
     { "name": "analyze", "inherits": "cpp-checks-mpi", "displayName": "Warnings, clang-tidy and cppcheck" }
   ],
   "buildPresets": [
