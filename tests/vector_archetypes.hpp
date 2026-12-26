@@ -6,9 +6,12 @@
 // They work, with four values, and note which named functions are called.
 #pragma once
 
+#include <ansatz/core/combine.hpp>
+#include <ansatz/core/context.hpp>
 #include <ansatz/core/math.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/simd.hpp>
+#include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
 
 #include <array>
@@ -95,17 +98,42 @@ class Vector : public ansatz::core::VectorOperators<Vector<T>>, public NamedFunc
   ~Vector() = default;
 };
 
+// What a vector needs in addition if it is divided among ranks. This one is on a single rank.
+struct DistributedFunctions : NamedFunctions<double> {
+  struct Done {
+    void wait() const {}
+  };
+  void refresh_ghosts() const {}
+  [[nodiscard]] Done start_refresh_ghosts() const { return {}; }
+  void combine_ghosts(ansatz::core::Combine /*combine*/) {}
+  [[nodiscard]] Done start_combine_ghosts(ansatz::core::Combine /*combine*/) { return {}; }
+
+  [[nodiscard]] ansatz::core::LocalSum<double> local_dot(const DistributedFunctions& x) const {
+    return {{dot(x)}};
+  }
+  [[nodiscard]] ansatz::core::LocalNorm<double> local_norm() const { return {{dot(*this)}}; }
+  [[nodiscard]] ansatz::core::LocalRootMeanSquare<double> local_wrms_norm(
+      const DistributedFunctions& weights) const {
+    const double mean = wrms_norm(weights);
+    return {{4 * mean * mean, 4}};
+  }
+};
+
 class DistributedVector;
 
 class Layout {
  public:
+  [[nodiscard]] static const ansatz::core::Context<>& context() {
+    static const ansatz::core::Context<> context;
+    return context;
+  }
   explicit Layout(int /*size*/) {}
   template <std::same_as<double> T>
   [[nodiscard]] DistributedVector create_vector(ansatz::core::Lifetime lifetime) const;
 };
 
 class DistributedVector : public ansatz::core::VectorOperators<DistributedVector>,
-                          public NamedFunctions<double> {
+                          public DistributedFunctions {
  public:
   using value_type = double;
   using layout_type = Layout;
