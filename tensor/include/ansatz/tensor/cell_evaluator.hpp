@@ -99,6 +99,31 @@ concept Summable = std::is_trivially_copyable_v<T> &&
 /// evaluator.integrate(eval::gradient, fields, out);
 /// ```
 ///
+/// The results at the points are large for high orders. A kernel for `core::run_pass` therefore
+/// has them in its scratch memory, which `core::KernelScratch` allocates once:
+///
+/// ```cpp
+/// template <class Evaluator> struct Laplace {
+///   using Scratch = Evaluator::template Fields<eval::gradient>;
+///   Evaluator evaluator;
+///
+///   core::EvaluationError operator()(const auto& batch, const auto& in, Scratch& fields,
+///                                    auto& out) const {
+///     const auto& [u] = in;
+///     evaluator.evaluate(u, fields);
+///     evaluator.for_each_point(fields, [](const Scratch::Input& at_point) {
+///       typename Scratch::Output result;
+///       result.set_flux(at_point.gradient());
+///       return result;
+///     });
+///     evaluator.integrate(eval::gradient, fields, out);
+///     return core::EvaluationError::none;
+///   }
+/// };
+/// ```
+///
+/// If it needs several, its `Scratch` is a struct of them.
+///
 /// It works along one direction after the other. In 3D with \f$n\f$ nodes and points along each,
 /// that takes a multiple of \f$n^4\f$ operations instead of \f$n^6\f$. If the points are the nodes,
 /// it does not interpolate at all. Nothing allocates memory; intermediate results of one component
@@ -139,6 +164,17 @@ public:
   template <eval::TargetSet auto Read, eval::TargetSet auto Write = Read>
   using Fields =
       PointFields<Real, Dimension, Components, static_cast<int>(point_count), Read, Write>;
+
+  /// How many bytes the results at the points take, for all lanes together.
+  ///
+  /// This is what a kernel needs as scratch memory if it has these `Fields` in its `Scratch`. The
+  /// report of the `core::MemoryRegistry` counts it. The intermediate results of one component,
+  /// which are smaller, stay on the stack.
+  ///
+  /// @tparam Read What `evaluate` calculates.
+  /// @tparam Write What can be stored for the integration.
+  template <eval::TargetSet auto Read, eval::TargetSet auto Write = Read>
+  static constexpr std::size_t scratch_bytes = sizeof(Fields<Read, Write>);
 
   /// An evaluator for cells of the given size.
   ///
