@@ -20,6 +20,7 @@
 #include <ansatz/core/vector.hpp>
 #include <ansatz/ode/callbacks.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -74,7 +75,11 @@ struct TimeStepperSettings {
   double start_time = 0; ///< Where the integration starts.
   /// Where it ends, exactly. Has to be set.
   double end_time = std::numeric_limits<double>::quiet_NaN();
-  /// Size of each step. The last one is shorter if necessary. Has to be set.
+  /// Size of each step. Has to be set.
+  ///
+  /// The steps before the end time, or before a time that a schedule asks for, are shorter if
+  /// necessary: the last one, or the last two if that avoids one of less than half the size. A step
+  /// can also be longer by a millionth, which is for rounding.
   double time_step = std::numeric_limits<double>::quiet_NaN();
   Method method = Method::ssprk3; ///< How to get from one time to the next.
 };
@@ -195,6 +200,10 @@ public:
   /// The schedule is asked at the start, where the number of steps is 0, and after each step. The
   /// function then gets the state after all changes, and `statistics()` counts the step.
   ///
+  /// If the schedule is a `core::TimedSchedule`, such as `core::AtTimes`, steps end exactly at the
+  /// times it asks for. Times that differ by rounding only, such as `0.3` and `3 * 0.1`, take one
+  /// step, which ends at one of them. Times after the end time are ignored.
+  ///
   /// If several functions are due, they run in the order in which they were added, all of them also
   /// after a failure of one. A failure ends the run after the step.
   ///
@@ -213,8 +222,8 @@ public:
     reject_empty(postprocessor, "postprocessor");
     scheduled_postprocessors_.push_back(
         {.run = std::move(postprocessor),
-         .is_due = [schedule = std::move(schedule)](const StepStatistics& statistics) mutable {
-           return schedule.is_due(statistics);
+         .ask = [schedule = std::move(schedule)](const StepStatistics& statistics) mutable {
+           return core::ask(schedule, statistics);
          }});
     return *this;
   }
@@ -246,21 +255,16 @@ public:
   ///   called.
   core::Result<void, StepError> solve(V& u) {
     check_ready();
-    const double start = settings_.start_time;
-    const double end = settings_.end_time;
-    statistics_ = {.time = start};
+    statistics_ = {.time = settings_.start_time};
+    time_rest_ = 0;
     if (auto result = run_scheduled(u); !result) return result;
-    while (statistics_.time < end) {
-      // The times are rounded, so the last step may have to be a little longer than the others.
-      constexpr double rounding = 1e-6;
-      const double remaining = end - statistics_.time;
-      const bool is_last = remaining <= settings_.time_step * (1 + rounding);
-      statistics_.dt = is_last ? remaining : settings_.time_step;
-      if (auto result = step_ssprk3(u, statistics_.time, statistics_.dt); !result) return result;
+    while (statistics_.time < settings_.end_time) {
+      const PlannedStep planned = plan_step(settings_.time_step);
+      statistics_.dt = planned.dt;
+      if (auto result = step_ssprk3(u, planned); !result) return result;
       ++statistics_.step;
-      // Not a sum of all steps, which would add up their rounding errors.
-      statistics_.time =
-          is_last ? end : start + static_cast<double>(statistics_.step) * settings_.time_step;
+      statistics_.time = planned.time;
+      time_rest_ = planned.time_rest;
       if (auto result = run_scheduled(u); !result) return result;
     }
     return core::ok();
@@ -278,7 +282,15 @@ private:
   /// A function that reads the state, and when it does.
   struct ScheduledPostprocessor {
     std::function<EvaluationResult(double, const V&)> run; ///< The function.
-    std::function<bool(const StepStatistics&)> is_due;     ///< Asks its schedule.
+    /// Asks its schedule.
+    std::function<core::ScheduleAnswer(const StepStatistics&)> ask;
+  };
+
+  /// Where the next step ends.
+  struct PlannedStep {
+    double dt;        ///< Its size.
+    double time;      ///< The time after it.
+    double time_rest; ///< What this time lost to rounding.
   };
 
   /// Checks a function that the application adds.
@@ -307,6 +319,39 @@ private:
     if (work_.empty()) {
       core::fatal("the time stepper has no memory: connect it to the registry before solve");
     }
+  }
+
+  /// Decides on the size of the next step, which ends exactly at the next requested time if it can.
+  ///
+  /// It uses only numbers that are the same on all ranks.
+  ///
+  /// @param largest The largest step that is allowed.
+  /// @return Its size and the time after it.
+  [[nodiscard]] PlannedStep plan_step(double largest) const {
+    const double time = statistics_.time;
+    const double end = settings_.end_time;
+    // A time that differs from the end by rounding is the end. If that is 0, the rounding is the one
+    // of the times before.
+    const double latest = end - core::detail::time_rounding(std::max(
+                                    {std::abs(settings_.start_time), std::abs(time), std::abs(end)}));
+    const double target = requested_time_ < latest ? requested_time_ : end;
+    const double remaining = (target - time) - time_rest_;
+    // The times are rounded, so the step may have to be a little longer than the others.
+    constexpr double rounding = 1e-6;
+    if (remaining <= largest * (1 + rounding)) {
+      return {.dt = remaining, .time = target, .time_rest = 0};
+    }
+    // Two equal steps rather than a full one and one of less than half its size.
+    const double dt = remaining < 1.5 * largest ? remaining / 2 : largest;
+
+    // A sum of many steps would add up their rounding errors. This one keeps what is lost, by the
+    // algorithm TwoSum of Knuth.
+    const double added = dt + time_rest_;
+    const double sum = time + added;
+    const double added_part = sum - time;
+    return {.dt = dt,
+            .time = sum,
+            .time_rest = (time - (sum - added_part)) + (added - added_part)};
   }
 
   /// Lets all ranks agree on whether functions of the application failed on one of them.
@@ -346,7 +391,7 @@ private:
     return agree(std::move(result));
   }
 
-  /// Asks each schedule once, and runs the functions that are due.
+  /// Asks each schedule once, runs the functions that are due, and finds the next requested time.
   ///
   /// The ranks get the same answers, so they agree only if a function ran.
   ///
@@ -354,9 +399,12 @@ private:
   /// @return Whether all succeeded on all ranks.
   core::Result<void, StepError> run_scheduled(const V& u) {
     bool any_due = false;
+    requested_time_ = std::numeric_limits<double>::infinity();
     EvaluationResult result = core::ok();
     for (auto& postprocessor : scheduled_postprocessors_) {
-      if (!postprocessor.is_due(statistics_)) continue;
+      const core::ScheduleAnswer answer = postprocessor.ask(statistics_);
+      requested_time_ = std::min(requested_time_, answer.next_time);
+      if (!answer.is_due) continue;
       any_due = true;
       result = std::move(result).and_also([&] { return postprocessor.run(statistics_.time, u); });
     }
@@ -368,18 +416,21 @@ private:
   /// Takes one step with `Method::ssprk3`.
   ///
   /// @param u The state, which stays as it is after a failure.
-  /// @param t The time before the step.
-  /// @param dt Size of the step.
+  /// @param planned Size of the step, and the time after it.
   /// @return Whether it succeeded.
-  core::Result<void, StepError> step_ssprk3(V& u, double t, double dt) {
+  core::Result<void, StepError> step_ssprk3(V& u, const PlannedStep& planned) {
+    const double t = statistics_.time;
+    const double dt = planned.dt;
     const auto number = [](double x) { return static_cast<value_type>(x); };
     V& stage = work_[0];
     V& u_dot = work_[1];
 
     if (auto result = evaluate(t, u, u_dot); !result) return result;
     stage = u + number(dt) * u_dot;
-    if (auto result = postprocess(stage_postprocessors_, t + dt, stage); !result) return result;
-    if (auto result = evaluate(t + dt, stage, u_dot); !result) return result;
+    if (auto result = postprocess(stage_postprocessors_, planned.time, stage); !result) {
+      return result;
+    }
+    if (auto result = evaluate(planned.time, stage, u_dot); !result) return result;
     stage = number(3.0 / 4) * u + number(1.0 / 4) * stage + number(dt / 4) * u_dot;
     if (auto result = postprocess(stage_postprocessors_, t + dt / 2, stage); !result) return result;
     if (auto result = evaluate(t + dt / 2, stage, u_dot); !result) return result;
@@ -389,8 +440,12 @@ private:
     V& next = is_changed ? stage : u;
     next = number(1.0 / 3) * u + number(2.0 / 3) * stage + number(2 * dt / 3) * u_dot;
     if (!is_changed) return core::ok();
-    if (auto result = postprocess(stage_postprocessors_, t + dt, stage); !result) return result;
-    if (auto result = postprocess(step_postprocessors_, t + dt, stage); !result) return result;
+    if (auto result = postprocess(stage_postprocessors_, planned.time, stage); !result) {
+      return result;
+    }
+    if (auto result = postprocess(step_postprocessors_, planned.time, stage); !result) {
+      return result;
+    }
     u = stage;
     return core::ok();
   }
@@ -398,6 +453,11 @@ private:
   TimeStepperSettings settings_; ///< The options.
   layout_type layout_;           ///< Size of the state.
   StepStatistics statistics_;    ///< What happened so far.
+  /// What the time in the statistics lost to rounding: the exact sum of all steps is
+  /// `statistics_.time + time_rest_`.
+  double time_rest_ = 0;
+  /// The first time that a schedule asks for, or infinity.
+  double requested_time_ = std::numeric_limits<double>::infinity();
   /// Computes the time derivative. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, V&)> explicit_residual_;
   StatePostprocessors stage_postprocessors_; ///< Run after every stage.
