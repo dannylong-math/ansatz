@@ -211,6 +211,12 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     });
   };
 
+  tag("fn:ansatz::linalg::Vector::max_norm") / "is the largest absolute value"_test = [] {
+    Vectors<double> v({.owned = 3, .ghost = 1});
+    std::ranges::copy(std::array{2.0, -5.0, 3.0, 9.0}, v.x.values().begin());
+    expect(that % v.x.max_norm() == 5.0) << "ghost values do not count";
+  };
+
   tag("fn:ansatz::linalg::Vector::weighted_max_norm") /
       "a NaN is not lost"_test = [](std::size_t i) {
     Vectors<double> v({.owned = 3});
@@ -218,6 +224,7 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     std::ranges::fill(v.y.values(), 1.0);
     v.x.values()[i] = std::numeric_limits<double>::quiet_NaN();
     expect(std::isnan(v.x.weighted_max_norm(v.y)));
+    expect(std::isnan(v.x.max_norm()));
   } | std::vector<std::size_t>{0, 1, 2};
 
   tag("fn:ansatz::linalg::Vector") / "a vector without values has norms of 0"_test = [] {
@@ -227,6 +234,7 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     expect(that % v.y.norm() == 0.0);
     expect(that % v.y.wrms_norm(v.x) == 0.0);
     expect(that % v.y.weighted_max_norm(v.x) == 0.0);
+    expect(that % v.y.max_norm() == 0.0);
   };
 
   tag("fn:ansatz::linalg::Vector") / "another layout is caught"_test = [] {

@@ -14,6 +14,7 @@
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <concepts>
@@ -108,6 +109,11 @@ struct DistributedFunctions : NamedFunctions<double> {
   }
   void set_quotient(const DistributedFunctions& x, const DistributedFunctions& w) {
     for (std::size_t i = 0; i < 4; ++i) { numbers[i] = x.numbers[i] / w.numbers[i]; }
+  }
+  [[nodiscard]] double max_norm() const {
+    double largest = 0;
+    for (const double number : numbers) { largest = std::max(largest, std::abs(number)); }
+    return largest;
   }
   void refresh_ghosts() const {}
   [[nodiscard]] Done start_refresh_ghosts() const { return {}; }

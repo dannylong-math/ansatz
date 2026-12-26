@@ -519,18 +519,15 @@ public:
     check_layout(weights);
     const T* const x = owned_values().data();
     const T* const w = weights.owned_values().data();
-    // A comparison with NaN is false, so std::max would lose one.
-    const auto larger = [](double a, double b) { return b > a || std::isnan(b) ? b : a; };
-    const double largest = reduce_owned(larger, [x, w](core::LocalIndex i) {
-      return static_cast<double>(std::abs(x[i] * w[i]));
-    });
-    // The maximum over the ranks may lose a NaN as well, so whether there is one travels along.
-    const bool is_nan = std::isnan(largest);
-    std::array<double, 2> numbers{is_nan ? 0.0 : largest, is_nan ? 1.0 : 0.0};
-    const C& communication = layout_.context().communication();
-    core::detail::check_in_step(communication, core::detail::Step::maximum);
-    communication.max(numbers);
-    return numbers[1] > 0 ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(numbers[0]);
+    return largest_over_ranks([x, w](core::LocalIndex i) { return x[i] * w[i]; });
+  }
+
+  /// The largest absolute value on any rank.
+  ///
+  /// @return The norm, or 0 for a vector without values. NaN if one of the values is.
+  [[nodiscard]] T max_norm() const {
+    const T* const x = owned_values().data();
+    return largest_over_ranks([x](core::LocalIndex i) { return x[i]; });
   }
 
   /// @}
@@ -627,6 +624,26 @@ private:
   /// @return The result.
   [[nodiscard]] T over_ranks(const core::LocalPart auto& part) const {
     return std::get<0>(core::sum_over_ranks(layout_.context(), part));
+  }
+
+  /// Finds the largest absolute value of numbers on all ranks.
+  ///
+  /// @param number Called with each local index. Returns the number for it.
+  /// @return The largest absolute value, or 0 without any. NaN if one of the numbers is.
+  template <class Number>
+  [[nodiscard]] T largest_over_ranks(const Number& number) const {
+    // A comparison with NaN is false, so std::max would lose one.
+    const auto larger = [](double a, double b) { return b > a || std::isnan(b) ? b : a; };
+    const double largest = reduce_owned(larger, [number](core::LocalIndex i) {
+      return static_cast<double>(std::abs(number(i)));
+    });
+    // The maximum over the ranks may lose a NaN as well, so whether there is one travels along.
+    const bool is_nan = std::isnan(largest);
+    std::array<double, 2> numbers{is_nan ? 0.0 : largest, is_nan ? 1.0 : 0.0};
+    const C& communication = layout_.context().communication();
+    core::detail::check_in_step(communication, core::detail::Step::maximum);
+    communication.max(numbers);
+    return numbers[1] > 0 ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(numbers[0]);
   }
 
   /// Runs a loop over the values that this rank owns, and waits for it.

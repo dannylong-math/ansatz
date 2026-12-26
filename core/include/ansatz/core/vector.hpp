@@ -94,6 +94,8 @@ concept Vector =
 /// \f$y_i = x_i / w_i\f$. An algorithm uses them to give each unknown a scale of its own. Every
 /// vector on the right may be the one on the left.
 ///
+/// `x.max_norm()` is \f$\max_i \lvert x_i \rvert\f$.
+///
 /// `dot` and the norms are those of the whole vector: every rank calls them, and gets the same
 /// result. Each needs one message. To get several results with one, give what this rank adds to
 /// them, `x.local_dot(y)`, `x.local_norm()` and `x.local_wrms_norm(w)`, to
@@ -113,6 +115,7 @@ concept DistributedVector =
     requires(V& y, const V& x, const typename V::layout_type& layout, Combine combine) {
       y.set_product(x, x);
       y.set_quotient(x, x);
+      { x.max_norm() } -> std::same_as<typename V::value_type>;
       x.refresh_ghosts();
       x.start_refresh_ghosts().wait();
       y.reset_ghosts(combine);

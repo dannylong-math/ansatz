@@ -90,7 +90,8 @@ const suite<"vector on several ranks"> vector_ranks_suite = [] {
         expect(that % v.x.norm() == static_cast<T>(std::sqrt(45.0)));
         expect(that % v.x.wrms_norm(v.y) == static_cast<T>(std::sqrt(164.0 / 12)));
         expect(that % v.x.weighted_max_norm(v.y) == T(12));
-        expect(that % reductions.size() == 4U) << "one message for each";
+        expect(that % v.x.max_norm() == T(4));
+        expect(that % reductions.size() == 5U) << "one message for each";
       } | std::tuple<double, float>{};
 
   tag("fn:ansatz::linalg::Vector::weighted_max_norm") /
@@ -106,6 +107,7 @@ const suite<"vector on several ranks"> vector_ranks_suite = [] {
     }
     const bool rank_has_values = rank_with_nan != 1;
     expect(that % std::isnan(v.x.weighted_max_norm(v.y)) == rank_has_values);
+    expect(that % std::isnan(v.x.max_norm()) == rank_has_values);
     expect(that % std::isnan(v.x.norm()) == rank_has_values);
   } | std::vector{0, 1, 2, 3};
 
