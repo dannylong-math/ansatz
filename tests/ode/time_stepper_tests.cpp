@@ -8,6 +8,7 @@
 #include <ansatz/ode/time_stepper.hpp>
 
 #include "../vector_archetypes.hpp"
+#include "stepper_setup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,45 +31,6 @@ using namespace std::string_view_literals;
 namespace core = ansatz::core;
 namespace linalg = ansatz::linalg;
 namespace ode = ansatz::ode;
-
-// A vector of two numbers with everything that a stepper needs.
-template <class T>
-struct Setup {
-  using Vector = linalg::Vector<T>;
-
-  core::Context<> context;
-  core::MemoryRegistry<> registry{context};
-  linalg::Layout<> layout{registry.create_layout({.owned = 2})};
-  Vector u = layout.create_vector<T>(core::Lifetime::persistent);
-
-  // Allocates, and sets both numbers.
-  void start_from(ode::TimeStepper<Vector>& stepper, T first, T second) {
-    registry.connect(stepper);
-    registry.allocate();
-    u.owned_values()[0] = first;
-    u.owned_values()[1] = second;
-  }
-};
-
-// The message of the fatal error that a function ends with, or nothing.
-template <class F>
-std::string fatal_message(F f) {
-  try {
-    f();
-  } catch (const core::FatalError& error) { return std::string(error.message()); }
-  return "";
-}
-
-// The residual u' = f(t, u) for each number on its own.
-template <class T, class F>
-auto entrywise(F f) {
-  return [f](double t, const linalg::Vector<T>& u, linalg::Vector<T>& u_dot) -> ode::EvaluationResult {
-    for (std::size_t i = 0; i < u.owned_values().size(); ++i) {
-      u_dot.owned_values()[i] = static_cast<T>(f(t, static_cast<double>(u.owned_values()[i])));
-    }
-    return core::ok();
-  };
-}
 
 // Solves the equation from t = 0 to 1, starting from 1, with a number of steps.
 template <class T, class F>
