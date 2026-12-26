@@ -105,6 +105,13 @@ inline constexpr bool is_outcome<Failure<EC>> = true;
 template <class T, ErrorCode EC>
 inline constexpr bool is_outcome<Result<T, EC>> = true;
 
+template <class T> inline constexpr bool is_status = false;
+template <ErrorCode EC> inline constexpr bool is_status<Result<void, EC>> = true;
+
+// A Result without a value, with any error code.
+template <class T>
+concept Status = is_status<T>;
+
 } // namespace detail
 
 /// Either the value a function computed, or the `Failure` that kept it from doing so.
