@@ -1,12 +1,16 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/linalg/composed_operators.hpp>
+#include <ansatz/linalg/gmres.hpp>
+#include <ansatz/linalg/inner_solve.hpp>
+#include <ansatz/linalg/linear_solver.hpp>
 #include <ansatz/linalg/neumann_series.hpp>
 
 #include "ring.hpp"
 #include "ring_operators.hpp"
 
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -83,5 +87,41 @@ const suite<"composed operators on several ranks"> composed_operators_ranks_suit
     expect(that % n.applications == 3);
     expect(bool(series.apply(x, y))) << "the ranks are still in step";
   } | std::vector{1, 2, 3};
+
+  tag("fn:ansatz::linalg::InnerSolve::apply") / "a failure on one rank ends the solves of all"_test =
+      [](int failing) {
+    Ring ring(false);
+    RingTransport a(ring);
+    RingTransport inner_a(ring, failing);
+    linalg::Gmres outer({}, ring.layout());
+    linalg::Gmres inner({}, ring.layout());
+    ring.connect(outer);
+    ring.connect(inner);
+    linalg::InnerSolve inverse({.relative_tolerance = 1e-2}, inner, inner_a);
+    auto b = ring.create_vector<double>();
+    auto x = ring.create_vector<double>();
+    const std::vector<int> own = ring.owned(ring.rank());
+    for (std::size_t i = 0; i < own.size(); ++i) { b.values()[2 * i] = own[i] * own[i]; }
+    const auto result = outer.solve(a, inverse, b, x, 1e-10);
+    expect(not result) << fatal;
+    expect(result.error().error_code == linalg::LinearSolveError::evaluation_failed);
+    expect(that % inner_a.applications == failing);
+    expect(bool(outer.solve(a, inverse, b, x, 1e-10))) << "the ranks are still in step";
+  } | std::vector{1, 3, 9};
+
+  tag("fn:ansatz::linalg::InnerSolve::apply") / "ranks stay together if one gives it NaN"_test = [] {
+    Ring ring(false);
+    RingTransport a(ring);
+    linalg::Gmres inner({}, ring.layout());
+    ring.connect(inner);
+    linalg::ComposedOperator product(linalg::InnerSolve({}, inner, a), a, ring.layout());
+    ring.connect(product);
+    auto x = ring.create_vector<double>();
+    auto y = ring.create_vector<double>();
+    if (ring.rank() == 0) { x.values()[5] = std::numeric_limits<double>::quiet_NaN(); }
+    const auto result = product.apply(x, y);
+    expect(not result) << fatal;
+    expect(result.error().error_code == core::EvaluationError::inner_solve_failed);
+  };
 };
 }  // namespace
