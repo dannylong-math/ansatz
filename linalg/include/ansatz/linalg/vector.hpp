@@ -79,7 +79,7 @@ public:
 ///
 /// It satisfies `ansatz::core::DistributedVector`, which lists all functions and operators. All
 /// vectors in a statement have the same layout, and the one on the left may also be on the right.
-/// Ghost values are neither used nor changed.
+/// Ghost values are neither used nor changed. Only `y = x` also works between `float` and `double`.
 ///
 /// `dot` and the norms are those of the whole vector. All ranks call them together, as each sends
 /// one message. To get several results with a single message, see `local_dot`.
@@ -112,6 +112,19 @@ public:
   /// @return This vector.
   /// @pre Both vectors have the same layout and have memory, and neither was moved from.
   Vector& operator=(const Vector& other) {
+    copy(other);
+    return *this;
+  }
+
+  /// Copies the values of the entries that this rank owns, and rounds them if necessary.
+  ///
+  /// @tparam S Type of the numbers of the other vector.
+  /// @param other The vector to copy.
+  /// @return This vector.
+  /// @pre Both vectors have the same layout and have memory, and neither was moved from.
+  template <core::RealNumber S>
+    requires(!std::same_as<S, T>)
+  Vector& operator=(const Vector<S, B, C>& other) {
     copy(other);
     return *this;
   }
@@ -184,6 +197,21 @@ public:
     const B& backend = layout_.context().backend();
     backend.copy(from, to.size(), to.data());
     backend.wait();
+  }
+
+  /// Copies the values of the entries that this rank owns from a vector of another precision,
+  /// like `y = x`.
+  ///
+  /// @tparam S Type of the numbers of the other vector.
+  /// @param x The vector to copy. Values too large for this one become infinite.
+  /// @pre Both vectors have the same layout and have memory, and neither was moved from.
+  template <core::RealNumber S>
+    requires(!std::same_as<S, T>)
+  void copy(const Vector<S, B, C>& x) {
+    T* const y = owned_values().data();
+    const S* const from = x.owned_values().data();
+    check_layout(x);
+    for_each_owned([y, from](core::LocalIndex i) { y[i] = static_cast<T>(from[i]); });
   }
 
   /// Multiplies all values by a number, like `y *= a`.
@@ -371,9 +399,10 @@ private:
 
   /// Checks that a vector can be combined with this one.
   ///
-  /// @param x The other vector.
-  void check_layout([[maybe_unused]] const Vector& x) const {
-    assert(layout_ == x.layout_ && "vectors with different layouts were combined");
+  /// @param x The other vector, of any precision.
+  template <core::RealNumber S>
+  void check_layout([[maybe_unused]] const Vector<S, B, C>& x) const {
+    assert(layout_ == x.layout() && "vectors with different layouts were combined");
   }
 
   /// The local indices of the values that this rank owns.
