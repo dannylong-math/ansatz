@@ -220,9 +220,10 @@ copy ghost values directly from each other's memory. This is a setting of the la
 
 With `core::Sharing::in_place`, passes over cells do not even copy them. They read each ghost value
 in the memory of its owner, see [passes over cells](#passes-over-cells). `refresh_ghosts()` still
-copies, for loops of your own.
+copies, for loops of your own. Call it before each of them: a pass that read the vector may have left its
+ghost entries as they were.
 
-The results are the same, bit by bit, and nothing else in the program changes. Which is fastest
+The results are the same, bit by bit, and the calls do not change. Which is fastest
 depends on the computer, so try all. Vectors are then in shared memory:
 
 - Do not change a vector between `start_refresh_ghosts` and `wait()`. Other ranks may still read it,
