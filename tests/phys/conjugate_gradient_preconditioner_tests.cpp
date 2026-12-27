@@ -1,18 +1,24 @@
 #include <boost/ut.hpp>
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/ode/callbacks.hpp>
 #include <ansatz/ode/time_stepper.hpp>
+#include <ansatz/phys/cell_residual.hpp>
 #include <ansatz/phys/conjugate_gradient_preconditioner.hpp>
+#include <ansatz/phys/steps.hpp>
 
 #include "implicit_simulation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <functional>
 #include <limits>
 #include <numbers>
+#include <ranges>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -24,6 +30,54 @@ using Preconditioner = phys::ConjugateGradientPreconditioner<Line::Residual>;
 static_assert(ode::Preconditioner<Preconditioner, Line::Vector>);
 static_assert(ode::HasStateUpdate<Preconditioner, Line::Vector>);
 static_assert(ode::HasShiftUpdate<Preconditioner>);
+
+// Applies a function to the values at the first node of each cell. With linear functions on a
+// periodic line, these are all nodes.
+template <class F>
+struct AtFirstNode {
+  F function;
+  core::EvaluationError operator()(const auto& /*batch*/, const auto& in, auto& out) const {
+    out[0] = std::apply([&](const auto&... values) { return function(values[0]...); }, in);
+    out[1] = 0.0;
+    return core::EvaluationError::none;
+  }
+};
+auto pass(auto function, auto reads, auto result) {
+  return std::tuple(phys::cell_pass<core::Combine::add>(AtFirstNode{function}, reads, result));
+}
+
+// The equation (1 + u) u' + t u^2 / 2 = 0 at each node, without neighbors or a mass matrix. The
+// time, the state and its time derivative are all in its Jacobian. The setup computes 1 + u.
+struct Factor {};
+struct Pointwise {
+  using value_type = double;
+  static constexpr int component_count = 1;
+  static constexpr int lanes = 1;
+
+  [[nodiscard]] static auto auxiliary_fields() {
+    return std::tuple(phys::auxiliary_field(Factor()));
+  }
+  [[nodiscard]] static auto implicit_residual_steps(double t) {
+    return pass([t](auto u, auto u_dot) { return (1.0 + u) * u_dot + 0.5 * t * u * u; },
+                phys::reads(phys::field::state, phys::field::time_derivative),
+                phys::field::output);
+  }
+  [[nodiscard]] static auto jvp_setup_steps() {
+    return pass([](auto u) { return 1.0 + u; }, phys::reads(phys::field::state), Factor());
+  }
+  [[nodiscard]] static auto jvp_steps(double t) {
+    return pass(
+        [t](auto u, auto u_dot, auto factor, auto v, auto v_dot) {
+          return factor * v_dot + (u_dot + t * u) * v;
+        },
+        phys::reads(phys::field::state, phys::field::time_derivative, Factor(),
+                    phys::field::state_change, phys::field::time_derivative_change),
+        phys::field::output);
+  }
+  [[nodiscard]] static auto mass_inverse_steps() {
+    return pass([](auto r) { return r; }, phys::reads(phys::field::state), phys::field::output);
+  }
+};
 
 const suite<"CG preconditioner"> preconditioner_suite = [] {
   // For linear functions on cells of length h, sin(w x) is an eigenvector of the diffusion matrix
@@ -75,6 +129,34 @@ const suite<"CG preconditioner"> preconditioner_suite = [] {
     expect(approx(got.front(), 1 / (2 * h * 4 / 6), tolerance)) << "in the middle of a cell";
     expect(approx(got.back(), 1 / (2 * h * 2 / 6), tolerance)) << "between two cells";
   };
+
+  tag("fn:ansatz::phys::ConjugateGradientPreconditioner::update_state") /
+      "takes the Jacobian at the time, the state and its time derivative"_test = [] {
+        Line line({.cells = {5}}, {.velocity = {0}, .diffusivity = 0}, implicit_steps(0, 1, 1));
+        phys::CellResidual residual(Pointwise(), line.space, line.layout);
+        phys::ConjugateGradientPreconditioner preconditioner({.relative_tolerance = 1e-13},
+                                                             residual, line.layout);
+        line.registry.connect(residual);
+        line.registry.connect(preconditioner);
+        auto u_dot = line.layout.create_vector<double>(core::Lifetime::persistent);
+        auto ones = line.layout.create_vector<double>(core::Lifetime::persistent);
+        auto z = line.layout.create_vector<double>(core::Lifetime::persistent);
+        line.registry.allocate();
+        std::ranges::copy(std::array{1.0, 2.0, 3.0, 4.0, 5.0}, line.u.values().begin());
+        std::ranges::copy(std::array{2.0, 1.0, 7.0, 0.0, 3.0}, u_dot.values().begin());
+        std::ranges::fill(ones.values(), 1.0);
+        constexpr double t = 3;
+        constexpr double shift = 10;
+        expect(static_cast<bool>(preconditioner.update_state(t, line.u, u_dot)));
+        expect(static_cast<bool>(preconditioner.update_shift(shift)));
+        expect(static_cast<bool>(preconditioner.apply(ones, z)));
+        constexpr double tolerance = 1e-12;
+        for (const std::size_t i : std::views::iota(0UZ, z.owned_values().size())) {
+          const double u = line.u.values()[i];
+          const double want = 1 / ((1 + u) * shift + u_dot.values()[i] + t * u);
+          expect(approx(z.values()[i], want, tolerance)) << "node" << i;
+        }
+      };
 
   // One step is 640,000 times the square of the size of a cell over the diffusivity. The residual
   // of CG grows at first, so a solve that is cut short looks worse than none.
