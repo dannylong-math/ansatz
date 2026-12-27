@@ -53,6 +53,21 @@ concept Basis1D = std::default_initializable<B> && requires(const B& basis) {
   { basis.weights() } -> std::convertible_to<linalg::SmallVector<double, B::point_count>>;
 };
 
+/// A `Basis1D` of polynomials, so that its functions are known everywhere on the line.
+///
+/// - `nodes()` gives the place of each node, a number from 0 to 1. All of them differ.
+///
+/// Values at the nodes stand for the polynomial of the lowest degree through them, and
+/// `interpolation()` and `derivative()` have to agree with that. The compiler cannot check it.
+///
+/// `ansatz::tensor::LagrangeBasis` and `ansatz::sbp::PolynomialOperator` satisfy it.
+///
+/// @tparam B Type of the basis.
+template <class B>
+concept PolynomialBasis1D = Basis1D<B> && requires(const B& basis) {
+  { basis.nodes() } -> std::convertible_to<linalg::SmallVector<double, B::node_count>>;
+};
+
 /// The polynomials through values at the nodes of one rule, integrated with another rule.
 ///
 /// ```cpp
