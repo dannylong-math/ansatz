@@ -112,6 +112,43 @@ static_assert(ode::TimeStepLimit<Limit, Vector>);
 static_assert(not ode::TimeStepLimit<ReturnsLimit, Vector>);
 static_assert(not ode::TimeStepLimit<Residual, Vector>);
 
+struct Fixed {
+  ode::EvaluationResult apply(const Vector& r, Vector& z);
+};
+struct WithUpdates : Fixed {
+  ode::EvaluationResult update_state(double t, const Vector& u, const Vector& u_dot);
+  ode::EvaluationResult update_shift(double shift);
+};
+struct WrongStateUpdate : Fixed {
+  void update_state(double t, const Vector& u, const Vector& u_dot);
+};
+struct WrongShiftUpdate : Fixed {
+  bool update_shift(double shift);
+};
+struct WithoutRate : Fixed {
+  ode::EvaluationResult update_state(double t, const Vector& u);
+};
+struct UpdateChangesState : Fixed {
+  ode::EvaluationResult update_state(double t, Vector& u, const Vector& u_dot);
+};
+struct ShiftOfVector : Fixed {
+  ode::EvaluationResult update_shift(const Vector& shift);
+};
+static_assert(ode::Preconditioner<Fixed, Vector>);
+static_assert(not ode::HasStateUpdate<Fixed, Vector>);
+static_assert(not ode::HasShiftUpdate<Fixed>);
+static_assert(ode::Preconditioner<WithUpdates, Vector>);
+static_assert(ode::HasStateUpdate<WithUpdates, Vector>);
+static_assert(ode::HasShiftUpdate<WithUpdates>);
+static_assert(not ode::Preconditioner<WrongStateUpdate, Vector>,
+              "or it would be left out silently");
+static_assert(not ode::Preconditioner<WrongShiftUpdate, Vector>);
+static_assert(not ode::Preconditioner<WithoutRate, Vector>);
+static_assert(not ode::Preconditioner<UpdateChangesState, Vector>);
+static_assert(not ode::Preconditioner<ShiftOfVector, Vector>);
+static_assert(not ode::Preconditioner<Residual, Vector>);
+static_assert(not ode::Preconditioner<Fixed, archetype::Vector<>>);
+
 static_assert(ode::OutputMode<ode::Accumulate>);
 static_assert(ode::OutputMode<ode::Overwrite>);
 static_assert(not ode::OutputMode<Residual>);
@@ -134,6 +171,10 @@ const suite<"callbacks"> callbacks_suite = [] {
   };
   tag("fn:ansatz::ode::StatePostprocessor") / tag("fn:ansatz::ode::Postprocessor") /
       "tell which functions may change the state"_test = [] {
+    expect(true) << "or this does not compile";
+  };
+  tag("fn:ansatz::ode::Preconditioner") / tag("fn:ansatz::ode::HasStateUpdate") /
+      tag("fn:ansatz::ode::HasShiftUpdate") / "tell what a preconditioner can update"_test = [] {
     expect(true) << "or this does not compile";
   };
 };

@@ -130,6 +130,89 @@ concept JacobianVectorProduct =
       { jvp(t, u, u_dot, v, v_dot, out) } -> std::same_as<EvaluationResult>;
     };
 
+/// A `Preconditioner` that has data for one state, which are expensive to compute.
+///
+/// `p.update_state(t, u, u_dot)` computes them for the time, the state and its time derivative at
+/// which the solver starts. The derivatives of an `ImplicitResidual` with respect to `u` and
+/// `u_dot` at this state go here.
+///
+/// @tparam P Type of the preconditioner.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class P, class V, class Time = double>
+concept HasStateUpdate = requires(P& p, Time t, const V& u, const V& u_dot) {
+  { p.update_state(t, u, u_dot) } -> std::same_as<EvaluationResult>;
+};
+
+/// A `Preconditioner` that depends on the size of the step.
+///
+/// `p.update_shift(shift)` sets the factor \f$\sigma\f$ in the definition of `Preconditioner`.
+/// After `update_state`, it is always called too, even with the same shift.
+///
+/// @tparam P Type of the preconditioner.
+/// @tparam Time Type of the shift, which is 1 / time.
+template <class P, class Time = double>
+concept HasShiftUpdate = requires(P& p, Time shift) {
+  { p.update_shift(shift) } -> std::same_as<EvaluationResult>;
+};
+
+/// An object that roughly solves linear systems with the Jacobian of an implicit step, so that the
+/// linear solver needs fewer iterations.
+///
+/// `p.apply(r, z)` sets every entry of `z` that this rank owns to a rough solution of
+///
+/// \f[
+///   \left(\frac{\partial F}{\partial u} + \sigma \frac{\partial F}{\partial \dot u}\right) z = r
+/// \f]
+///
+/// for an `ImplicitResidual` \f$F\f$. The shift \f$\sigma\f$ says how the time derivative follows
+/// from the state. For the backward Euler method, it is 1 / (size of the step).
+///
+/// Two functions are optional: `update_state`, see `HasStateUpdate`, and `update_shift`, see
+/// `HasShiftUpdate`. They are separate because the size of the step changes often, and the part of
+/// a preconditioner that depends on the state only is usually the expensive one. The time stepper
+/// calls them only from time to time, as an old preconditioner often still works.
+///
+/// ```cpp
+/// // u' = -k u^2 for each number on its own, for which this is exact
+/// struct Diagonal {
+///   ode::EvaluationResult update_state(double, const Vector& u, const Vector&) {
+///     slope = 2 * k * u;
+///     return core::ok();
+///   }
+///   ode::EvaluationResult update_shift(double new_shift) {
+///     shift = new_shift;
+///     return core::ok();
+///   }
+///   ode::EvaluationResult apply(const Vector& r, Vector& z) {
+///     for (std::size_t i = 0; i < r.owned_values().size(); ++i) {
+///       z.owned_values()[i] = r.owned_values()[i] / (slope.owned_values()[i] + shift);
+///     }
+///     return core::ok();
+///   }
+///   double k;
+///   Vector slope;
+///   double shift = 0;
+/// };
+/// ```
+///
+/// @tparam P Type of the preconditioner.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class P, class V, class Time = double>
+concept Preconditioner =
+    core::DistributedVector<V> &&
+    requires(P& p, const V& r, V& z) {
+      { p.apply(r, z) } -> std::same_as<EvaluationResult>;
+    } &&
+    // An update with a wrong type is a mistake, and not the same as none. The second line of each
+    // finds other parameters, but not in templates and overloaded functions.
+    (HasStateUpdate<P, V, Time> ||
+     !(requires { &P::update_state; } ||
+       requires(P& p, Time t, const V& u, const V& u_dot) { p.update_state(t, u, u_dot); })) &&
+    (HasShiftUpdate<P, Time> ||
+     !(requires { &P::update_shift; } || requires(P& p, Time shift) { p.update_shift(shift); }));
+
 /// Says how much an error in each unknown matters, in place of the tolerances in the settings.
 ///
 /// `error_weights(u, weights)` sets each entry of `weights` to 1 / (acceptable error of that entry
