@@ -16,6 +16,7 @@
 #include <ansatz/eos/equation_of_state.hpp>
 #include <ansatz/eos/gas_constant.hpp>
 #include <ansatz/eos/nasa_7.hpp>
+#include <ansatz/eos/nasa_9.hpp>
 #include <ansatz/eos/temperature_from_energy.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 
@@ -27,6 +28,7 @@
 #include "fugacity_reference.hpp"
 #include "interactions.hpp"
 #include "nasa_7_reference.hpp"
+#include "nasa_9_reference.hpp"
 #include "real_molecules.hpp"
 
 namespace fluids {
@@ -123,7 +125,14 @@ struct Nasa7Mixture {
   static constexpr auto concentrations = Mixture::concentrations;
 };
 
+// The same up to 20000 K, with other formulas above 1000 and 6000 K.
+struct Nasa9Mixture {
+  static constexpr eos::TemperatureRange range{.lower = 200, .upper = 20000};
+  static auto gas() { return eos::EquationOfState{eos::Nasa9{nasa_9_reference::species}}; }
+  static constexpr auto concentrations = Mixture::concentrations;
+};
+
 using all = std::tuple<OneSpecies, Mixture, RealMixture, VibratingMixture, VanDerWaalsMixture,
-                       PengRobinsonMixture, Nasa7Mixture>;
+                       PengRobinsonMixture, Nasa7Mixture, Nasa9Mixture>;
 
 }  // namespace fluids
