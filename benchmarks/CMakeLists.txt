@@ -65,6 +65,7 @@ endfunction()
 
 ansatz_benchmark(simd simd.cpp LIBRARIES ansatz::core ansatz::linalg comparison_libraries)
 ansatz_benchmark(reaction reaction.cpp LIBRARIES ansatz::derivatives ansatz::linalg comparison_libraries)
+ansatz_benchmark(temperature temperature.cpp LIBRARIES ansatz::eos)
 # The vector functions of glibc, for the exp and log of Clang. Without them, it calls the usual
 # functions for each lane.
 find_library(ANSATZ_LIBMVEC mvec)
