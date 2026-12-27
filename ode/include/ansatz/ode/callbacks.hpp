@@ -21,6 +21,8 @@
 #include <ansatz/core/vector.hpp>
 
 #include <concepts>
+#include <cstddef>
+#include <span>
 
 namespace ansatz::ode {
 
@@ -128,6 +130,80 @@ concept JacobianVectorProduct =
     core::DistributedVector<V> &&
     requires(F& jvp, Time t, const V& u, const V& u_dot, const V& v, const V& v_dot, V& out) {
       { jvp(t, u, u_dot, v, v_dot, out) } -> std::same_as<EvaluationResult>;
+    };
+
+/// An `ImplicitResidual` that can also compute the residuals at all nodes of a time slab in one call.
+///
+/// `residual(t, u, u_dot, out)` gets spans with one time or vector for each node, and means the same
+/// as a call for each of them. So the function can compute once what the nodes share, or work on all
+/// of them in one loop over the cells. It is optional: a function object has it as a second
+/// `operator()`, and the time stepper uses it for each slab with more than one node.
+///
+/// ```cpp
+/// struct Decay { // u' = -k u
+///   ode::EvaluationResult operator()(double, const Vector& u, const Vector& u_dot,
+///                                    Vector& out) const {
+///     out += u_dot + k * u;
+///     return core::ok();
+///   }
+///   ode::EvaluationResult operator()(std::span<const double> t, std::span<const Vector> u,
+///                                    std::span<const Vector> u_dot, std::span<Vector> out) const {
+///     for (std::size_t node = 0; node < t.size(); ++node) out[node] += u_dot[node] + k * u[node];
+///     return core::ok();
+///   }
+///   double k;
+/// };
+/// ```
+///
+/// A function that communicates finishes all nodes also after a failure of one. A lambda whose
+/// parameters are all `auto` seems to have this form too, so name their types.
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+/// @tparam Extent Number of nodes if the spans have it in their type. A function for a fixed number
+///   is used for slabs with as many nodes only.
+template <class F, class V, class Time = double, std::size_t Extent = std::dynamic_extent>
+concept SlabImplicitResidual =
+    ImplicitResidual<F, V, Time> &&
+    requires(F& residual, std::span<const Time, Extent> t, std::span<const V, Extent> u,
+             std::span<V, Extent> out) {
+      { residual(t, u, u, out) } -> std::same_as<EvaluationResult>;
+    };
+
+/// A `JacobianVectorProductSetup` that can also prepare for all nodes of a time slab in one call.
+///
+/// `setup(t, u, u_dot)` gets spans as `SlabImplicitResidual` does. It is used only together with a
+/// `SlabJacobianVectorProduct`, which then finds the data of all nodes.
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+/// @tparam Extent Number of nodes if the spans have it in their type.
+template <class F, class V, class Time = double, std::size_t Extent = std::dynamic_extent>
+concept SlabJacobianVectorProductSetup =
+    JacobianVectorProductSetup<F, V, Time> &&
+    requires(F& setup, std::span<const Time, Extent> t, std::span<const V, Extent> u) {
+      { setup(t, u, u) } -> std::same_as<EvaluationResult>;
+    };
+
+/// A `JacobianVectorProduct` that can also compute the products at all nodes of a time slab in one
+/// call.
+///
+/// `jvp(t, u, u_dot, v, v_dot, out)` gets spans as `SlabImplicitResidual` does. If there is a setup
+/// too, but not as a `SlabJacobianVectorProductSetup`, only the form for one node is used, with a
+/// setup before each product.
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+/// @tparam Extent Number of nodes if the spans have it in their type.
+template <class F, class V, class Time = double, std::size_t Extent = std::dynamic_extent>
+concept SlabJacobianVectorProduct =
+    JacobianVectorProduct<F, V, Time> &&
+    requires(F& jvp, std::span<const Time, Extent> t, std::span<const V, Extent> u,
+             std::span<V, Extent> out) {
+      { jvp(t, u, u, u, u, out) } -> std::same_as<EvaluationResult>;
     };
 
 /// A `Preconditioner` that has data for one state, which are expensive to compute.

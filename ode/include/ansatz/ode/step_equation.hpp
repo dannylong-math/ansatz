@@ -25,6 +25,14 @@ template <core::DistributedVector V> struct ImplicitFunctions {
   std::function<EvaluationResult(double, const V&, const V&)> jvp_setup; // or empty
   std::function<EvaluationResult(double, const V&, const V&, const V&, const V&, V&)> jvp;
   std::function<EvaluationResult(const V&, V&)> precondition; // or empty
+
+  // The same for all nodes of a slab in one call. Each can be empty.
+  using Times = std::span<const double>;
+  using In = std::span<const V>;
+  using Out = std::span<V>;
+  std::function<EvaluationResult(Times, In, In, Out)> slab_residual;
+  std::function<EvaluationResult(Times, In, In)> slab_jvp_setup;
+  std::function<EvaluationResult(Times, In, In, In, In, Out)> slab_jvp;
 };
 
 // How often each of them was called.
@@ -75,6 +83,10 @@ template <core::DistributedVector V> struct NodeEquations {
 
   EvaluationResult residual(In u, Out out) {
     differentiate(u, &start, work);
+    if (functions.slab_residual) {
+      ++counts.residual;
+      return functions.slab_residual(times(), u, work, out);
+    }
     return for_each_node([&](std::size_t k) {
       ++counts.residual;
       return functions.residual(time_of(k), u[k], work[k], out[k]);
@@ -82,11 +94,19 @@ template <core::DistributedVector V> struct NodeEquations {
   }
   EvaluationResult jvp_setup(In u) {
     differentiate(u, &start, u_dot);
+    if (functions.jvp_setup && has_slab_products()) {
+      ++counts.jvp_setup;
+      return functions.slab_jvp_setup(times(), u, u_dot);
+    }
     if (must_repeat_setup()) return core::ok();
     return for_each_node([&](std::size_t k) { return set_up_node(u, k); });
   }
   EvaluationResult jvp(In u, In v, Out out) {
     differentiate(v, nullptr, work);
+    if (has_slab_products()) {
+      ++counts.jvp;
+      return functions.slab_jvp(times(), u, u_dot, v, work, out);
+    }
     return for_each_node([&](std::size_t k) {
       return (must_repeat_setup() ? set_up_node(u, k) : EvaluationResult(core::ok())).and_also([&] {
         ++counts.jvp;
@@ -98,6 +118,11 @@ template <core::DistributedVector V> struct NodeEquations {
     return for_each_node([&](std::size_t k) { return functions.precondition(r[k], z[k]); });
   }
 
+  // Whether the products are those for all nodes. They cannot use the data of a setup for one node,
+  // nor the other way round.
+  [[nodiscard]] bool has_slab_products() const {
+    return functions.slab_jvp && (functions.slab_jvp_setup || !functions.jvp_setup);
+  }
   // Whether each product needs a setup of its own: the functions for a single node keep the data
   // of one state only, and that of the next node would replace them.
   [[nodiscard]] bool must_repeat_setup() const {
@@ -110,6 +135,10 @@ template <core::DistributedVector V> struct NodeEquations {
   }
   // Exactly the end of the step for the last node.
   [[nodiscard]] double time_of(std::size_t k) const { return end - (1 - scheme.nodes[k]) * dt; }
+  [[nodiscard]] std::span<const double> times() {
+    for (std::size_t k = 0; k < scheme.nodes.size(); ++k) node_times[k] = time_of(k);
+    return std::span<const double>(node_times).first(scheme.nodes.size());
+  }
 
   // Calls a function for all nodes, also after a failure, as other ranks wait for this one.
   EvaluationResult for_each_node(const auto& f) const {
@@ -145,6 +174,7 @@ template <core::DistributedVector V> struct NodeEquations {
   Out u_dot;      // belongs to the state of the last jvp_setup, whatever else is called after it
   Out work;
   ImplicitCounts counts{};
+  std::array<double, max_slab_nodes> node_times{}; // from times()
 };
 
 // The vectors of all nodes in an unknown U of a solver: a single vector, or one with blocks.
