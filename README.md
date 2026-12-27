@@ -24,8 +24,9 @@ To use ansatz in a CMake project, add it with `add_subdirectory` or `FetchConten
 link to `ansatz::ansatz`. That also loads the Enzyme plugin, so build with `-O1` or higher,
 but not `-Os`, with which second derivatives do not compile. Without derivatives, link to
 `ansatz::core` instead, which works in any build. The options for Enzyme apply to every
-file of a target that links to `ansatz::ansatz` or `ansatz::derivatives`. Configure your
-project with the same two variables set.
+file of a target that links to `ansatz::ansatz` or `ansatz::derivatives`, or to `ansatz::eos` or
+`ansatz::chem`, which need derivatives for the properties of gases and the rates of reactions.
+Configure your project with the same two variables set.
 
 MPI is optional. To run on many processes, install any library with MPI 3.0 or newer, set
 `ANSATZ_MPI`, and link to `ansatz::core_mpi` as well.

@@ -5,6 +5,8 @@
 // checked by functions like check_vector, in the tests of the type.
 
 #include <boost/ut.hpp>
+#include <ansatz/chem/arrhenius.hpp>
+#include <ansatz/chem/concepts.hpp>
 #include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/core/vector.hpp>
@@ -28,6 +30,7 @@
 
 namespace {
 using namespace boost::ut;
+namespace chem = ansatz::chem;
 namespace core = ansatz::core;
 namespace eos = ansatz::eos;
 namespace linalg = ansatz::linalg;
@@ -62,6 +65,10 @@ static_assert(eos::IdealModel<eos::Nasa9<1, 2>>);
 static_assert(eos::IdealModel<eos::Nasa9<3, 3>>);
 static_assert(eos::HelmholtzModel<eos::VanDerWaals<2>>);
 static_assert(eos::HelmholtzModel<eos::PengRobinson<2>>);
+
+static_assert(chem::RateModel<chem::Arrhenius>);
+static_assert(chem::ThermoModel<eos::EquationOfState<eos::ConstantHeatCapacity<1>>>);
+static_assert(chem::ThermoModel<eos::EquationOfState<eos::Nasa7<3>, eos::PengRobinson<3>>>);
 
 static_assert(phys::FunctionSpace<mesh::FunctionSpace<1, mesh::ContinuousNodes<1>>>);
 static_assert(phys::FunctionSpace<mesh::FunctionSpace<3, mesh::ContinuousNodes<4>, 5>>);

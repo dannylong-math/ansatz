@@ -1,0 +1,90 @@
+---
+title: chem
+description: Rates of chemical reactions that fit the equation of state.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::chem` calculates how fast reactions produce and consume each species at one point. It takes
+the concentrations [mol/m^3], the temperature [K] and an equation of state. All numbers are in SI
+units.
+
+## Write down a mechanism
+
+Name the species, and write the reactions as in a book:
+
+<CppSnippet file="guides/chem_tests.cpp" tag="mechanism" />
+
+- The order of the names is that of the concentrations, and so that of the species in the equation of
+  state.
+- Every reaction runs in both directions. The rate constant is for the one from left to right.
+- `M` is any molecule. It takes part in a collision and stays as it is. The numbers behind the
+  rate constant say how much better or worse than others some species do this. Without a number, a
+  species counts as 1. Write `M` last on both sides.
+
+`ansatz::chem::Arrhenius` is the formula `A T^b exp(-Ea / (R T))`. Tables often use centimeters and
+calories, and its description lists the factors for them. For another formula, write a class like it:
+`ansatz::chem::RateModel` says what it needs.
+
+The compiler rejects an equation with `M` on one side only, and `1.5 * O2`: numbers of molecules are
+integers. It does not know the atoms of a species, so an equation can still be wrong. The next
+example shows how to notice that.
+
+## Calculate the rates
+
+`ansatz::chem::Kinetics` calculates the rates of a mechanism:
+
+<CppSnippet file="guides/chem_tests.cpp" tag="rates" />
+
+- `ansatz::chem::check_masses` compares the mass on both sides of each reaction. So it finds
+  unbalanced equations, and a gas with its species in another order than the mechanism. Without it,
+  both would give wrong rates and no error. It cannot tell apart species with the same molar mass,
+  such as isomers, or with almost the same, such as N2 and CO.
+- The rates cannot fail for a valid state, so `production_rates` returns no error code. Check the
+  state before, as here. `is_valid` rejects every negative concentration, even -1e-30 from rounding.
+  Without the check, the rates of a slightly negative concentration are finite: the formulas go on,
+  and a reaction with one negative reactant runs backwards.
+
+The equation of state can be any `ansatz::eos::EquationOfState`, see the
+[guide of `eos`](/ansatz/guides/eos/). Its species need their enthalpies and entropies of formation,
+as in the tables for `ansatz::eos::Nasa7` and `ansatz::eos::Nasa9`. The entropies belong to a
+pressure, 1 bar or 1 atm, which is a part of these data. Nothing in the mechanism depends on it.
+
+A species may be absent. Rates and their derivatives are finite there, also for reactions that
+produce it.
+
+`reaction_rates` returns the rates of each reaction in both directions instead, for example to find
+out which ones matter.
+
+## Equilibrium
+
+A table of rate constants has only those from left to right. The rates back follow from the chemical
+potentials of the equation of state. So two things are true for every gas, up to rounding:
+
+- In chemical equilibrium, every reaction is as fast in one direction as in the other.
+- No reaction consumes entropy.
+
+## Dense gases
+
+In a dense gas, molecules attract each other and take up room. There are two forms of the rates:
+
+<CppSnippet file="guides/chem_tests.cpp" tag="dense" />
+
+| Form | Rates are proportional to |
+| --- | --- |
+| `mass_action::concentration`, the default | concentrations |
+| `mass_action::activity` | fugacities divided by `R T` |
+
+Both have the same equilibrium, but approach it at different speeds. For an ideal gas they are the
+same. `M` counts by its concentration in both. This is a choice, and does not change the
+equilibrium, as `M` multiplies both directions by the same number.
+
+## Derivatives
+
+`ansatz::core::jacobian` gives the matrix that an implicit solver needs. Put all variables in one
+vector:
+
+<CppSnippet file="guides/chem_tests.cpp" tag="jacobian" />
+
+Programs link to the CMake target <code>ansatz::chem</code> or <code>ansatz::ansatz</code>, and need a
+build with `-O1` or higher, but not `-Os`.
