@@ -49,6 +49,13 @@ double limited_potential(std::size_t i, double T) {
   return h - T * entropy - R * T;
 }
 
+// The same for any ideal gas, from the chemical potential at 1e-30 mol/m^3 without the last R T.
+template <class Real>
+double absent_potential(double at_smallest, double T) {
+  constexpr double R = 8.31446261815324;
+  return at_smallest + (property_checks::is_single<Real> ? 12 * std::log(10) * R * T : 0);
+}
+
 // Calculated with the library Fugacity (commit 5d25e4d), except for absent species.
 template <class Real>
 const std::array<State<3>, 4> states{{

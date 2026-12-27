@@ -216,6 +216,13 @@ set_source_files_properties(eos/ideal_gas_properties_native_tests.cpp
 ansatz_test(eos/ideal_gas_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 set_source_files_properties(eos/ideal_gas_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(eos/ideal_gas_tests.cpp LIBRARIES ansatz::eos)
+ansatz_test(eos/nasa_7_tests.cpp LIBRARIES ansatz::eos)
+ansatz_test(eos/nasa_properties_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::eos misaligned_malloc)
+set_source_files_properties(eos/nasa_properties_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+ansatz_test(eos/nasa_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
+set_source_files_properties(eos/nasa_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(eos/needed_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(eos/peng_robinson_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/properties_tests.cpp LIBRARIES ansatz::eos)
