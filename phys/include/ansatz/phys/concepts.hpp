@@ -58,8 +58,8 @@ concept Topology = requires(const M& mesh) {
 ///   that of the cells.
 ///
 /// Spaces on the same mesh number the cells in the same way. If their batches say which cells are
-/// interior, as an `ansatz::core::InteriorFirstBatchList`, this holds for the fields of all spaces on
-/// the mesh.
+/// interior, as an `ansatz::core::InteriorFirstBatchList`, this holds for the fields of all spaces
+/// on the mesh.
 ///
 /// @tparam S Type of the space.
 template <class S>
@@ -73,20 +73,46 @@ concept FunctionSpace = requires(const S& space) {
 
 namespace detail {
 
-template <class P>
-concept HasSetup = requires(const P& physics) {
-  { physics.setup_steps() } -> StepList;
+// The lists of steps that a method can have. `get` calls the function for one, with the time if the
+// function takes it.
+struct SetupList {
+  static auto get(auto& physics) -> decltype(physics.setup_steps()) {
+    return physics.setup_steps();
+  }
+};
+struct ExplicitList {
+  static auto get(auto& physics) -> decltype(physics.explicit_residual_steps()) {
+    return physics.explicit_residual_steps();
+  }
+  static auto get(auto& physics, double t) -> decltype(physics.explicit_residual_steps(t)) {
+    return physics.explicit_residual_steps(t);
+  }
+};
+struct ImplicitList {
+  static auto get(auto& physics) -> decltype(physics.implicit_residual_steps()) {
+    return physics.implicit_residual_steps();
+  }
+  static auto get(auto& physics, double t) -> decltype(physics.implicit_residual_steps(t)) {
+    return physics.implicit_residual_steps(t);
+  }
 };
 
-template <class P>
+template <class P, class List>
 concept HasStepsInTime = requires(const P& physics, double t) {
-  { physics.explicit_residual_steps(t) } -> StepList;
+  { List::get(physics, t) } -> StepList;
 };
 
-template <class P>
-concept HasSteps = requires(const P& physics) {
-  { physics.explicit_residual_steps() } -> StepList;
+template <class P, class List>
+concept HasSteps = HasStepsInTime<P, List> || requires(const P& physics) {
+  { List::get(physics) } -> StepList;
 };
+
+// Whether a list can be used, or is not there at all. A function for one that is not `const`, or
+// returns something else, is a mistake, and not the same as none.
+template <class P, class List>
+concept HasStepsOrNone =
+    HasSteps<P, List> || !(requires(P& physics) { List::get(physics); } ||
+                           requires(P& physics, double t) { List::get(physics, t); });
 
 } // namespace detail
 
@@ -100,12 +126,17 @@ concept HasSteps = requires(const P& physics) {
 /// - `lanes` is how many cells its kernels compute at once.
 /// - `auxiliary_fields()` declares the fields that it needs for intermediate results. The
 ///   `std::tuple` can be empty.
-/// - `explicit_residual_steps()` returns the steps that compute the time derivative of the state.
-///   They are created anew for each residual. If they depend on the time, such as a source, the
-///   function takes it: `explicit_residual_steps(t)`, with a `double`.
+/// - `explicit_residual_steps()` returns the steps that compute the time derivative of the state,
+///   for explicit time stepping.
+/// - `implicit_residual_steps()` returns those that compute \f$F(t, u, \dot u)\f$, for implicit
+///   time stepping. A method has at least one of the two lists. With both, the same object serves
+///   explicit and implicit runs.
 /// - `setup_steps()` is optional. It returns steps that run once before the first residual, and
 ///   again after a change of the size. They compute auxiliary fields that do not depend on the
 ///   state, such as a mass matrix, and can use no other fields.
+///
+/// Steps are created anew for each residual. If those of a residual depend on the time, such as a
+/// source, their function takes it: `explicit_residual_steps(t)`, with a `double`.
 ///
 /// These functions are `const`.
 ///
@@ -114,7 +145,9 @@ template <class P>
 concept CellPhysics = core::RealNumber<typename P::value_type> && requires(const P& physics) {
   typename std::bool_constant<(P::component_count >= 1 && P::lanes >= 1)>;
   { physics.auxiliary_fields() } -> AuxiliaryFieldList;
-} && (detail::HasStepsInTime<P> || detail::HasSteps<P>) &&
-                      (detail::HasSetup<P> || !requires(P& physics) { physics.setup_steps(); });
+} && (detail::HasSteps<P, detail::ExplicitList> || detail::HasSteps<P, detail::ImplicitList>) &&
+                      detail::HasStepsOrNone<P, detail::SetupList> &&
+                      detail::HasStepsOrNone<P, detail::ExplicitList> &&
+                      detail::HasStepsOrNone<P, detail::ImplicitList>;
 
 } // namespace ansatz::phys

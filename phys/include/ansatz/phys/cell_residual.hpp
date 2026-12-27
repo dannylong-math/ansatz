@@ -20,6 +20,7 @@
 #include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <tuple>
@@ -98,21 +99,15 @@ inline constexpr bool is_first_to_write = []<std::size_t... Before>(
   return (!std::same_as<Result, typename std::tuple_element_t<Before, Steps>::result> && ...);
 }(std::make_index_sequence<I>());
 
-template <class Physics>
-[[nodiscard]] auto setup_steps([[maybe_unused]] const Physics& physics) {
-  if constexpr (HasSetup<Physics>) {
-    return physics.setup_steps();
+// The steps of a list, or none if the method does not have it.
+template <class List, class Physics>
+[[nodiscard]] auto steps_of([[maybe_unused]] const Physics& physics, [[maybe_unused]] double t) {
+  if constexpr (HasStepsInTime<Physics, List>) {
+    return List::get(physics, t);
+  } else if constexpr (HasSteps<Physics, List>) {
+    return List::get(physics);
   } else {
     return std::tuple();
-  }
-}
-
-template <class Physics>
-[[nodiscard]] auto explicit_steps(const Physics& physics, [[maybe_unused]] double t) {
-  if constexpr (HasStepsInTime<Physics>) {
-    return physics.explicit_residual_steps(t);
-  } else {
-    return physics.explicit_residual_steps();
   }
 }
 
@@ -126,6 +121,16 @@ template <class Physics>
 /// registry.connect(residual); // creates the arrays that the method needs
 /// stepper.add_explicit_residual<ode::Overwrite>(std::ref(residual));
 /// ```
+///
+/// For an implicit method, the same object is the residual \f$F(t, u, \dot u)\f$, if the physics
+/// has one:
+///
+/// ```cpp
+/// stepper.add_implicit_residual<ode::Overwrite>(std::ref(residual));
+/// ```
+///
+/// The solver of the steps works on all nodes of a time slab. A program that creates it includes
+/// `<ansatz/linalg/block_basis.hpp>` too, see `ansatz::ode::TimeStepper::slab_layout`.
 ///
 /// The registry and the time stepper refer to this object, so it stays at its place in memory: it
 /// can be neither copied nor moved.
@@ -198,15 +203,16 @@ public:
           return StoredFields{detail::StoredField{field, create_vector(registry, field)}...};
         },
         physics_.auxiliary_fields());
-    auto setup_scratch = SetupScratch::create(registry);
-    auto explicit_scratch = ExplicitScratch::create(registry);
+    auto setup_scratch = Scratch<detail::SetupList>::create(registry);
+    auto explicit_scratch = Scratch<detail::ExplicitList>::create(registry);
+    auto implicit_scratch = Scratch<detail::ImplicitList>::create(registry);
     storage_ = std::make_unique<Storage>(std::move(auxiliary), std::move(setup_scratch),
-                                         std::move(explicit_scratch));
+                                         std::move(explicit_scratch), std::move(implicit_scratch));
     is_set_up_ = false; // the arrays are new
   }
 
-  /// Replaces the equations and the method, such as for another size of the cells or other spaces of
-  /// auxiliary fields. The next residual prepares again.
+  /// Replaces the equations and the method, such as for another size of the cells or other spaces
+  /// of auxiliary fields. The next residual prepares again.
   ///
   /// If the size of the state or of an auxiliary field changes, call
   /// `ansatz::core::MemoryRegistry::resize` afterwards, as described at this class.
@@ -245,36 +251,77 @@ public:
   /// @param t The time, for methods whose steps depend on it.
   /// @param u The state. Its ghost values are refreshed.
   /// @param[out] u_dot The time derivative. What it held before does not matter, as the first step
-  ///   that writes it replaces that, or starts with 0 if it is a `field_operation`. Auxiliary fields
-  ///   keep their values from one residual to the next until a step writes them.
+  ///   that writes it replaces that, or starts with 0 if it is a `field_operation`. Auxiliary
+  ///   fields keep their values from one residual to the next until a step writes them.
   /// @return A success, or the first failure on this rank.
   /// @throws core::FatalError if a vector has another layout than the state, or if a function space
   ///   and its layout do not have the same size.
-  /// @pre The registry has called `create_storage` and allocated its arrays.
-  result_type operator()(double t, const vector_type& u, vector_type& u_dot) {
-    assert(storage_ != nullptr && "a CellResidual was used before MemoryRegistry::connect");
-    if (!(u.layout() == layout_) || !(u_dot.layout() == layout_)) {
-      core::fatal("a residual was called with a vector that does not have the layout of the state");
-    }
-    require_size_of_space();
-    std::apply([&](const auto&... stored) { (require_size_of_space(stored), ...); },
-               storage_->auxiliary);
-    if (result_type ready = set_up(); !ready) return ready;
-    return run(detail::explicit_steps(physics_, t), storage_->explicit_scratch,
+  /// @pre The registry has called `create_storage` and allocated its arrays. The output is another
+  ///   vector than the inputs.
+  result_type operator()(double t, const vector_type& u, vector_type& u_dot)
+    requires detail::HasSteps<Physics, detail::ExplicitList>
+  {
+    if (result_type ready = prepare({&u}, &u_dot); !ready) return ready;
+    return run(detail::steps_of<detail::ExplicitList>(physics_, t), storage_->explicit_scratch,
                std::tuple_cat(std::tuple(name_field<field::State>(u, space_->index_map()),
                                          name_field<field::Output>(u_dot, space_->index_map())),
                               name_auxiliary_fields()));
   }
 
+  /// Computes the residual \f$F(t, u, \dot u)\f$. This is an `ansatz::ode::ImplicitResidual`.
+  ///
+  /// All ranks call it together. What the explicit form says about failures holds here too.
+  ///
+  /// @param t The time, for methods whose steps depend on it.
+  /// @param u The state. Ghost values are refreshed, here and in `u_dot`, if a pass reads the
+  ///   field.
+  /// @param u_dot The time derivative of the state.
+  /// @param[out] out The residual. What it held before does not matter.
+  /// @return A success, or the first failure on this rank.
+  /// @throws core::FatalError if a vector has another layout than the state, or if a function space
+  ///   and its layout do not have the same size.
+  /// @pre The registry has called `create_storage` and allocated its arrays. The output is another
+  ///   vector than the inputs.
+  result_type operator()(double t, const vector_type& u, const vector_type& u_dot, vector_type& out)
+    requires detail::HasSteps<Physics, detail::ImplicitList>
+  {
+    if (result_type ready = prepare({&u, &u_dot}, &out); !ready) return ready;
+    return run(detail::steps_of<detail::ImplicitList>(physics_, t), storage_->implicit_scratch,
+               std::tuple_cat(
+                   std::tuple(name_field<field::State>(u, space_->index_map()),
+                              name_field<field::TimeDerivative>(u_dot, space_->index_map()),
+                              name_field<field::Output>(out, space_->index_map())),
+                   name_auxiliary_fields()));
+  }
+
+  /// Computes the residuals at all nodes of a time slab, one after the other. This is an
+  /// `ansatz::ode::SlabImplicitResidual`.
+  ///
+  /// @param t The time of each node.
+  /// @param u The state at each node.
+  /// @param u_dot The time derivative at each node.
+  /// @param[out] out The residual at each node.
+  /// @return A success, or the first failure on this rank. The other nodes are computed also after
+  ///   a failure.
+  /// @throws core::FatalError as the form for one node does, or if the spans have different sizes.
+  // TODO(benchmarks): one loop over the cells for all nodes, with one message for all ghost values.
+  result_type operator()(std::span<const double> t, std::span<const vector_type> u,
+                         std::span<const vector_type> u_dot, std::span<vector_type> out)
+    requires detail::HasSteps<Physics, detail::ImplicitList>
+  {
+    require_size_of_slab(t.size(), {u.size(), u_dot.size(), out.size()});
+    return for_each_node(t.size(),
+                         [&](std::size_t k) { return (*this)(t[k], u[k], u_dot[k], out[k]); });
+  }
+
 private:
-  /// The steps of the explicit residual.
-  using ExplicitSteps = decltype(detail::explicit_steps(std::declval<const Physics&>(), 0.0));
-  /// The steps that run before the first one.
-  using SetupSteps = decltype(detail::setup_steps(std::declval<const Physics&>()));
-  /// The scratch memory of the kernels of the setup.
-  using SetupScratch = detail::ScratchOf<SetupSteps, core::MemoryRegistry<B, C>>;
-  /// The scratch memory of the kernels of the explicit residual.
-  using ExplicitScratch = detail::ScratchOf<ExplicitSteps, core::MemoryRegistry<B, C>>;
+  /// The scratch memory of the kernels of a list.
+  ///
+  /// @tparam List The list.
+  template <class List>
+  using Scratch =
+      detail::ScratchOf<decltype(detail::steps_of<List>(std::declval<const Physics&>(), 0.0)),
+                        core::MemoryRegistry<B, C>>;
 
   /// The auxiliary fields with their values, as a `std::tuple`.
   using StoredFields =
@@ -284,9 +331,53 @@ private:
   /// Everything that takes memory from the registry.
   struct Storage {
     StoredFields auxiliary; ///< The auxiliary fields.
-    SetupScratch::type setup_scratch; ///< For each step of the setup.
-    ExplicitScratch::type explicit_scratch; ///< For each step of the explicit residual.
+    Scratch<detail::SetupList>::type setup_scratch;       ///< For the steps of the setup.
+    Scratch<detail::ExplicitList>::type explicit_scratch; ///< For those of the explicit residual.
+    Scratch<detail::ImplicitList>::type implicit_scratch; ///< For those of the implicit residual.
   };
+
+  /// Checks sizes, and runs the setup of the method unless that is done.
+  ///
+  /// @param inputs The vectors that the call reads. All need the layout of the state.
+  /// @param output The one that it writes, which is none of them, or null.
+  /// @return A success, or a failure on all ranks.
+  /// @throws core::FatalError if a size is wrong.
+  result_type prepare(std::initializer_list<const vector_type*> inputs, const vector_type* output) {
+    assert(storage_ != nullptr && "a CellResidual was used before MemoryRegistry::connect");
+    assert(!std::ranges::contains(inputs, output) && "a vector cannot be both input and output");
+    const auto has_layout = [this](const vector_type* x) { return x->layout() == layout_; };
+    if (!std::ranges::all_of(inputs, has_layout) || (output != nullptr && !has_layout(output))) {
+      core::fatal("a residual was called with a vector that does not have the layout of the state");
+    }
+    require_size_of_space();
+    std::apply([&](const auto&... stored) { (require_size_of_space(stored), ...); },
+               storage_->auxiliary);
+    return set_up();
+  }
+
+  /// Stops unless all spans of a call for a slab have the same size.
+  ///
+  /// @param nodes The number of times.
+  /// @param sizes The numbers of vectors.
+  /// @throws core::FatalError otherwise.
+  static void require_size_of_slab(std::size_t nodes, std::initializer_list<std::size_t> sizes) {
+    if (!std::ranges::all_of(sizes, [&](std::size_t size) { return size == nodes; })) {
+      core::fatal("a slab needs one time and one of each vector for every node");
+    }
+  }
+
+  /// Calls a function for each node of a slab, also after a failure, as other ranks may wait.
+  ///
+  /// @param nodes The number of nodes.
+  /// @param function Called as `function(k)` with the number of the node.
+  /// @return The first failure, or a success.
+  static result_type for_each_node(std::size_t nodes, const auto& function) {
+    result_type result = core::ok();
+    for (std::size_t k = 0; k < nodes; ++k) {
+      result = std::move(result).and_also([&] { return function(k); });
+    }
+    return result;
+  }
 
   /// Creates a vector for an auxiliary field.
   ///
@@ -406,11 +497,12 @@ private:
   ///
   /// @return A success, or a failure on all ranks.
   result_type set_up() {
-    if constexpr (detail::HasSetup<Physics>) {
+    if constexpr (detail::HasSteps<Physics, detail::SetupList>) {
       if (is_set_up_) return core::ok();
       result_type result = core::agree_on_failure(
           layout_.context(),
-          run(detail::setup_steps(physics_), storage_->setup_scratch, name_auxiliary_fields()));
+          run(detail::steps_of<detail::SetupList>(physics_, 0), storage_->setup_scratch,
+              name_auxiliary_fields()));
       is_set_up_ = static_cast<bool>(result);
       return result;
     } else {
@@ -424,8 +516,8 @@ private:
   /// @param scratch Their scratch memory.
   /// @param fields All fields that they can use.
   /// @return The first failure, or a success.
-  template <class... Steps, class Scratch, class Fields>
-  result_type run(const std::tuple<Steps...>& steps, Scratch& scratch, const Fields& fields) {
+  template <class... Steps, class StepScratches, class Fields>
+  result_type run(const std::tuple<Steps...>& steps, StepScratches& scratch, const Fields& fields) {
     result_type result = core::ok();
     [&]<std::size_t... I>(std::index_sequence<I...>) {
       ((result = std::move(result).and_also([&] {
@@ -445,9 +537,9 @@ private:
   /// @param fields All fields that it can use.
   /// @return Whether the kernel succeeded for all cells of this rank.
   template <bool IsFirst, core::Combine combine, class Kernel, class... Names, class Result,
-            class Scratch, class Fields>
+            class StepScratch, class Fields>
   result_type run_step(const CellPass<combine, Kernel, Reads<Names...>, Result>& pass,
-                       Scratch& scratch, const Fields& fields) {
+                       StepScratch& scratch, const Fields& fields) {
     const auto& result = detail::find_field<Result>(fields);
     if constexpr (IsFirst) {
       // TODO: a GPU has to do this in its own memory.
@@ -471,9 +563,10 @@ private:
   /// @param operation The step.
   /// @param fields All fields that it can use.
   /// @return What the function returns.
-  template <bool IsFirst, class Function, class... Names, class Result, class Scratch, class Fields>
+  template <bool IsFirst, class Function, class... Names, class Result, class StepScratch,
+            class Fields>
   result_type run_step(const FieldOperation<Function, Reads<Names...>, Result>& operation,
-                       Scratch& /*scratch*/, const Fields& fields) {
+                       StepScratch& /*scratch*/, const Fields& fields) {
     if constexpr (IsFirst && std::same_as<Result, field::Output>) {
       std::ranges::fill(detail::find_field<Result>(fields).vector->owned_values(), value_type(0));
     }

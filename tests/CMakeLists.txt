@@ -419,6 +419,7 @@ ansatz_test(phys/compressible_flux_tests.cpp LIBRARIES ansatz::phys)
 ansatz_test(phys/failures_mpi_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::phys)
 ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
+ansatz_test(phys/implicit_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/lumped_mass_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/pure_fluid_tests.cpp DERIVATIVES LIBRARIES ansatz::eos ansatz::phys)
 ansatz_test(phys/real_gas_flux_tests.cpp DERIVATIVES LIBRARIES ansatz::eos ansatz::phys)
