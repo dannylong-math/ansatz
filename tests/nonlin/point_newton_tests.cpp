@@ -1,5 +1,6 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/simd.hpp>
+#include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/nonlin/point_newton.hpp>
 #include <ansatz/nonlin/point_solve.hpp>
@@ -196,6 +197,34 @@ const suite<"newton at a point"> point_newton_suite = [] {
           expect(approx(x[0], 1.0, 1e-9));
         }
       };
+
+  tag("fn:ansatz::nonlin::solve_newton") / "stops at a guess that is exact"_test =
+      []<class T>() {
+        // Only rounding errors are left, and the steps of the unknowns go up and down.
+        ValueAndJacobian<T, 4> linear;
+        for (std::size_t i = 0; i < 4; ++i) {
+          for (std::size_t j = 0; j < 4; ++j) {
+            const T other = 1 / T(static_cast<float>(i + 2 * j + 3));
+            linear.jacobian[i, j] = i == j ? 5 + other : other;
+          }
+        }
+        for (int k = 1; k <= 200; ++k) {
+          const T size = T(static_cast<float>(k)) / 7;
+          const SmallVector<T, 4> solution{size, 1 / size, 3, -size * size};
+          // Added in another order than in the product, which would give a residual of exactly 0.
+          SmallVector<T, 4> right;
+          for (std::size_t i = 0; i < 4; ++i) {
+            for (std::size_t j = 4; j-- > 0;) right[i] += linear.jacobian[i, j] * solution[j];
+          }
+          const auto f = [&](const SmallVector<T, 4>& x) {
+            auto result = linear;
+            result.value = linear.jacobian * x - right;
+            return result;
+          };
+          SmallVector<T, 4> x = solution;
+          expect(solve_newton(f, x, {.max_iterations = 8}) == PointSolveError::none) << "k=" << k;
+        }
+      } | all_types{};
 
   tag("fn:ansatz::nonlin::solve_newton") /
       "a tolerance of 0 means as exact as rounding allows"_test = []<class T>() {

@@ -4,6 +4,7 @@
 
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/derivatives.hpp>
+#include <ansatz/core/math.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/linalg/small_lu.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
@@ -66,12 +67,34 @@ ANSATZ_FUNCTION ValueAndJacobian<T, N> value_and_jacobian_at(const F& f,
   }
 }
 
-// The largest absolute value, or NaN if one of the numbers is.
+// The largest absolute value. It can lose a NaN, so check the numbers as well.
 template <core::Number T, std::size_t N>
-ANSATZ_FUNCTION T max_norm(const linalg::SmallVector<T, N>& x) {
-  linalg::SmallVector<T, N> ones;
-  for (std::size_t i = 0; i < N; ++i) ones[i] = 1;
-  return x.weighted_max_norm(ones);
+ANSATZ_FUNCTION T largest(const linalg::SmallVector<T, N>& x) {
+  T result = core::abs(x[0]);
+  for (std::size_t i = 1; i < N; ++i) result = core::max(result, core::abs(x[i]));
+  return result;
+}
+
+// Whether a step is not larger than the last one, for each unknown on its own. The step of an
+// unknown that is far smaller than the others can grow without a change of the norms.
+//
+// The step before the last one counts too, and tiny steps always pass: at the solution only
+// rounding errors are left, which go up and down.
+template <core::Number T, std::size_t N>
+ANSATZ_FUNCTION auto steps_shrink(const linalg::SmallVector<T, N>& step,
+                                  const linalg::SmallVector<T, N>& last,
+                                  const linalg::SmallVector<T, N>& before_last,
+                                  const linalg::SmallVector<T, N>& at,
+                                  const PointSolveSettings<T>& settings) {
+  auto shrink = detail::largest(step) <= detail::largest(last);
+  if constexpr (N > 1) {
+    for (std::size_t i = 0; i < N; ++i) {
+      const T earlier = core::max(core::abs(last[i]), core::abs(before_last[i]));
+      const T tiny = detail::largest_last_step(settings, core::abs(at[i]));
+      shrink = shrink && core::abs(step[i]) <= core::max(earlier, tiny);
+    }
+  }
+  return shrink;
 }
 
 } // namespace detail
@@ -99,6 +122,11 @@ ANSATZ_FUNCTION T max_norm(const linalg::SmallVector<T, N>& x) {
 /// `PointSolveSettings`. So choose units in which all unknowns have a similar size, or a tolerance
 /// that suits the smallest one.
 ///
+/// A success can be wrong where a slope at the guess is finite, but larger by many orders of
+/// magnitude than at the solution, as the first steps are then tiny. The solve notices this if the
+/// steps of an unknown grow, but not if they are below the absolute tolerance, and in rare cases
+/// not at all.
+///
 /// With `Simd`, each lane has its own equations and guess. A lane that has finished keeps its
 /// solution while the others continue. The solution does not depend on the other lanes. If one lane
 /// fails, the solve fails.
@@ -122,31 +150,31 @@ solve_newton(const F& f, linalg::SmallVector<T, N>& x,
   using Mask = decltype(T() == T());
   Vector at = x;
   Mask active(true);
-  T last_step = 0;
+  Vector last_step;
+  Vector step_before;
   for (int i = 0; i < settings.max_iterations && core::any_of(active); ++i) {
     const auto [value, jacobian] = detail::value_and_jacobian_at(f, at);
-    // The difference is not 0 for infinity and NaN.
-    const T residual = detail::max_norm(value);
-    if (core::any_of(active && residual - residual != 0)) return PointSolveError::undefined_value;
+    if (core::any_of(active && !core::is_finite(value))) return PointSolveError::undefined_value;
 
     linalg::SmallLU<T, N> lu;
     const Mask singular = lu.factorize(jacobian);
     Vector step;
     lu.solve(value, step);
     const Vector next = at - step;
-    const T size = detail::max_norm(next);
 
     // At a solution the Jacobian may be singular. No step is needed there.
-    const Mask solved = residual == 0;
-    if (core::any_of(active && !solved && (singular || size - size != 0))) {
+    const Mask solved = detail::largest(value) == 0;
+    if (core::any_of(active && !solved && (singular || !core::is_finite(next)))) {
       return PointSolveError::singular_jacobian;
     }
     at = linalg::select(active && !singular, next, at);
     // A first small step proves nothing: f may only be steep there. The steps have to get smaller.
-    const T step_size = detail::max_norm(step);
-    const T tolerance = detail::largest_last_step(settings, size);
-    active = active && !solved && !(step_size <= tolerance && step_size <= last_step);
-    last_step = step_size;
+    const T tolerance = detail::largest_last_step(settings, detail::largest(next));
+    const Mask close = detail::largest(step) <= tolerance &&
+                       detail::steps_shrink(step, last_step, step_before, next, settings);
+    active = active && !solved && !close;
+    step_before = last_step;
+    last_step = step;
   }
   if (core::any_of(active)) return PointSolveError::too_many_iterations;
   x = at;
