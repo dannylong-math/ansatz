@@ -7,6 +7,8 @@
 #include <ansatz/core/with_derivative.hpp>
 
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <tuple>
 
 #include "derivative_error.hpp"
@@ -66,6 +68,34 @@ struct Temperature {
     return (dx[0] - x[0] / x[1] * dx[1]) / (x[1] * (Real(gas->a) + Real(gas->b) * T));
   }
 };
+
+constexpr core::WithDerivative own_exp{Exp{}};
+constexpr core::WithDerivative own_log{Log{}};
+
+// Derivatives of the temperature by energy and density, from e = rho (a T + b T^2 / 2).
+struct ByHand {
+  double e;
+  double rho;
+  double T = (std::sqrt(gas.a * gas.a + 2 * gas.b * e / rho) - gas.a) / gas.b;
+  double cv = gas.a + gas.b * T;
+
+  // By the energy per mass, u = e / rho.
+  double first = 1 / cv;
+  double second = -gas.b / (cv * cv * cv);
+
+  double slope(std::size_t j) const { return j == 0 ? first / rho : -first * e / (rho * rho); }
+  double curvature(std::size_t i, std::size_t j) const {
+    const std::array<double, 2> du{1 / rho, -e / (rho * rho)};
+    const double d2u = i + j == 0 ? 0 : i + j == 1 ? -1 / (rho * rho) : 2 * e / (rho * rho * rho);
+    return second * du[i] * du[j] + first * d2u;
+  }
+};
+
+template <class Real>
+ByHand by_hand(const std::array<Real, 2>& x, int lane) {
+  return {.e = derivative_checks::lane_of(x[0], lane),
+          .rho = derivative_checks::lane_of(x[1], lane)};
+}
 
 template <class Real>
 constexpr double largest_error = derivative_checks::is_single<Real> ? 1e-5 : 1e-8;
