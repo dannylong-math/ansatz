@@ -60,6 +60,16 @@ struct Line {
   Real derivative(Real /*x*/, Real dx) const { return Real(coefficients[1]) * dx; }
 };
 
+struct ScaledSquare {
+  template <class Real>
+  Real operator()(const std::array<Real, 2>& x) const { return x[0] * x[0] * x[1]; }
+
+  template <class Real>
+  Real derivative(const std::array<Real, 2>& x, const std::array<Real, 2>& dx) const {
+    return 2 * x[0] * dx[0] * x[1] + x[0] * x[0] * dx[1];
+  }
+};
+
 struct NotTriviallyCopyable : Square {
   NotTriviallyCopyable(const NotTriviallyCopyable& other) : Square(other) {}
 };
@@ -128,6 +138,27 @@ const suite<"with derivative, edge cases"> with_derivative_edge_suite = [] {
       y = square(x);
       return first + x * y + x - x * x * x * x;
     });
+  } | all_types{};
+
+  // The compiler could copy the constant as an integer, of which Enzyme knows no derivative.
+  tag("fn:ansatz::core::WithDerivative") / "a constant beside the variable"_test =
+      []<class Real>() {
+        expect_cubic<Real>([](Real x) {
+          return WithDerivative{ScaledSquare{}}(std::array<Real, 2>{x, 1}) * x + x;
+        });
+      } | std::tuple<float, Simd<float, 2>>{};
+
+  // The compiler unrolls the loop after Enzyme, and the calls use the same memory for their results.
+  tag("fn:ansatz::core::WithDerivative") / tag("fn:ansatz::core::gradient") /
+      "calls in a loop that can end early"_test = []<class Real>() {
+    const auto f = [](Real x) {  // x^8
+      for (int k = 0; k < 2; ++k) {
+        if (core::any_of(x > Real(100))) { return Real(0); }
+        x = square(x);
+      }
+      return x * x;
+    };
+    expect_all_lanes(gradient(f, Real(1.5F)), 8 * 17.0859375);
   } | all_types{};
 
   // As for a property at a temperature that a solve gives. The compiler does not inline a
