@@ -113,4 +113,10 @@ if(ANSATZ_MPI)
   ansatz_ranks_benchmark(memory RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::mesh)
   ansatz_ranks_benchmark(loops RANKS 1 2
                          LIBRARIES ansatz::core_alpaka ansatz::linalg ansatz::mesh ansatz::sbp ansatz::tensor)
+
+  # The scripts, with stand-ins for the commands of Slurm.
+  add_test(NAME benchmark_cluster_scripts
+    COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/cluster_test.sh" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
+  set_mpi_properties(benchmark_cluster_scripts 4)
+  set_property(TEST benchmark_cluster_scripts APPEND PROPERTY LABELS benchmark)
 endif()

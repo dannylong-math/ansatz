@@ -121,9 +121,11 @@ one, the median, and one that three quarters of the rounds stay below. Lines of 
 same time in the column `started`. `size` is the number of
 nodes on each rank, or of numbers for `loop`. The first column says whether a default may be chosen
 from the line. **On a laptop or desktop it says no**: these have one processor, few cores that are not
-all alike, and other programs that run at the same time. Only the option `--for-defaults` makes it say yes. It
+all alike, and other programs that run at the same time. Only `cluster.sh` below makes it say yes. It
 also says no if there are more ranks than cores or if ranks are not bound to their own, as ranks then
 wait for a core and not for each other.
+
+[benchmarks/cluster.md](benchmarks/cluster.md) describes runs on a cluster with Slurm.
 
 ## Documentation
 
