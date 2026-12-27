@@ -212,7 +212,7 @@ public:
     for (std::size_t i = 0; i < N; ++i) {
       const T scaled = core::abs(values_[i] * weights.values_[i]);
       // A comparison with NaN is false, so core::max would lose one.
-      largest = core::select(scaled > largest || scaled != scaled, scaled, largest);
+      largest = core::select(scaled > largest || core::is_nan(scaled), scaled, largest);
     }
     return largest;
   }

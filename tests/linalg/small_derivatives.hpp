@@ -25,6 +25,7 @@ using ansatz::linalg::SmallLU;
 using ansatz::linalg::SmallMatrix;
 using ansatz::linalg::SmallVector;
 using small_support::all_types;
+using small_support::in_one_lane;
 using small_support::lane;
 using small_support::lanes;
 using small_support::set_lane;
@@ -293,6 +294,48 @@ const suite<"small derivatives"> small_derivatives_suite = [] {
           const double d = 3 * (1.0 + 2 * l) - 2;
           expect(approx(lane(first, l), -9 / (d * d), 100 * tolerance<T>)) << "lane=" << l;
           expect(approx(lane(second, l), 54 / (d * d * d), 100 * tolerance<T>)) << "lane=" << l;
+        }
+      } | all_types{};
+
+  // Enzyme's derivatives count as finite for the compiler, which then removes ordinary checks.
+  tag("fn:ansatz::linalg::SmallLU::factorize") / tag("fn:ansatz::core::jacobian") /
+      "notices a jacobian that is not finite"_test = []<class T>() {
+        for (int where = 0; where < lanes<T>; ++where) {
+          const auto expect_singular = [&]<std::size_t n>(const auto& f, SmallVector<T, n> x) {
+            const SmallMatrix<T, n, n> a = core::jacobian(f, x);
+            SmallLU<T, n> lu;
+            const auto singular = lu.factorize(a);
+            const auto finite = core::is_finite(a);
+            for (int l = 0; l < lanes<T>; ++l) {
+              expect(that % lane(singular, l) == (l == where)) << "lane=" << l << "n=" << n;
+              expect(that % lane(finite, l) == (l != where)) << "lane=" << l << "n=" << n;
+            }
+          };
+          const auto log = [](const auto& x) { return SmallVector<T, 1>{core::log(x[0])}; };
+          const auto root = [](const auto& x) { return SmallVector<T, 1>{core::sqrt(x[0])}; };
+          expect_singular(log, SmallVector<T, 1>{in_one_lane<T>(0, where, 4)});
+          expect_singular(root, SmallVector<T, 1>{in_one_lane<T>(-1, where, 4)});
+          const auto first = [](const auto& x) {
+            return SmallVector<T, 2>{core::log(x[0]) + x[1], x[0] - x[1]};
+          };
+          const auto second = [](const auto& x) {
+            return SmallVector<T, 2>{x[0] + core::sqrt(x[1]), x[0] - x[1]};
+          };
+          expect_singular(first, SmallVector<T, 2>{in_one_lane<T>(0, where, 4), 1});
+          expect_singular(second, SmallVector<T, 2>{1, in_one_lane<T>(-1, where, 4)});
+        }
+      } | all_types{};
+
+  tag("fn:ansatz::linalg::SmallVector::weighted_max_norm") / tag("fn:ansatz::core::gradient") /
+      "keeps a derivative that is NaN"_test = []<class T>() {
+        const auto f = [](const SmallVector<T, 2>& x) { return core::sqrt(x[0]) + 3 * x[1]; };
+        for (int where = 0; where < lanes<T>; ++where) {
+          const SmallVector<T, 2> x{in_one_lane<T>(-1, where, 4), 1};
+          const T norm = core::gradient(f, x).weighted_max_norm({1, 2});
+          const auto is_nan = core::is_nan(norm);
+          for (int l = 0; l < lanes<T>; ++l) {
+            expect(that % lane(is_nan, l) == (l == where)) << "lane=" << l;
+          }
         }
       } | all_types{};
 };

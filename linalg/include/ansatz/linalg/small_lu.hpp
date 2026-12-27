@@ -62,9 +62,9 @@ public:
         largest = core::select(larger, size, largest);
         pivots_[k] = core::select(larger, static_cast<T>(i), pivots_[k]);
       }
-      // The difference is not 0 for infinity and NaN. A NaN below the diagonal is never the
-      // largest, but spreads to the last row and is found there.
-      singular = singular || !(largest > 0 && largest - largest == 0);
+      // A NaN below the diagonal is never the largest, but spreads to the last row and is found
+      // there.
+      singular = singular || !(largest > 0 && core::is_finite(largest));
 
       for_each_exchange(k, [&](std::size_t i, const mask_type& where) {
         for (std::size_t j = 0; j < N; ++j) exchange(where, factors_[k, j], factors_[i, j]);
