@@ -2,6 +2,7 @@
 /// Runs the steps of a method on the cells of a mesh, for a time stepper.
 #pragma once
 
+#include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/communication.hpp>
@@ -96,6 +97,15 @@ inline constexpr bool is_first_to_write = []<std::size_t... Before>(
   return (!std::same_as<Result, typename std::tuple_element_t<Before, Steps>::result> && ...);
 }(std::make_index_sequence<I>());
 
+template <class Physics>
+[[nodiscard]] auto setup_steps([[maybe_unused]] const Physics& physics) {
+  if constexpr (HasSetup<Physics>) {
+    return physics.setup_steps();
+  } else {
+    return std::tuple();
+  }
+}
+
 } // namespace detail
 
 /// Computes a residual with the steps that a method declares, on all cells of a mesh.
@@ -108,6 +118,12 @@ inline constexpr bool is_first_to_write = []<std::size_t... Before>(
 ///
 /// The registry and the time stepper refer to this object, so it stays at its place in memory: it
 /// can be neither copied nor moved.
+///
+/// After the size of the state has changed, assign the new function space to the object that was
+/// given to the constructor. This does not work yet for methods with fields on other spaces.
+///
+/// If this object ends before the registry, call `registry.disconnect(residual)` first. Otherwise
+/// the next change of a size uses it after its end.
 ///
 /// @tparam Physics Type of the physics.
 /// @tparam Space Type of the function space of the state.
@@ -156,26 +172,38 @@ public:
     // One after the other, as all ranks have to create their arrays in the same order.
     StoredFields auxiliary = std::apply(
         [&](const auto&... field) {
-          return StoredFields{detail::StoredField{field, create_vector(registry, *field.space)}...};
+          return StoredFields{detail::StoredField{field, create_vector(registry, field)}...};
         },
         physics_.auxiliary_fields());
+    auto setup_scratch = SetupScratch::create(registry);
     auto explicit_scratch = ExplicitScratch::create(registry);
-    storage_ = std::make_unique<Storage>(std::move(auxiliary), std::move(explicit_scratch));
+    storage_ = std::make_unique<Storage>(std::move(auxiliary), std::move(setup_scratch),
+                                         std::move(explicit_scratch));
+    is_set_up_ = false; // the arrays are new
   }
+
+  /// Lets the next residual prepare again. `ansatz::core::MemoryRegistry::resize` calls it.
+  void after_resize() noexcept { is_set_up_ = false; }
 
   /// Computes the time derivative of the state. This is an `ansatz::ode::ExplicitResidual`.
   ///
   /// All ranks call it together. After a failure of one step, the others still run, as other ranks
   /// may wait for messages.
   ///
+  /// If the setup of the method fails on any rank, all of them return a failure and compute
+  /// nothing. The next call tries again.
+  ///
   /// @param t The time. Steps do not use it yet.
   /// @param u The state. Its ghost values are refreshed.
-  /// @param[out] u_dot The time derivative. What it held before does not matter.
+  /// @param[out] u_dot The time derivative. What it held before does not matter, as the first step
+  ///   that writes it replaces that, or starts with 0 if it is a `field_operation`. Auxiliary fields
+  ///   keep their values from one residual to the next until a step writes them.
   /// @return A success, or the first failure on this rank.
   /// @pre The registry has called `create_storage` and allocated its arrays.
   // TODO: give the time to the steps, once a method has a source that depends on it.
   result_type operator()([[maybe_unused]] double t, const vector_type& u, vector_type& u_dot) {
     assert(storage_ != nullptr && "a CellResidual was used before MemoryRegistry::connect");
+    if (result_type ready = set_up(); !ready) return ready;
     return run(physics_.explicit_residual_steps(), storage_->explicit_scratch,
                std::tuple_cat(std::tuple(name_field<field::State>(u, space_->index_map()),
                                          name_field<field::Output>(u_dot, space_->index_map())),
@@ -185,7 +213,11 @@ public:
 private:
   /// The steps of the explicit residual.
   using ExplicitSteps = decltype(std::declval<const Physics&>().explicit_residual_steps());
-  /// The scratch memory of their kernels.
+  /// The steps that run before the first one.
+  using SetupSteps = decltype(detail::setup_steps(std::declval<const Physics&>()));
+  /// The scratch memory of the kernels of the setup.
+  using SetupScratch = detail::ScratchOf<SetupSteps, core::MemoryRegistry<B, C>>;
+  /// The scratch memory of the kernels of the explicit residual.
   using ExplicitScratch = detail::ScratchOf<ExplicitSteps, core::MemoryRegistry<B, C>>;
 
   /// The auxiliary fields with their values, as a `std::tuple`.
@@ -196,19 +228,42 @@ private:
   /// Everything that takes memory from the registry.
   struct Storage {
     StoredFields auxiliary; ///< The auxiliary fields.
+    SetupScratch::type setup_scratch; ///< For each step of the setup.
     ExplicitScratch::type explicit_scratch; ///< For each step of the explicit residual.
   };
 
   /// Creates a vector for an auxiliary field.
   ///
+  /// It is scratch memory, so a change of the size does not convert it. That is enough also for the
+  /// results of the setup, which runs again then.
+  ///
   /// @param registry Allocates it.
-  /// @param space Its unknowns.
+  /// @param field The declaration of the field.
   /// @return The vector.
-  // TODO: with several ranks, the layout needs the neighbors and the sharing of that of the state.
-  [[nodiscard]] static vector_type create_vector(core::MemoryRegistry<B, C>& registry,
-                                                 const FunctionSpace auto& space) {
-    const layout_type layout(registry.create_layout(space.shape()));
-    return layout.template create_vector<value_type>(core::Lifetime::scratch);
+  // TODO: with several ranks, a layout needs the neighbors and the sharing of that of the state.
+  // TODO: change the size of these layouts as well when that of the state changes.
+  template <class Name, class FieldSpace>
+  [[nodiscard]] vector_type create_vector(core::MemoryRegistry<B, C>& registry,
+                                          const AuxiliaryField<Name, FieldSpace>& field) const {
+    if constexpr (std::same_as<FieldSpace, StateSpace>) {
+      return layout_.template create_vector<value_type>(core::Lifetime::scratch);
+    } else {
+      const layout_type layout(registry.create_layout(field.space->shape()));
+      return layout.template create_vector<value_type>(core::Lifetime::scratch);
+    }
+  }
+
+  /// Where the values of each cell are in an auxiliary field.
+  ///
+  /// @param field The declaration of the field.
+  /// @return The map.
+  template <class Name, class FieldSpace>
+  [[nodiscard]] core::CellMap auto map_of(const AuxiliaryField<Name, FieldSpace>& field) const {
+    if constexpr (std::same_as<FieldSpace, StateSpace>) {
+      return space_->index_map();
+    } else {
+      return field.space->index_map();
+    }
   }
 
   /// Lets steps find the auxiliary fields.
@@ -216,9 +271,9 @@ private:
   /// @return A `std::tuple` of what `name_field` returns.
   [[nodiscard]] auto name_auxiliary_fields() {
     return std::apply(
-        [](auto&... stored) {
+        [&](auto&... stored) {
           return std::tuple(name_field<typename std::remove_cvref_t<decltype(stored)>::name>(
-              stored.vector, stored.field.space->index_map())...);
+              stored.vector, map_of(stored.field))...);
         },
         storage_->auxiliary);
   }
@@ -232,6 +287,24 @@ private:
   template <class Name, class Vector, core::CellMap Map>
   [[nodiscard]] static detail::NamedField<Name, Vector, Map> name_field(Vector& vector, Map map) {
     return {.vector = &vector, .map = std::move(map)};
+  }
+
+  /// Runs the setup of the method, unless that is done.
+  ///
+  /// The ranks agree on the result, so that they also agree on whether it has to run again.
+  ///
+  /// @return A success, or a failure on all ranks.
+  result_type set_up() {
+    if constexpr (detail::HasSetup<Physics>) {
+      if (is_set_up_) return core::ok();
+      result_type result = core::agree_on_failure(
+          layout_.context(),
+          run(detail::setup_steps(physics_), storage_->setup_scratch, name_auxiliary_fields()));
+      is_set_up_ = static_cast<bool>(result);
+      return result;
+    } else {
+      return core::ok();
+    }
   }
 
   /// Runs steps one after the other, also after a failure.
@@ -280,10 +353,28 @@ private:
     }
   }
 
+  /// Runs an operation on whole vectors.
+  ///
+  /// @tparam IsFirst Whether it is the first of its list to write its result. The output is 0 then,
+  ///   while other fields keep their values.
+  /// @param operation The step.
+  /// @param fields All fields that it can use.
+  /// @return What the function returns.
+  template <bool IsFirst, class Function, class... Names, class Result, class Scratch, class Fields>
+  result_type run_step(const FieldOperation<Function, Reads<Names...>, Result>& operation,
+                       Scratch& /*scratch*/, const Fields& fields) {
+    if constexpr (IsFirst && std::same_as<Result, field::Output>) {
+      std::ranges::fill(detail::find_field<Result>(fields).vector->owned_values(), value_type(0));
+    }
+    return operation.function(std::as_const(*detail::find_field<Names>(fields).vector)...,
+                              *detail::find_field<Result>(fields).vector);
+  }
+
   Physics physics_;    ///< The equations and the method.
   const Space* space_; ///< Where the values of each cell are in the state.
   layout_type layout_; ///< The layout of the state.
   std::unique_ptr<Storage> storage_; ///< The arrays, once there is a registry.
+  bool is_set_up_ = false; ///< Whether the setup was done for the current size.
 };
 
 } // namespace ansatz::phys

@@ -362,6 +362,7 @@ ansatz_test(ode/time_stepper_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mp
 ansatz_test(ode/time_stepper_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)
 ansatz_test(phys/auxiliary_fields_tests.cpp LIBRARIES ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/cell_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
+ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(nonlin/point_newton_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::nonlin misaligned_malloc)
 ansatz_test(nonlin/point_newton_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::nonlin)
