@@ -1,5 +1,6 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/context.hpp>
+#include <ansatz/core/max_over_ranks.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/mpi.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
@@ -123,6 +124,15 @@ const suite<"vector on several ranks"> vector_ranks_suite = [] {
     expect(that % error == std::sqrt(164.0 / 12));
     expect(that % failures == 1);
     expect(that % communication.log->reductions == std::vector<std::size_t>{5});
+  };
+
+  tag("fn:ansatz::linalg::Vector::local_max_norm") /
+      tag("fn:ansatz::linalg::Vector::local_weighted_max_norm") /
+      "the parts of the ranks give the largest value of all"_test = [] {
+    const Vectors<double> v;
+    expect(that % core::max_over_ranks(v.context, v.x.local_max_norm()) == 4.0);
+    expect(that % core::max_over_ranks(v.context, v.x.local_weighted_max_norm(v.y)) == 12.0);
+    expect(that % v.context.communication().log->reductions.size() == 2U) << "none for the parts";
   };
 
   tag("fn:ansatz::linalg::Vector::local_dot") / "work can go on while a result travels"_test = [] {
