@@ -508,6 +508,9 @@ if(ANSATZ_MPI)
   add_run_end_test(caught_during_a_copy "caught: [^\n]*out of memory\n") # between start and wait
   add_run_end_test(caught_during_a_read "caught: [^\n]*out of memory\n") # between the starts of two reads
   add_run_end_test(caught_in_a_copy "caught: [^\n]*out of memory\n") # that a sum makes
+  foreach(problem IN ITEMS caught_during_a_copy caught_during_a_read caught_in_a_copy)
+    add_run_end_test(${problem}_with_counters "caught: [^\n]*out of memory\n")
+  endforeach()
   set(separate_ways "fatal error on rank [0-3]: [^\n]*the ranks went separate ways")
   add_run_end_test(arrays_end_in_another_order "${separate_ways}")
   add_run_end_test(array_ends_alone "${separate_ways}")
