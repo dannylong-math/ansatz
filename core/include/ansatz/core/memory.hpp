@@ -262,15 +262,15 @@ public:
       data_ = numbers_->get();
       distance_ = static_cast<std::size_t>(count);
     }
-    set_to_zero(backend, count, arrays);
+    fill(backend, T(0), count, arrays);
   }
 
   // One loop for each array, as a local index may not reach the end of a block.
-  void set_to_zero(const B& backend, LocalIndex count, std::size_t arrays = 1) {
+  void fill(const B& backend, T value, LocalIndex count, std::size_t arrays = 1) {
     for (std::size_t k = 0; k < arrays; ++k) {
       backend.for_each({.begin = 0, .end = count},
-                       [values = data(k)] ANSATZ_FUNCTION(
-                           LocalIndex i) { values[i] = T(0); });
+                       [values = data(k), value] ANSATZ_FUNCTION(
+                           LocalIndex i) { values[i] = value; });
     }
     backend.wait();
   }
@@ -412,6 +412,8 @@ public:
   [[nodiscard]] virtual bool is_allocated() const noexcept = 0;
   virtual void allocate(const B& backend) = 0;
   virtual void release() noexcept = 0;
+  // Sets all values to NaN, so that nobody uses what they were.
+  virtual void invalidate(const B& backend) = 0;
   // Returns once no other rank reads its values anymore.
   virtual void wait_for_readers() const = 0;
   // Whether an exchange of ghost values uses its memory.
@@ -462,6 +464,10 @@ public:
     memory_.allocate(backend, this->layout().capacity, this->layout().parts, arrays_);
   }
   void release() noexcept override { memory_.release(); }
+  void invalidate(const B& backend) override {
+    memory_.fill(backend, std::numeric_limits<T>::quiet_NaN(), count_values(this->layout().shape),
+                 arrays_);
+  }
 
   void wait_for_readers() const override {
     for (ArrayReaders& readers : readers_) readers.wait();
@@ -478,7 +484,7 @@ public:
   void convert_into_spare(const B& backend, const Shape& shape, const F& transfer) {
     ArrayMemory<T, B>& target = spare().memory;
     if (target.is_allocated()) {
-      target.set_to_zero(backend, count_values(shape));
+      target.fill(backend, T(0), count_values(shape));
     } else {
       target.allocate(backend, this->layout().capacity, this->layout().parts);
     }
@@ -908,6 +914,7 @@ public:
   ///
   /// The same transfer is applied to each persistent array over the layout, whoever created it,
   /// one after the other. The contents of scratch arrays over the layout are undefined afterwards.
+  /// Builds with assertions set them to NaN, which shows a program that still uses them.
   /// All arrays, layouts and vectors stay the same objects, but their memory may be another, so
   /// get the values anew.
   ///
@@ -999,6 +1006,14 @@ public:
     state.shape = shape;
     ++state.resizes;
     if (is_allocated_) allocate_missing();
+#ifndef NDEBUG
+    for (Record* record : records_) {
+      const bool is_scratch = record->lifetime() == Lifetime::scratch;
+      if (is_scratch && is_over(state, *record) && record->is_allocated()) {
+        record->invalidate(context_->backend());
+      }
+    }
+#endif
     notify_clients();
   }
 
