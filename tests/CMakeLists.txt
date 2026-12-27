@@ -386,6 +386,10 @@ ansatz_test(ode/time_stepper_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)
 ansatz_test(phys/advection_diffusion_runs_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/advection_diffusion_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/auxiliary_fields_tests.cpp LIBRARIES ansatz::mesh ansatz::phys ansatz::tensor)
+ansatz_test(phys/cell_residual_mpi_tests.cpp RANKS 1 2 3 4
+            LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::ode ansatz::phys)
+ansatz_test(phys/cell_residual_mpi_tests.cpp NDEBUG RANKS 2 4
+            LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/cell_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/compressible_flow_runs_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/compressible_flow_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)

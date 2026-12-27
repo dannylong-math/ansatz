@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ansatz/core/cell_batches.hpp>
+#include <ansatz/core/ghost_neighbor.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/run_pass.hpp>
@@ -11,6 +12,7 @@
 
 #include <concepts>
 #include <type_traits>
+#include <vector>
 
 /// Governing equations, as kernels that run on the cells of a mesh.
 namespace ansatz::phys {
@@ -48,17 +50,22 @@ concept Topology = requires(const M& mesh) {
 /// The unknowns of a field on a mesh, and which of them belong to each cell.
 ///
 /// - `shape()` tells how much of a field this rank holds.
+/// - `ghost_neighbors()` tells what this rank exchanges with others, as a list of
+///   `ansatz::core::GhostNeighbor`.
 /// - `index_map()` tells where the values of a cell are in a field. It is valid as long as
 ///   the space.
 /// - `batches<Lanes>()` gives the cells of this rank, that many at once. With 1, their number is
 ///   that of the cells.
 ///
-/// Spaces on the same mesh number the cells in the same way.
+/// Spaces on the same mesh number the cells in the same way. If their batches say which cells are
+/// interior, as an `ansatz::core::InteriorFirstBatchList`, this holds for the fields of all spaces on
+/// the mesh.
 ///
 /// @tparam S Type of the space.
 template <class S>
 concept FunctionSpace = requires(const S& space) {
   { space.shape() } -> std::same_as<core::Shape>;
+  { space.ghost_neighbors() } -> std::convertible_to<std::vector<core::GhostNeighbor>>;
   { space.index_map() } -> core::CellMap;
   { space.template batches<1>() } -> core::CellBatchList;
   { space.template batches<4>() } -> core::CellBatchList;

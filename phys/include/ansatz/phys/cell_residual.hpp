@@ -121,6 +121,7 @@ template <class Physics>
 /// Computes a residual with the steps that a method declares, on all cells of a mesh.
 ///
 /// ```cpp
+/// const linalg::Layout layout(registry.create_layout(space.shape()), space.ghost_neighbors());
 /// phys::CellResidual residual(physics, space, layout);
 /// registry.connect(residual); // creates the arrays that the method needs
 /// stepper.add_explicit_residual<ode::Overwrite>(std::ref(residual));
@@ -129,6 +130,9 @@ template <class Physics>
 /// The registry and the time stepper refer to this object, so it stays at its place in memory: it
 /// can be neither copied nor moved.
 ///
+/// On several ranks, all of them do the same, each with its own part of the mesh. Auxiliary fields
+/// get ghost values like the state, and ranks share their memory in the same way.
+///
 /// If the mesh changes, its parts have to follow in this order:
 ///
 /// ```cpp
@@ -136,6 +140,9 @@ template <class Physics>
 /// residual.replace_physics(Physics(parameters, finer.cell_size()));
 /// registry.resize(layout, space.shape(), transfer); // also resizes the auxiliary fields
 /// ```
+///
+/// This works on one rank only, and with a layout that was created without neighbors. A layout cannot
+/// replace its neighbors yet.
 ///
 /// A residual stops with a `core::FatalError` if the sizes do not fit each other. It cannot notice
 /// physics with an old size of the cells.
@@ -282,19 +289,23 @@ private:
   /// Creates a vector for an auxiliary field.
   ///
   /// It is scratch memory, so a change of the size does not convert it. That is enough also for the
-  /// results of the setup, which runs again then.
+  /// results of the setup, which runs again then. Ranks share it like the state.
   ///
   /// @param registry Allocates it.
   /// @param field The declaration of the field.
   /// @return The vector.
-  // TODO: with several ranks, a layout needs the neighbors and the sharing of that of the state.
   template <class Name, class FieldSpace>
   [[nodiscard]] vector_type create_vector(core::MemoryRegistry<B, C>& registry,
                                           const AuxiliaryField<Name, FieldSpace>& field) const {
     if constexpr (std::same_as<FieldSpace, StateSpace>) {
       return layout_.template create_vector<value_type>(core::Lifetime::scratch);
     } else {
-      const layout_type layout(registry.create_layout(field.space->shape()));
+      const auto sizes = registry.create_layout(field.space->shape(), layout_.options());
+      // TODO: also give the neighbors, of which there are none, on one rank. A layout that got them
+      // cannot exchange ghost values after a change of its size, until it can replace them.
+      const layout_type layout = layout_.context().communication().size() == 1
+                                     ? layout_type(sizes)
+                                     : layout_type(sizes, field.space->ghost_neighbors());
       return layout.template create_vector<value_type>(core::Lifetime::scratch);
     }
   }
@@ -302,6 +313,8 @@ private:
   /// Gives an auxiliary field the size of its space. Those on the space of the state have it already.
   ///
   /// @param stored The field.
+  // TODO: with several ranks, the layout also needs the new neighbors of the space, once layouts
+  // can replace them.
   template <class Name, class FieldSpace>
   void resize_vector(
       const detail::StoredField<AuxiliaryField<Name, FieldSpace>, vector_type>& stored) {
