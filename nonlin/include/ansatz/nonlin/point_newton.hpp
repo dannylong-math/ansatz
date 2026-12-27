@@ -156,10 +156,10 @@ solve_newton(const F& f, linalg::SmallVector<T, N>& x,
     const auto [value, jacobian] = detail::value_and_jacobian_at(f, at);
     if (core::any_of(active && !core::is_finite(value))) return PointSolveError::undefined_value;
 
-    linalg::SmallLU<T, N> lu;
-    const Mask singular = lu.factorize(jacobian);
-    Vector step;
-    lu.solve(value, step);
+    linalg::detail::LUFactors<T, N> factors; // faster than a SmallLU, which states its derivative
+    const Mask singular = factors.factorize(jacobian);
+    Vector step = value;
+    factors.solve(step);
     const Vector next = at - step;
 
     // At a solution the Jacobian may be singular. No step is needed there.

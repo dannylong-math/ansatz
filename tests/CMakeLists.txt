@@ -28,6 +28,11 @@
 #   cmake --preset release -DANSATZ_LONG_TESTS=ON && cmake --build --preset release
 #   ctest --preset release -L long -V
 #
+# FLAGS builds a file once more with other options of the compiler, under a name that ends with them,
+# as mistakes of Enzyme can depend on them. Not in the preset coverage, whose counters need its own.
+#
+#   ansatz_test(solve_tests.cpp DERIVATIVES FLAGS -O1 LIBRARIES ansatz::solve)
+#
 # A file whose tests run on several MPI ranks lists how many:
 #
 #   ansatz_test(ghost_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
@@ -129,11 +134,11 @@ function(set_mpi_properties name ranks)
     ENVIRONMENT "${mpi_environment}")
 endfunction()
 
-# ansatz_test(<file> [DERIVATIVES] [LONG] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
+# ansatz_test(<file> [DERIVATIVES] [LONG] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [FLAGS <option>...] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
 function(ansatz_test source)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;LONG;FAST_COVERAGE;NDEBUG;ALPAKA" "" "RANKS;LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;LONG;FAST_COVERAGE;NDEBUG;ALPAKA" "" "FLAGS;RANKS;LIBRARIES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_LIBRARIES)
-    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [LONG] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...)")
+    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [LONG] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [FLAGS <option>...] [RANKS <number>...] LIBRARIES <target>...)")
   endif()
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests "${source}")
   if(arg_DERIVATIVES AND NOT ANSATZ_DERIVATIVE_TESTS)
@@ -146,6 +151,10 @@ function(ansatz_test source)
   endif()
   if(arg_RANKS AND NOT ANSATZ_MPI)
     message(STATUS "Leaving out ${source}, as ANSATZ_MPI is off")
+    return()
+  endif()
+  if(arg_FLAGS AND CPP_CHECKS STREQUAL "coverage")
+    message(STATUS "Leaving out ${source} with ${arg_FLAGS}, as coverage needs its own options")
     return()
   endif()
   if(arg_ALPAKA AND NOT ANSATZ_ALPAKA)
@@ -161,7 +170,11 @@ function(ansatz_test source)
   if(arg_ALPAKA)
     string(APPEND name _alpaka)
   endif()
+  if(arg_FLAGS)
+    string(MAKE_C_IDENTIFIER "${name}${arg_FLAGS}" name)
+  endif()
   add_executable(${name} "${source}")
+  target_compile_options(${name} PRIVATE ${arg_FLAGS})
   if(arg_NDEBUG)
     target_compile_definitions(${name} PRIVATE NDEBUG)
   endif()
@@ -424,6 +437,8 @@ ansatz_test(linalg/random_resizes_tests.cpp RANKS 1 2 3 4
 ansatz_test(linalg/random_resizes_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ranks_in_step_tests.cpp RANKS 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
+ansatz_test(linalg/solve_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
+ansatz_test(linalg/solve_derivatives_tests.cpp DERIVATIVES FLAGS -O1 LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_algebra_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_algebra_tests.cpp ALPAKA LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
