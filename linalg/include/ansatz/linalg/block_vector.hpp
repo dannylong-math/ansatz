@@ -9,6 +9,7 @@
 /// ```
 #pragma once
 
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/max_over_ranks.hpp>
 #include <ansatz/core/memory.hpp>
@@ -54,7 +55,7 @@ public:
   /// Blocks that can have different sizes, such as one for each part of a domain.
   ///
   /// @param blocks The layout of each block. All ranks give them in the same order.
-  /// @throws core::FatalError if there are none, or if they do not come from the same registry.
+  /// @throws core::FatalError if there are none, or if their contexts differ.
   explicit BlockLayout(std::vector<L> blocks)
       : blocks_(std::make_shared<const std::vector<L>>(std::move(blocks))) {
     if (blocks_->empty()) core::fatal("a block vector needs at least one block");
@@ -97,10 +98,32 @@ private:
   std::shared_ptr<const std::vector<L>> blocks_; ///< Shared by all copies. Not empty.
 };
 
+/// The exchanges of ghost values of all blocks of a vector.
+///
+/// `BlockVector::start_refresh_ghosts` and `BlockVector::start_combine_ghosts` return one. The
+/// exchanges also end with it.
+///
+/// @tparam E Type of the exchange of one block, such as `GhostExchange`.
+template <class E> class [[nodiscard]] BlockExchange {
+public:
+  /// Combines exchanges that were started. Programs do not call it.
+  ///
+  /// @param exchanges One for each block.
+  explicit BlockExchange(std::vector<E> exchanges) noexcept : exchanges_(std::move(exchanges)) {}
+
+  /// Waits for the exchanges of all blocks.
+  void wait() {
+    for (E& exchange : exchanges_) exchange.wait();
+  }
+
+private:
+  std::vector<E> exchanges_; ///< One for each block.
+};
+
 /// Several vectors that together are one unknown.
 ///
-/// It satisfies `ansatz::core::Vector`, which lists all functions and operators.
-/// `BlockLayout::create_vector` creates one.
+/// It satisfies `ansatz::core::DistributedVector`, so solvers and operators take it like any other
+/// vector. `BlockLayout::create_vector` creates one.
 ///
 /// Each block is a vector of its own, `u[k]`, with its own ghost values. So everything that works
 /// with a single vector, such as a pass over cells, works with a block.
@@ -126,7 +149,8 @@ public:
   /// Takes over the blocks of another vector, and allocates nothing.
   ///
   /// @param other The vector, which can then only be assigned to by a move, or end.
-  BlockVector(BlockVector&& other) noexcept = default;
+  BlockVector(BlockVector&& other) noexcept
+      : BlockVector(other.layout_, std::exchange(other.blocks_, {})) {}
 
   /// Copies the values of the entries that this rank owns.
   ///
@@ -138,11 +162,30 @@ public:
     return *this;
   }
 
+  /// Copies the values of the entries that this rank owns, and rounds them if necessary.
+  ///
+  /// @tparam W Type of the blocks of the other vector, which have another precision.
+  /// @param other The vector to copy.
+  /// @return This vector.
+  /// @pre Both vectors have the same layout.
+  template <class W>
+    requires(!std::same_as<W, V>) && requires(V& y, const W& x) { y.copy(x); }
+  BlockVector& operator=(const BlockVector<W>& other) {
+    copy(other);
+    return *this;
+  }
+
   /// Takes over the blocks of another vector, and gives up its own.
   ///
   /// @param other The vector, which can then only be assigned to by a move, or end.
   /// @return This vector.
-  BlockVector& operator=(BlockVector&& other) noexcept = default;
+  BlockVector& operator=(BlockVector&& other) noexcept {
+    if (this != &other) {
+      layout_ = other.layout_;
+      blocks_ = std::exchange(other.blocks_, {});
+    }
+    return *this;
+  }
 
   /// Releases the memory and removes the blocks from the registry.
   ~BlockVector() = default;
@@ -191,6 +234,49 @@ public:
 
   /// @}
 
+  /// @name Ghost values
+  /// The exchanges of all blocks, which are on their way at the same time. See `Vector` for what
+  /// each function does, and when to call it.
+  /// @{
+
+  /// Gives each ghost entry the values that its owner has now.
+  void refresh_ghosts() const { start_refresh_ghosts().wait(); }
+
+  /// Starts what `refresh_ghosts` does, and returns without waiting.
+  ///
+  /// @return Waits for the ghost values of all blocks.
+  /// @pre No other exchange of a block is on its way.
+  auto start_refresh_ghosts() const {
+    check_not_moved();
+    return start_exchanges(blocks(), [](const V& block) { return block.start_refresh_ghosts(); });
+  }
+
+  /// Gives the ghost entries values that change nothing in `combine_ghosts`.
+  ///
+  /// @param combine How the results will be combined.
+  void reset_ghosts(core::Combine combine) {
+    check_not_moved();
+    for (V& block : blocks_) block.reset_ghosts(combine);
+  }
+
+  /// Combines the values of ghost entries into those of their owners.
+  ///
+  /// @param combine How they are combined.
+  void combine_ghosts(core::Combine combine) { start_combine_ghosts(combine).wait(); }
+
+  /// Starts what `combine_ghosts` does, and returns without waiting.
+  ///
+  /// @param combine How they are combined.
+  /// @return Waits for the values of all blocks, and then combines them.
+  /// @pre No other exchange of a block is on its way.
+  auto start_combine_ghosts(core::Combine combine) {
+    check_not_moved();
+    return start_exchanges(blocks(),
+                           [combine](V& block) { return block.start_combine_ghosts(combine); });
+  }
+
+  /// @}
+
   /// @name Algebra
   /// The named functions behind the operators, and reductions. All vectors have the same layout.
   /// @{
@@ -205,6 +291,16 @@ public:
   /// @param x The vector to copy.
   void copy(const BlockVector& x) {
     for_each_block([](V& y, const V& x_k) { y.copy(x_k); }, x);
+  }
+
+  /// Copies values from a vector of another precision, like `y = x`.
+  ///
+  /// @tparam W Type of its blocks.
+  /// @param x The vector to copy. Values too large for this one become infinite.
+  template <class W>
+    requires(!std::same_as<W, V>) && requires(V& y, const W& x) { y.copy(x); }
+  void copy(const BlockVector<W>& x) {
+    for_each_block([](V& y, const W& x_k) { y.copy(x_k); }, x);
   }
 
   /// Multiplies all values by a number, like `y *= a`.
@@ -233,6 +329,7 @@ public:
   template <std::size_t N>
   void set_linear_combination(std::span<const value_type, N> coefficients,
                               std::span<const BlockVector* const, N> vectors) {
+    check_not_moved();
     assert(coefficients.size() == vectors.size() && "each vector needs one coefficient");
     for (const BlockVector* vector : vectors) check_block_count(*vector);
     using Terms = std::conditional_t<N == std::dynamic_extent, std::vector<const V*>,
@@ -243,6 +340,32 @@ public:
       for (std::size_t j = 0; j < vectors.size(); ++j) terms[j] = &vectors[j]->blocks_[k];
       blocks_[k].set_linear_combination(coefficients, std::span<const V* const, N>(terms));
     }
+  }
+
+  /// Multiplies two vectors entry by entry: \f$y_i = w_i x_i\f$.
+  ///
+  /// @param w The first vector. It may be this one.
+  /// @param x The second vector. It may be this one.
+  void set_product(const BlockVector& w, const BlockVector& x) {
+    for_each_block([](V& y, const V& w_k, const V& x_k) { y.set_product(w_k, x_k); }, w, x);
+  }
+
+  /// Divides a vector by another one, entry by entry: \f$y_i = x_i / w_i\f$.
+  ///
+  /// @param x The vector to divide. It may be this one.
+  /// @param w What it is divided by. It may be this one.
+  void set_quotient(const BlockVector& x, const BlockVector& w) {
+    for_each_block([](V& y, const V& x_k, const V& w_k) { y.set_quotient(x_k, w_k); }, x, w);
+  }
+
+  /// Sets each entry to 1 / (acceptable error of that entry of another vector), as
+  /// `Vector::set_error_weights` does. All blocks have the same tolerances.
+  ///
+  /// @param x The other vector. It may be this one.
+  /// @param relative Acceptable error as a fraction of the size of the entry.
+  /// @param absolute Acceptable error in addition to that, in the unit of the entries.
+  void set_error_weights(const BlockVector& x, double relative, double absolute) {
+    for_each_block([=](V& y, const V& x_k) { y.set_error_weights(x_k, relative, absolute); }, x);
   }
 
   /// The sum of the products of all values, over all blocks and ranks.
@@ -270,6 +393,13 @@ public:
   /// @return The norm, or 0 for a vector without values. NaN if one of the products is.
   [[nodiscard]] value_type weighted_max_norm(const BlockVector& weights) const {
     return core::max_over_ranks(layout_.context(), local_weighted_max_norm(weights));
+  }
+
+  /// The largest absolute value in any block.
+  ///
+  /// @return The norm, or 0 for a vector without values. NaN if one of the values is.
+  [[nodiscard]] value_type max_norm() const {
+    return core::max_over_ranks(layout_.context(), local_max_norm());
   }
 
   /// @}
@@ -304,6 +434,16 @@ public:
     return add_up([&](std::size_t k) { return blocks_[k].local_wrms_norm(weights.blocks_[k]); });
   }
 
+  /// The part of this rank in `max_norm`.
+  ///
+  /// @return The largest absolute value on this rank.
+  [[nodiscard]] core::LocalMaxNorm<value_type> local_max_norm() const {
+    check_not_moved();
+    core::LocalMaxNorm<value_type> part;
+    for (const V& block : blocks_) part.include(block.local_max_norm());
+    return part;
+  }
+
   /// The part of this rank in `weighted_max_norm`.
   ///
   /// @param weights What each value is multiplied by.
@@ -330,11 +470,16 @@ private:
   BlockVector(layout_type layout, std::vector<V> blocks) noexcept
       : layout_(std::move(layout)), blocks_(std::move(blocks)) {}
 
+  /// Checks that this vector still has its blocks.
+  void check_not_moved() const {
+    assert(!blocks_.empty() && "a block vector was used after it was moved from");
+  }
+
   /// Checks that a vector can be combined with this one. The blocks check their sizes.
   ///
   /// @param x The other vector, whose blocks can be of another type.
   void check_block_count([[maybe_unused]] const auto& x) const {
-    assert(!blocks_.empty() && "a block vector was used after it was moved from");
+    check_not_moved();
     assert(x.blocks().size() == blocks_.size() &&
            "vectors with different numbers of blocks were combined");
   }
@@ -344,8 +489,22 @@ private:
   /// @param f The function.
   /// @param x The other vectors.
   void for_each_block(const auto& f, const auto&... x) {
+    check_not_moved();
     (check_block_count(x), ...);
     for (std::size_t k = 0; k < blocks_.size(); ++k) f(blocks_[k], x.blocks()[k]...);
+  }
+
+  /// Starts an exchange of each block.
+  ///
+  /// @param blocks The blocks.
+  /// @param start Starts the exchange of the block that it is given.
+  /// @return Waits for all of them.
+  // TODO: one message to each neighbor for all blocks, instead of one for each block.
+  static auto start_exchanges(auto blocks, const auto& start) {
+    std::vector<decltype(start(blocks[0]))> exchanges;
+    exchanges.reserve(blocks.size());
+    for (auto& block : blocks) exchanges.push_back(start(block));
+    return BlockExchange(std::move(exchanges));
   }
 
   /// Adds the parts of all blocks in a sum over ranks.
@@ -353,6 +512,7 @@ private:
   /// @param part_of Returns the part of the block with a number.
   /// @return The part of this vector, with the same type.
   [[nodiscard]] auto add_up(const auto& part_of) const {
+    check_not_moved();
     auto sum = part_of(0);
     for (std::size_t k = 1; k < blocks_.size(); ++k) {
       const auto part = part_of(k);
