@@ -373,6 +373,7 @@ ansatz_test(phys/advection_diffusion_runs_tests.cpp LIBRARIES ansatz::mesh ansat
 ansatz_test(phys/advection_diffusion_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/auxiliary_fields_tests.cpp LIBRARIES ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/cell_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
+ansatz_test(phys/compressible_flux_tests.cpp LIBRARIES ansatz::phys)
 ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/lumped_mass_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/resize_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
