@@ -262,7 +262,8 @@ struct UpdateShiftIfOutdated {
 /// before. All counters in `statistics()` include failed tries.
 ///
 /// The registry refers to the stepper, so it stays at its place in memory: it can be neither
-/// copied nor moved.
+/// copied nor moved. If it ends before the last change of a size, call
+/// `registry.disconnect(stepper)` first.
 ///
 /// The size of the layout may change between two calls of `solve`, and between two steps in a
 /// function of `add_resize_event`. No other function changes it, as the vectors of a step would
@@ -527,10 +528,11 @@ public:
   /// it to its linear solver.
   ///
   /// The stepper updates it before a solve, for the state at the start of the step with a time
-  /// derivative of 0, from which the solver starts. It does so in the first step, and then when a
-  /// schedule is due. In addition, if the solver fails with a preconditioner for an earlier state,
-  /// another time or another shift, the stepper updates it, and solves again with the same size of
-  /// the step. Only if this fails too, it takes a smaller step, with an update before each try.
+  /// derivative of 0, from which the solver starts. It does so in the first step, in the first one
+  /// after a change of a size, and when a schedule is due. In addition, if the solver fails with a
+  /// preconditioner for an earlier state, another time or another shift, the stepper updates it,
+  /// and solves again with the same size of the step. Only if this fails too, it takes a smaller
+  /// step, with an update before each try.
   ///
   /// A slab uses the same preconditioner for each node, one after the other. So it is an
   /// approximation there, even if it is the exact inverse for backward Euler.
@@ -697,7 +699,11 @@ public:
   ///
   /// The function calls `ansatz::core::MemoryRegistry::resize`. This converts all persistent vectors
   /// over the layout: the state, and those of other objects, which the function does not have to
-  /// know. The next step has the size that it would have without the event.
+  /// know. A preconditioner is updated before the next step, whatever its schedules say.
+  ///
+  /// The size of the steps stays the same, unless a function of `add_time_step_limit` asks for a
+  /// smaller one. It sees the new state. Explicit steps on a finer mesh need such a limit, as they
+  /// can become unstable without a failure.
   ///
   /// The schedule is asked at the start, where the number of steps is 0, and after each step. The
   /// functions of `add_step_postprocessor` have changed the state before that. Those of
@@ -758,6 +764,10 @@ public:
       work_.push_back(layout_.template create_vector<value_type>(core::Lifetime::scratch));
     }
   }
+
+  /// Marks the preconditioner as old, so that it is updated before the next step. The registry calls
+  /// this after each change of a size.
+  void after_resize() noexcept { updates_.is_missing = true; }
 
   /// Integrates from the start time to the end time. All ranks call it together.
   ///
