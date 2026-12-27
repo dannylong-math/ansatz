@@ -5,6 +5,7 @@
 
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/backend.hpp>
+#include <ansatz/core/enzyme.hpp>
 #include <ansatz/core/index.hpp>
 
 #include <alpaka/alpaka.hpp>
@@ -81,9 +82,8 @@ public:
   template <class T>
     requires std::is_trivially_copyable_v<T>
   void copy(const T* from, std::size_t count, T* to) const {
-    const alpaka::Vec extent{count};
-    alpaka::onHost::memcpy(queue_, alpaka::makeView(alpaka::api::host, to, extent),
-                           alpaka::makeView(alpaka::api::host, from, extent));
+    core::detail::refuse_derivatives();
+    start_copy(from, count, to);
   }
 
   /// Calls a function for each index, in increasing order.
@@ -93,6 +93,7 @@ public:
   template <std::copy_constructible Body>
     requires std::invocable<const Body&, LocalIndex>
   void for_each(IndexRange range, const Body& body) const {
+    core::detail::refuse_derivatives();
     launch([range, body] ANSATZ_FUNCTION { Serial().for_each(range, body); });
   }
 
@@ -107,6 +108,7 @@ public:
     requires std::invocable<const Combine&, T, T> && std::invocable<const Transform&, LocalIndex>
   [[nodiscard]] T reduce(IndexRange range, T identity, const Combine& combine,
                          const Transform& transform) const {
+    core::detail::refuse_derivatives();
     T result = std::move(identity);
     launch([range, combine, transform, &result] ANSATZ_FUNCTION {
       result = Serial().reduce(range, std::move(result), combine, transform);
@@ -116,16 +118,29 @@ public:
   }
 
   /// Returns once all loops and copies are done.
-  void wait() const { alpaka::onHost::wait(queue_); }
+  ANSATZ_HIDDEN_FROM_ENZYME [[gnu::noinline]] void wait() const { alpaka::onHost::wait(queue_); }
 
 private:
+  /// Starts to copy numbers from one array to another.
+  ///
+  /// @param from The first number to copy.
+  /// @param count How many numbers to copy.
+  /// @param to Where the first one goes.
+  template <class T>
+  ANSATZ_HIDDEN_FROM_ENZYME [[gnu::noinline]] void start_copy(const T* from, std::size_t count,
+                                                              T* to) const {
+    const alpaka::Vec extent{count};
+    alpaka::onHost::memcpy(queue_, alpaka::makeView(alpaka::api::host, to, extent),
+                           alpaka::makeView(alpaka::api::host, from, extent));
+  }
+
   /// Runs a function on one thread of alpaka.
   ///
   /// With one thread, the function can hold the whole loop.
   ///
   /// @param function Called once, without arguments. It is copied.
   template <class Function>
-  void launch(const Function& function) const {
+  ANSATZ_HIDDEN_FROM_ENZYME [[gnu::noinline]] void launch(const Function& function) const {
     // TODO: with several threads, as on a GPU, alpaka::onAcc::makeIdxMap has to divide the indices.
     // It overflows for a range of almost all local indices. Reductions then need
     // alpaka::onHost::transformReduce, which combines in another order, so that sums differ in the

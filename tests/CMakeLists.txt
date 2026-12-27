@@ -565,6 +565,9 @@ if(ANSATZ_MPI AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     FAIL_REGULAR_EXPRESSION "${warning}" SKIP_RETURN_CODE 77)
 endif()
 
+# A project of its own, see add_loop_misuse_test.
+set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests loop_misuse/main.cpp)
+
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
      *.cpp *.cc *.cxx *.c++)
@@ -590,6 +593,32 @@ if(ANSATZ_ALPAKA)
   FetchContent_GetProperties(alpaka SOURCE_DIR alpaka_source)
   add_project_test(alpaka_consumer alpaka_consumer
                    -DANSATZ_ALPAKA=ON "-DFETCHCONTENT_SOURCE_DIR_ALPAKA=${alpaka_source}")
+endif()
+
+# The derivative of a whole loop, instead of derivatives inside it, must not compile. See
+# loop_misuse/.
+if(ANSATZ_DERIVATIVE_TESTS)
+  function(add_loop_misuse_test name mistake)
+    add_project_test(${name} loop_misuse "-DMISTAKE=${mistake}" ${ARGN})
+    set_tests_properties(${name} PROPERTIES
+      TIMEOUT 300 # Enzyme may not finish if it follows the code of alpaka
+      PASS_REGULAR_EXPRESSION "error: Enzyme: [^\n]*take derivatives inside a loop, not of a loop")
+  endfunction()
+
+  add_project_test(loop_misuse_none loop_misuse)
+  add_loop_misuse_test(loop_misuse_jvp JVP_OF_LOOP)
+  add_loop_misuse_test(loop_misuse_gradient GRADIENT_OF_LOOP)
+  add_loop_misuse_test(loop_misuse_primitive JVP_OF_PRIMITIVE)
+  add_loop_misuse_test(loop_misuse_body JVP_OF_BODY_FROM_OUTSIDE)
+  add_loop_misuse_test(loop_misuse_copy GRADIENT_OF_COPY)
+  add_loop_misuse_test(loop_misuse_pass GRADIENT_OF_PASS)
+  if(ANSATZ_ALPAKA)
+    set(on_alpaka -DCMAKE_CXX_FLAGS=-DON_ALPAKA -DANSATZ_ALPAKA=ON
+        "-DFETCHCONTENT_SOURCE_DIR_ALPAKA=${alpaka_source}")
+    add_loop_misuse_test(loop_misuse_alpaka_gradient GRADIENT_OF_LOOP ${on_alpaka})
+    add_loop_misuse_test(loop_misuse_alpaka_primitive JVP_OF_PRIMITIVE ${on_alpaka})
+    add_loop_misuse_test(loop_misuse_alpaka_copy GRADIENT_OF_COPY ${on_alpaka})
+  endif()
 endif()
 
 # The settings for the index sizes, each checked in a fresh build of index_sizes/.

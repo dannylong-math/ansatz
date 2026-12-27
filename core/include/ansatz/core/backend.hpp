@@ -8,6 +8,7 @@
 #pragma once
 
 #include <ansatz/core/available_memory.hpp>
+#include <ansatz/core/enzyme.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 
@@ -50,6 +51,9 @@ namespace ansatz::core {
 ///
 /// Functions given to a backend are called as `const`, and must not throw. A backend that
 /// returns early keeps its own copy of them.
+///
+/// Derivatives are taken inside of these functions. Our backends stop the compiler if a program
+/// differentiates a function that calls `for_each`, `reduce` or `copy`.
 template <class B>
 concept Backend =
     std::move_constructible<B> &&
@@ -135,6 +139,7 @@ public:
   template <class T>
     requires std::is_trivially_copyable_v<T>
   void copy(const T* from, std::size_t count, T* to) const noexcept {
+    core::detail::refuse_derivatives();
     std::copy_n(from, count, to);
   }
 
@@ -144,6 +149,7 @@ public:
   /// @param body Called with each index.
   template <std::invocable<LocalIndex> Body>
   void for_each(IndexRange range, const Body& body) const {
+    core::detail::refuse_derivatives();
     for (LocalIndex i = range.begin; i < range.end; ++i) body(i);
   }
 
@@ -157,6 +163,7 @@ public:
   template <class T, std::invocable<T, T> Combine, std::invocable<LocalIndex> Transform>
   [[nodiscard]] T reduce(IndexRange range, T identity, const Combine& combine,
                          const Transform& transform) const {
+    core::detail::refuse_derivatives();
     T result = std::move(identity);
     for (LocalIndex i = range.begin; i < range.end; ++i) {
       result = combine(std::move(result), transform(i));

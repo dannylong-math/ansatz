@@ -13,6 +13,15 @@
 /// its callers leaves it alone.
 #define ANSATZ_NOT_DIFFERENTIATED __attribute__((annotate("enzyme_inactive")))
 
+/// Marks a function that starts a loop through another library. Together with `[[gnu::noinline]]`,
+/// it keeps Enzyme from following that library's code, which can take it more than minutes.
+///
+/// Call `ansatz::core::detail::refuse_derivatives` before such a function. Otherwise a derivative
+/// of its caller would silently count what the loop calculates as constant.
+#define ANSATZ_HIDDEN_FROM_ENZYME                                                                  \
+  __attribute__((annotate("enzyme_inactive"), annotate("enzyme_ta_norecur"),                       \
+                 annotate("enzyme_nofree")))
+
 // Enzyme finds these by name in the compiled code; they are never defined. Each is followed by
 // the arguments that it describes.
 // NOLINTBEGIN(bugprone-reserved-identifier)
@@ -69,6 +78,18 @@ template <std::floating_point T, class V> void mark_numbers(const V& numbers) {
   } else {
     __enzyme_double_numbers(&numbers, sizeof(V));
   }
+}
+
+// Stops the compiler if Enzyme differentiates the caller. Backends call it for each loop and copy.
+// What a loop writes to an array that the differentiated function captures counts as constant, so
+// the derivative of a whole loop could silently be zero.
+//
+// Enzyme does not know the derivative of assembly code, even if it is just a comment, and its error
+// shows the comment. It only looks at code that writes a number which is not known to be constant,
+// so `unused` is an output and has no initial value.
+inline void refuse_derivatives() {
+  double unused;
+  asm volatile("/* ansatz: take derivatives inside a loop, not of a loop */" : "=m"(unused));
 }
 
 // The function that Enzyme differentiates: y = f(x). As y overlaps with neither f nor x, Enzyme
