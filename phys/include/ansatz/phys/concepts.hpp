@@ -50,7 +50,8 @@ concept Topology = requires(const M& mesh) {
 /// - `shape()` tells how much of a field this rank holds.
 /// - `index_map()` tells where the values of a cell are in a field. It is valid as long as
 ///   the space.
-/// - `batches<Lanes>()` gives the cells of this rank, that many at once.
+/// - `batches<Lanes>()` gives the cells of this rank, that many at once. With 1, their number is
+///   that of the cells.
 ///
 /// Spaces on the same mesh number the cells in the same way.
 ///
@@ -59,6 +60,7 @@ template <class S>
 concept FunctionSpace = requires(const S& space) {
   { space.shape() } -> std::same_as<core::Shape>;
   { space.index_map() } -> core::CellMap;
+  { space.template batches<1>() } -> core::CellBatchList;
   { space.template batches<4>() } -> core::CellBatchList;
 };
 
