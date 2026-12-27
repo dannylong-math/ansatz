@@ -25,6 +25,7 @@
 #include <concepts>
 #include <limits>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -40,7 +41,14 @@ struct ConjugateGradientSettings {
   bool start_from_zero = false;
   /// Whether the preconditioner may change from one iteration to the next, as it does if it is an
   /// iterative method itself. It takes one more dot product for each iteration, but no message.
+  /// Without it, a preconditioner that changes makes the solve slow, or ends it with
+  /// `LinearSolveError::breakdown`, sooner with `single_message`.
   bool flexible = true;
+  /// Whether each iteration sends one message instead of two, which saves time on many ranks. It
+  /// needs one more vector and a little more work for each iteration, and applies the operator once
+  /// more in each solve. Rounding errors slow it down for hard systems: with a condition number of
+  /// 1e6, it took about 20 percent more iterations in our tests, and far more with 1e8.
+  bool single_message = false;
 };
 
 /// Solves \f$A x = b\f$ for a symmetric positive definite \f$A\f$ with the method of conjugate
@@ -64,8 +72,9 @@ struct ConjugateGradientSettings {
 /// A solve ends with `LinearSolveError::stagnation` if rounding errors keep the residual above the
 /// tolerance.
 ///
-/// Apart from those of the operator and the preconditioner, each iteration sends two messages. The
-/// solver has five vectors. The preconditioner is applied once more than there are iterations.
+/// Apart from those of the operator and the preconditioner, each iteration sends two messages, or
+/// only one with `ConjugateGradientSettings::single_message`. The solver has five vectors, or six.
+/// The preconditioner is applied once more than there are iterations.
 ///
 /// Norms are sums of squares. One below about 1e-162 counts as 0, and one above 1e154 as infinite.
 ///
@@ -114,7 +123,9 @@ public:
                                                  .preconditioned = create(),
                                                  .direction = create(),
                                                  .product = create(),
-                                                 .correction = create()});
+                                                 .correction = create(),
+                                                 .applied = nullptr});
+    if (settings_.single_message) storage_->applied = std::make_unique<V>(create());
   }
 
   /// Solves \f$A x = b\f$ without a preconditioner. All ranks call it together.
@@ -188,6 +199,7 @@ private:
     V direction;      ///< Where the next step goes.
     V product;        ///< The operator applied to the direction.
     V correction;     ///< The sum of the steps. After a cycle, the new solution.
+    std::unique_ptr<V> applied; ///< The operator applied to `preconditioned`, for a single message.
   };
 
   /// Precision of the vectors.
@@ -228,7 +240,7 @@ private:
   template <class A, class P>
   core::Result<detail::CycleEnd, LinearSolveError> run_cycle(const Problem<A, P>& problem,
                                                              double norm, double tolerance) {
-    auto& [r, preconditioned, p, q, correction] = *storage_;
+    auto& [r, preconditioned, p, q, correction, applied] = *storage_;
     const V& z = detail::is_preconditioner<P> ? preconditioned : r;
     correction.zero();
     // Rounding errors of the first residual are about this large, so less means nothing.
@@ -241,9 +253,13 @@ private:
 
     for (bool is_first = true;; is_first = false) {
       const bool is_last = solve_.statistics.step + (is_first ? 0 : 1) == settings_.max_iterations;
-      std::array<double, 4> sums{local_squares(problem.scale)};
-      auto& [norm_squares, rz, zq, failures] = sums;
+      std::array<double, 5> sums{local_squares(problem.scale)};
+      auto& [norm_squares, rz, zq, zw, failures] = sums;
       Evaluation evaluated = is_last ? core::ok() : precondition(problem);
+      if (applied && !is_last) {
+        evaluated = std::move(evaluated).and_also([&] { return apply(problem, z, *applied); });
+        zw = z.local_dot(*applied).numbers[0];
+      }
       failures = evaluated ? 0 : 1;
       if (!is_last) {
         const bool is_known = !detail::is_preconditioner<P> && problem.scale == nullptr;
@@ -261,7 +277,7 @@ private:
       }
       if (is_last) return detail::CycleEnd{.obstacle = {}, .is_cut_short = true};
       if (failures > 0) return solve_.failed(std::move(evaluated));
-      if (!std::isfinite(rz + zq)) return solve_.not_finite();
+      if (!std::isfinite(rz + zq + zw)) return solve_.not_finite();
       if (!(rz > 0)) {
         return detail::CycleEnd{
             .obstacle = "cannot continue, as the preconditioner is not positive definite",
@@ -275,12 +291,25 @@ private:
       set_sum(p, z, beta);
       length_squares = rz + beta * beta * length_squares;
 
-      Evaluation multiplied = apply(problem, p, q);
-      std::array products{p.local_dot(q).numbers[0], multiplied ? 0.0 : 1.0};
-      solve_.sum_over_ranks(products);
-      if (products[1] > 0) return solve_.failed(std::move(multiplied));
-      const double pq = products[0];
-      if (!std::isfinite(pq)) return solve_.not_finite();
+      double pq = 0;
+      if (applied) {
+        // The same as below, as the new direction is conjugate to the one before. Rounding errors,
+        // or a preconditioner that changes without `flexible`, can make it wrong. So before this
+        // ends the solve, the product is computed, which takes a message of its own.
+        set_sum(q, *applied, beta);
+        pq = zw - beta * beta * last_pq;
+        if (pq <= rounding * largest_curvature_ * length_squares) {
+          pq = p.local_dot(q).numbers[0];
+          solve_.sum_over_ranks(std::span(&pq, 1));
+        }
+      } else {
+        Evaluation multiplied = apply(problem, p, q);
+        std::array products{p.local_dot(q).numbers[0], multiplied ? 0.0 : 1.0};
+        solve_.sum_over_ranks(products);
+        if (products[1] > 0) return solve_.failed(std::move(multiplied));
+        pq = products[0];
+        if (!std::isfinite(pq)) return solve_.not_finite();
+      }
 
       const detail::CycleEnd end = check_curvature(pq / length_squares);
       if (!end.obstacle.empty()) return end;
@@ -303,7 +332,8 @@ private:
     largest_curvature_ = std::max(largest_curvature_, std::abs(curvature));
     if (std::abs(curvature) <= rounding * largest_curvature_) {
       return {.obstacle = "cannot continue, as the operator seems to be singular, or too close to "
-                          "it for the precision of the vectors"};
+                          "it for the precision of the vectors, or the preconditioner changes too "
+                          "much"};
     }
     if (curvature < 0) {
       return {.obstacle = "cannot continue, as the operator is not positive definite",
