@@ -19,6 +19,7 @@
 #include "../pass_checks.hpp"
 #include "../pretended_nodes.hpp"
 #include "../recording_communication.hpp"
+#include "../ways_to_share.hpp"
 
 #include <mpi.h>
 
@@ -52,9 +53,6 @@ using Box = std::array<core::GlobalIndex, 2>;
 // With the second one, some of 3 or 4 ranks have no cells.
 constexpr Box large{7, 5};
 constexpr Box tiny{2, 1};
-constexpr std::array with_shared_memory{core::Sharing::shared_copy, core::Sharing::in_place};
-constexpr std::array every_sharing{core::Sharing::messages, core::Sharing::shared_copy,
-                                   core::Sharing::in_place};
 
 // The first of the two values at each node.
 template <class Nodes>
@@ -285,8 +283,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
   };
 
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::Sharing") /
-      "results do not depend on how ranks share, bit by bit"_test = [](core::Sharing sharing) {
-    const core::LayoutOptions shared{.sharing = sharing};
+      "results do not depend on how ranks share, bit by bit"_test = [](const core::LayoutOptions& shared) {
     const auto expect_same = [](const std::vector<double>& got, const std::vector<double>& want,
                                 int nodes) {
       const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
@@ -303,10 +300,10 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       // Without MPI, nobody can share, and nothing else changes.
       expect_same(diffuse<Single>(cells, shared), diffuse<Single>(cells), 0);
     }
-  } | with_shared_memory;
+  } | ways_with_shared_memory;
 
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
-      "results do not depend on when ranks wait, bit by bit"_test = [](core::Sharing sharing) {
+      "results do not depend on when ranks wait, bit by bit"_test = [](const core::LayoutOptions& options) {
     constexpr core::PassOptions wait_first{.compute_while_waiting = false};
     const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
     const int rank = Mpi().rank();
@@ -320,7 +317,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
           // One of the ranks may also wait first when the others do not.
           for (const int waiting : {-1, 0}) {
             const std::vector<double> got =
-                diffuse(cells, {.sharing = sharing}, PretendedNodes(nodes),
+                diffuse(cells, options, PretendedNodes(nodes),
                         rank == waiting ? wait_first : core::PassOptions(), which);
             expect(std::ranges::equal(got, want, {}, bits, bits))
                 << cells[0] << "x" << cells[1] << "first=" << first << "nodes=" << nodes;
@@ -328,12 +325,12 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
         }
       }
     }
-  } | every_sharing;
+  } | every_way;
 
   // One rank starts the pass only once all others have computed a batch, so they cannot have its
   // values. Builds with assertions wait for each other at the start of a pass.
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
-      "interior batches run before the others have started"_test = [](core::Sharing sharing) {
+      "interior batches run before the others have started"_test = [](const core::LayoutOptions& options) {
     if (has_assertions) {
       expect(true);
       return;
@@ -341,7 +338,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
     const Mpi ranks;
     constexpr int message = 20;
     for (int late = 0; late < ranks.size(); ++late) {
-      const Grid<Mpi> grid({16, 16}, {.sharing = sharing});
+      const Grid<Mpi> grid({16, 16}, options);
       const auto u = grid.on_nodes(wave);
       auto out = grid.on_nodes(zero);
       auto want = grid.on_nodes(zero);
@@ -380,11 +377,11 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       expect(static_cast<bool>(run(want)));  // where nobody is late
       expect(that % grid.collect(out) == grid.collect(want));
     }
-  } | every_sharing;
+  } | every_way;
 
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
-      "a failure in any cell is reported once and stops nobody"_test = [](core::Sharing sharing) {
-    const Grid<Mpi> grid(large, {.sharing = sharing});
+      "a failure in any cell is reported once and stops nobody"_test = [](const core::LayoutOptions& options) {
+    const Grid<Mpi> grid(large, options);
     const Mpi& ranks = grid.context().communication();
     const auto u = grid.on_nodes([](core::GlobalIndex i) { return static_cast<double>(i + 1); });
     for (core::GlobalIndex bad_cell = 0; bad_cell < 35; ++bad_cell) {
@@ -415,7 +412,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       };
       expect(that % run(true) == run(false));
     }
-  } | every_sharing;
+  } | every_way;
 
   // MPI libraries before version 4 do not know sockets. With others it depends on the library, and
   // on how the ranks were started.
@@ -438,8 +435,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
   };
 
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::Sharing") /
-      "only ranks on other nodes send messages"_test = [](core::Sharing sharing) {
-    const core::LayoutOptions shared{.sharing = sharing};
+      "only ranks on other nodes send messages"_test = [](const core::LayoutOptions& shared) {
     for (const int nodes : {1, 2, 4}) {
       const Grid<PretendedNodes> grid(large, shared, PretendedNodes(nodes));
       const auto u = grid.on_nodes(wave);
@@ -460,7 +456,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       expect(that % *ranks.messages == 2 * static_cast<std::size_t>(elsewhere))
           << "once for u and once for the results, nodes=" << nodes;
     }
-  } | with_shared_memory;
+  } | ways_with_shared_memory;
 
   tag("fn:ansatz::core::run_pass") / "exchanges each field once"_test = [] {
     const Grid<RecordingCommunication<Mpi>> grid(large);

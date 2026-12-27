@@ -9,6 +9,7 @@
 #include <ansatz/linalg/vector.hpp>
 
 #include "../child_process.hpp"
+#include "../ways_to_share.hpp"
 #include "ring.hpp"
 
 #include <algorithm>
@@ -31,29 +32,35 @@ using namespace boost::ut;
 namespace core = ansatz::core;
 namespace linalg = ansatz::linalg;
 using core::Combine;
-using core::Sharing;
 using Values = std::vector<double>;
 
 struct Setup {
   bool some_ranks_empty;
-  Sharing sharing = Sharing::messages;
+  core::LayoutOptions options{};
   int nodes = 1;
 };
 constexpr std::array setups{
     Setup{false},
     Setup{true},
-    Setup{false, Sharing::shared_copy},
-    Setup{true, Sharing::shared_copy},
+    Setup{false, copies_with_barrier},
+    Setup{true, copies_with_barrier},
+    Setup{false, copies_with_counters},
+    Setup{true, copies_with_counters},
     // Ranks 0 and 2 are on one of two nodes, and 1 and 3 on the other.
-    Setup{false, Sharing::shared_copy, 2},
-    Setup{true, Sharing::shared_copy, 2},
+    Setup{false, copies_with_barrier, 2},
+    Setup{true, copies_with_barrier, 2},
+    Setup{false, copies_with_counters, 2},
+    Setup{true, copies_with_counters, 2},
     // Passes read these ghost values in place, but anybody else gets copies.
-    Setup{false, Sharing::in_place},
-    Setup{true, Sharing::in_place, 2},
+    Setup{false, in_place_with_barrier},
+    Setup{true, in_place_with_barrier, 2},
+    Setup{false, in_place_with_counters},
+    Setup{true, in_place_with_counters, 2},
 };
-constexpr std::array setups_without_empty_ranks{setups[0], setups[2], setups[4], setups[6]};
+constexpr std::array setups_without_empty_ranks{setups[0], setups[2], setups[4],  setups[6],
+                                                 setups[8], setups[10], setups[12]};
 Ring create_ring(const Setup& setup) {
-  return Ring(setup.some_ranks_empty, setup.sharing, setup.nodes);
+  return Ring(setup.some_ranks_empty, setup.options, setup.nodes);
 }
 
 // Sets the values of the entries, and those of the ghosts, from their global numbers.
@@ -361,7 +368,7 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     }
     const linalg::Layout layout(
         registry.create_layout({.owned = rank == 0 ? 1 : 0, .ghost = rank == 0 ? 0 : 1},
-                               {.sharing = setup.sharing}),
+                               setup.options),
         neighbors);
     auto v = layout.create_vector<double>(core::Lifetime::scratch);
     registry.allocate();

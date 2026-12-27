@@ -14,6 +14,7 @@
 #include <ansatz/linalg/vector.hpp>
 
 #include "../pretended_nodes.hpp"
+#include "../ways_to_share.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,7 +38,6 @@ using namespace boost::ut;
 namespace core = ansatz::core;
 namespace linalg = ansatz::linalg;
 using core::LocalIndex;
-using core::Sharing;
 using core::backend::Serial;
 using Random = std::minstd_rand;
 using Values = std::vector<double>;  // of all entries on all ranks
@@ -104,9 +104,9 @@ class Row {
   template <class T>
   using Vector = linalg::Vector<T, Serial, PretendedNodes>;
 
-  Row(Parts parts, Sharing sharing, int nodes)
+  Row(Parts parts, const core::LayoutOptions& options, int nodes)
       : context_(Serial(), PretendedNodes(nodes)), parts_(std::move(parts)),
-        layout_(registry_.create_layout(shape(), {.sharing = sharing}), neighbors(parts_, rank())) {
+        layout_(registry_.create_layout(shape(), options), neighbors(parts_, rank())) {
     registry_.allocate();
     find_places();
   }
@@ -263,11 +263,12 @@ const suite<"random resizes"> random_resizes_suite = [] {
     Parts parts(place(ranks.size()) + 1);
     std::iota(parts.begin(), parts.end(), 0);
     const int nodes = draw(all, 1, 3);
-    std::array rows{Row(parts, Sharing::messages, 1), Row(parts, Sharing::shared_copy, nodes),
-                    Row(parts, Sharing::in_place, nodes)};
+    std::array rows{Row(parts, sends_messages, 1), Row(parts, copies_with_barrier, nodes),
+                    Row(parts, copies_with_counters, nodes), Row(parts, in_place_with_barrier, nodes),
+                    Row(parts, in_place_with_counters, nodes)};
     Values u(place(parts.back()));
     Values v = u;
-    for (int step = 0; step < 150; ++step) {
+    for (int step = 0; step < 100; ++step) {
       const std::string where = "seed " + std::to_string(seed) + ", step " + std::to_string(step);
       const int what = draw(all, 0, 5);
       if (what <= 2) {

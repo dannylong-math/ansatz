@@ -1,13 +1,17 @@
 // Passes that read the ghost values of ranks on the same node where their owners have them.
 #include <boost/ut.hpp>
+#include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/run_pass.hpp>
 #include <ansatz/linalg/basis.hpp>
+#include <ansatz/linalg/ghosts.hpp>
 #include <ansatz/linalg/vector.hpp>
 
 #include "../child_process.hpp"
+#include "../pretended_nodes.hpp"
+#include "../ways_to_share.hpp"
 #include "ring.hpp"
 #include "ring_pass.hpp"
 
@@ -24,7 +28,6 @@ namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
 namespace linalg = ansatz::linalg;
-using core::Sharing;
 
 static_assert(core::InPlaceField<Ring::Vector<double>>);
 
@@ -68,13 +71,19 @@ std::string error_of(const Action& action) {
 struct Setup {
   bool some_ranks_empty;
   int nodes;
+  core::LayoutOptions options;
 };
-constexpr std::array setups{Setup{false, 1}, Setup{true, 1}, Setup{false, 2}, Setup{true, 2}};
+constexpr std::array setups{
+    Setup{false, 1, in_place_with_barrier},  Setup{true, 1, in_place_with_barrier},
+    Setup{false, 2, in_place_with_barrier},  Setup{true, 2, in_place_with_barrier},
+    Setup{false, 1, in_place_with_counters}, Setup{true, 1, in_place_with_counters},
+    Setup{false, 2, in_place_with_counters}, Setup{true, 2, in_place_with_counters}};
+constexpr std::array setups_without_empty_ranks{setups[0], setups[2], setups[4], setups[6]};
 
 const suite<"values in place"> in_place_suite = [] {
   tag("fn:ansatz::linalg::Vector::start_reading") /
       "one map finds the values of float and double vectors and of a basis"_test = [](const Setup& setup) {
-    const Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    const Ring ring(setup.some_ranks_empty, setup.options, setup.nodes);
     const RingCells cells(ring);
     auto u = ring.create_vector<double>();
     auto v = ring.create_vector<float>();
@@ -98,8 +107,31 @@ const suite<"values in place"> in_place_suite = [] {
     expect(basis[2].ghost_places().data() == table);
   } | setups;
 
-  tag("fn:ansatz::linalg::Vector::start_reading") / "a pass copies no values within a node"_test = [] {
-    const Ring ring(false, Sharing::in_place);
+  tag("fn:ansatz::linalg::Vector::ghost_places") / "a neighbor may only receive"_test = [] {
+    // Each rank sends its only entry to the next one, so the first has a neighbor but no ghosts.
+    core::Context context(core::backend::Serial(), PretendedNodes(1));
+    const int rank = context.communication().rank();
+    const bool has_next = rank + 1 < context.communication().size();
+    const core::LocalIndex ghosts = rank > 0 ? 1 : 0;
+    std::vector<linalg::GhostNeighbor> neighbors;
+    if (rank > 0) { neighbors.push_back({.rank = rank - 1, .send = {}, .receive = {.begin = 1, .end = 2}}); }
+    if (has_next) { neighbors.push_back({.rank = rank + 1, .send = {0}, .receive = {}}); }
+    core::MemoryRegistry registry{context};
+    const linalg::Layout layout(registry.create_layout({.owned = 1, .ghost = ghosts}, in_place_with_barrier),
+                                neighbors);
+    auto u = layout.create_vector<double>(core::Lifetime::persistent);
+    registry.allocate();
+    u.owned_values()[0] = 10 + rank;
+    auto reading = u.start_reading();
+    reading.wait();
+    const std::span<const core::LocalIndex> places = u.ghost_places();
+    expect(that % places.size() == static_cast<std::size_t>(ghosts)) << fatal;
+    const double* const values = std::as_const(u).values().data();
+    for (const core::LocalIndex place : places) { expect(that % values[place] == 9.0 + rank); }
+  };
+
+  tag("fn:ansatz::linalg::Vector::start_reading") / "a pass copies no values within a node"_test = [](const core::LayoutOptions& options) {
+    const Ring ring(false, options);
     auto u = ring.create_vector<double>();
     auto out = ring.create_vector<double>();
     fill_owned(ring, u);
@@ -115,11 +147,11 @@ const suite<"values in place"> in_place_suite = [] {
       expect(that % std::as_const(u).values()[i] == number(entry, 0));
       i += Ring::components;
     }
-  };
+  } | std::array{in_place_with_barrier, in_place_with_counters};
 
   tag("fn:ansatz::linalg::Vector::values") / tag("fn:ansatz::linalg::Vector::start_reading") /
-      "every change waits until the others have read"_test = [](int nodes) {
-    const Ring ring(false, Sharing::in_place, nodes);
+      "every change waits until the others have read"_test = [](const Setup& setup) {
+    const Ring ring(false, setup.options, setup.nodes);
     const RingCells cells(ring);
     auto u = ring.create_vector<double>();
     LocalResults out(ring);
@@ -155,12 +187,12 @@ const suite<"values in place"> in_place_suite = [] {
     check([&] { expect(static_cast<bool>(cells.combine_neighbors(1, 1, ones, u))); }, __LINE__);
     // Two passes that read it before it changes.
     check([&] { expect(static_cast<bool>(cells.combine_neighbors(1, 100, u, out))); u.zero(); }, __LINE__);
-  } | std::array{1, 2};
+  } | setups_without_empty_ranks;
 
   // The ranks outgrow their memory by different amounts, so their values move away from each other.
   tag("fn:ansatz::linalg::Vector::ghost_places") / tag("fn:ansatz::core::MemoryRegistry::resize") /
       "ghost values are found again after the memory changed"_test = [](const Setup& setup) {
-    Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    Ring ring(setup.some_ranks_empty, setup.options, setup.nodes);
     const RingCells cells(ring);
     auto u = ring.create_vector<double>();
     auto v = ring.create_vector<float>();
@@ -181,7 +213,7 @@ const suite<"values in place"> in_place_suite = [] {
   } | setups;
 
   tag("fn:ansatz::linalg::Vector::ghost_places") / "depend on the number of components"_test = [](const Setup& setup) {
-    Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    Ring ring(setup.some_ranks_empty, setup.options, setup.nodes);
     auto u = ring.create_vector<double>();
     (void)u.start_reading();
     expect(that % u.ghost_places().size() == Ring::components * ring.ghosts(ring.rank()).size());
@@ -199,7 +231,7 @@ const suite<"values in place"> in_place_suite = [] {
   } | setups;
 
   tag("fn:ansatz::linalg::Vector::start_reading") / "a pass can read several vectors"_test = [](const Setup& setup) {
-    const Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    const Ring ring(setup.some_ranks_empty, setup.options, setup.nodes);
     const RingCells cells(ring);
     auto u = ring.create_vector<double>();
     auto v = ring.create_vector<double>();
@@ -218,7 +250,7 @@ const suite<"values in place"> in_place_suite = [] {
       expect(true);
       return;
     }
-    const Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    const Ring ring(setup.some_ranks_empty, setup.options, setup.nodes);
     const RingCells cells(ring);
     auto u = ring.create_vector<double>();
     auto out = ring.create_vector<double>();

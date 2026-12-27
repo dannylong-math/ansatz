@@ -6,6 +6,7 @@
 #include <ansatz/linalg/vector.hpp>
 
 #include "../recording_communication.hpp"
+#include "../ways_to_share.hpp"
 #include "ring.hpp"
 
 #include <algorithm>
@@ -57,8 +58,8 @@ struct Numbers {
 };
 
 const suite<"basis on several ranks"> basis_ranks_suite = [] {
-  tag("fn:ansatz::linalg::Basis::operator[]") / "a basis vector gets ghost values of its own"_test = [](core::Sharing sharing) {
-    const Ring ring(false, sharing);
+  tag("fn:ansatz::linalg::Basis::operator[]") / "a basis vector gets ghost values of its own"_test = [](const core::LayoutOptions& options) {
+    const Ring ring(false, options);
     linalg::Basis basis = ring.layout().create_basis<float>(3);
     auto x = ring.create_vector<double>();
     const std::vector<int> own = ring.owned(ring.rank());
@@ -73,7 +74,7 @@ const suite<"basis on several ranks"> basis_ranks_suite = [] {
       expect(that % basis[0].values()[place] == 0.0F) << "the others are left alone, i=" << i;
       expect(that % basis[2].values()[place] == 0.0F) << "the others are left alone, i=" << i;
     }
-  } | std::array{core::Sharing::messages, core::Sharing::shared_copy, core::Sharing::in_place};
+  } | every_way;
 
   tag("fn:ansatz::linalg::Basis::multi_dot") / "sends one message for any number of vectors"_test =
       [](std::size_t count) {

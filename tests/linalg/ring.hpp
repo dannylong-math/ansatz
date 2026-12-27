@@ -32,8 +32,8 @@ class Ring {
   // `some_ranks_empty` leaves every rank with an odd number without entries. `nodes` is on how many
   // computers the ranks seem to be.
   explicit Ring(bool some_ranks_empty,
-                ansatz::core::Sharing sharing = ansatz::core::Sharing::messages, int nodes = 1)
-      : context_(Serial(), Mpi(nodes)), sharing_(sharing), step_(some_ranks_empty ? 2 : 1),
+                const ansatz::core::LayoutOptions& options = {}, int nodes = 1)
+      : context_(Serial(), Mpi(nodes)), options_(options), step_(some_ranks_empty ? 2 : 1),
         parts_((size() + step_ - 1) / step_) {
     registry_.allocate();
   }
@@ -111,7 +111,7 @@ class Ring {
   }
 
   ansatz::core::Context<Serial, Mpi> context_;
-  ansatz::core::Sharing sharing_;
+  ansatz::core::LayoutOptions options_;
   int step_;   // from one rank with entries to the next one
   int parts_;  // how many ranks have entries
   ansatz::core::MemoryRegistry<Serial, Mpi> registry_{context_};
@@ -119,6 +119,6 @@ class Ring {
                      {.owned = static_cast<ansatz::core::LocalIndex>(owned(rank()).size()),
                       .ghost = static_cast<ansatz::core::LocalIndex>(ghosts(rank()).size()),
                       .components = components},
-                     {.sharing = sharing_}),
+                     options_),
                  neighbors()};
 };

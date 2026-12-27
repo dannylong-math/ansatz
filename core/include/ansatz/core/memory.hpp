@@ -73,6 +73,17 @@ enum class Sharing : std::uint8_t {
   in_place,
 };
 
+/// How ranks that share memory find out when they can read or change values.
+///
+/// The results are the same. This makes no difference for ranks that send messages.
+enum class Synchronization : std::uint8_t {
+  /// With barriers: each exchange of ghost values waits for all ranks that share memory.
+  barrier,
+  /// With counters in shared memory: a rank waits only for those that it exchanges values with. If
+  /// one of them waits for a late rank before it can go on, this one still waits as well.
+  counters,
+};
+
 /// Settings of a layout. They are the same on all ranks.
 struct LayoutOptions {
   /// Room to grow for each array, as a share of its size. As long as it is not used up, a
@@ -86,6 +97,10 @@ struct LayoutOptions {
 
   /// Which ranks share memory, if any do.
   SharingRanks sharing_ranks = SharingRanks::node;
+
+  /// How these ranks wait for each other.
+  // TODO(benchmarks): choose the default.
+  Synchronization synchronization = Synchronization::barrier;
 };
 
 template <Backend B, Communication C>
@@ -326,6 +341,7 @@ struct LayoutState {
   LocalIndex capacity; // in values, for each of its arrays
   NodeParts parts;
   bool reads_in_place; // passes read ghost values where their owners have them
+  bool uses_counters;  // ranks that share memory wait only for their neighbors
   std::tuple<SpareArray<float, B>, SpareArray<double, B>> spares{};
   bool is_transferring = false; // its arrays are being converted, and must not be used
   std::size_t resizes = 0; // how often its size was changed, the same on all ranks
@@ -521,6 +537,7 @@ struct NodeValues {
   std::shared_ptr<const NodeRanks> node;      // null if no memory is shared
   std::shared_ptr<const SharedMemory> memory; // null as well
   std::span<const LocalIndex> begins;         // see NodeParts
+  bool uses_counters;                         // ranks wait only for their neighbors
 
   // The first value of a rank, by its number on the node. Read only what a SharedCopy allows.
   [[nodiscard]] const T* of_rank(int rank) const {
@@ -570,7 +587,8 @@ struct NodeAccess {
     return {.own = record.data(array.place_),
             .node = parts.node,
             .memory = record.memory().shared(),
-            .begins = parts.begins};
+            .begins = parts.begins,
+            .uses_counters = record.layout().uses_counters};
   }
 };
 
@@ -787,10 +805,12 @@ public:
                                            const LayoutOptions& options = {}) {
     assert(shape.owned >= 0 && shape.ghost >= 0 && shape.components >= 1);
     assert(options.headroom >= 0 && std::isfinite(options.headroom));
+    const bool uses_counters = options.synchronization == Synchronization::counters;
     std::shared_ptr<const detail::NodeRanks> node;
     if (options.sharing != Sharing::messages) {
       check_in_step();
       node = node_ranks(options.sharing_ranks);
+      if (node != nullptr && uses_counters) node->prepare_counters();
     }
     std::string problem;
     const LocalIndex capacity = count_with_others(node != nullptr, problem, [&] {
@@ -800,7 +820,7 @@ public:
     if (parts.node != nullptr) fail_together(problem);
     const bool in_place = parts.node != nullptr && options.sharing == Sharing::in_place;
     return Layout<B, C>(std::make_shared<LayoutState>(this, shape, options.headroom, capacity,
-                                                      std::move(parts), in_place));
+                                                      std::move(parts), in_place, uses_counters));
   }
 
   /// Lets an object create its arrays, which the report then lists under its name.

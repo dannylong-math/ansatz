@@ -8,6 +8,7 @@
 
 #include "krylov_problems.hpp"
 #include "krylov_ranks.hpp"
+#include "../ways_to_share.hpp"
 #include "ring.hpp"
 #include "ring_operators.hpp"
 
@@ -83,8 +84,8 @@ const suite<"IDR(s) on several ranks"> idr_ranks_suite = [] {
 
   tag("fn:ansatz::linalg::Idr::solve") / "gives the same bits for each way to share memory"_test = [](int s) {
     std::vector<std::vector<double>> solutions;
-    for (const auto sharing : {core::Sharing::messages, core::Sharing::shared_copy, core::Sharing::in_place}) {
-      Ring ring(false, sharing);
+    for (const core::LayoutOptions& options : every_way) {
+      Ring ring(false, options);
       auto b = ring.create_vector<double>();
       auto x = ring.create_vector<double>();
       double number = 1 + 100 * ring.rank();
@@ -94,8 +95,7 @@ const suite<"IDR(s) on several ranks"> idr_ranks_suite = [] {
       expect(bool(solver.solve(RingTransport(ring), b, x, 1e-10)));
       solutions.emplace_back(x.owned_values().begin(), x.owned_values().end());
     }
-    expect(solutions[1] == solutions[0]);
-    expect(solutions[2] == solutions[0]);
+    for (const auto& solution : solutions) { expect(solution == solutions[0]); }
   } | all_s;
 
   tag("fn:ansatz::linalg::Idr::solve") / "a step sends one message, or two when the end is near"_test =

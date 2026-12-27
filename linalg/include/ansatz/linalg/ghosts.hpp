@@ -60,6 +60,10 @@ struct GhostPattern {
   std::vector<GhostNeighbor> neighbors;
   std::vector<NeighborOnNode> on_node; // for each of the neighbors
   std::size_t resizes = 0; // how often the size of the layout had changed before
+  // Those on this node, by who reads values of whom when ghost values are refreshed, and when they are
+  // combined.
+  core::detail::NodeNeighbors when_refreshing{};
+  core::detail::NodeNeighbors when_combining{};
   // Where a rank reads its ghost values if it does not copy them: for each, how many values behind
   // the first one of this rank it is. This is the same in all vectors over a layout, whatever their
   // type, and in all those of a basis. Found when it is first needed.
@@ -82,6 +86,7 @@ find_ghost_places(const GhostPattern& pattern, const core::detail::NodeParts& pa
   for (std::size_t i = 0; i < pattern.neighbors.size(); ++i) {
     const auto& [place, sources, first_ghost] = pattern.on_node[i];
     const core::IndexRange ghosts = pattern.neighbors[i].receive;
+    if (ghosts.begin == ghosts.end) continue; // it only receives, and there may be no ghosts at all
     // Messages from other nodes go to the ghost entries of this rank.
     const bool is_on_node = place >= 0;
     const core::LocalIndex begin =
@@ -209,6 +214,15 @@ make_ghost_pattern(const core::Shape& shape, std::size_t resizes, const C& commu
   check_both_sides(communication, pattern->neighbors);
 #endif
   pattern->on_node = find_neighbors_on_node(communication, node, pattern->neighbors);
+  for (std::size_t i = 0; i < pattern->neighbors.size(); ++i) {
+    const auto& [rank, send, receive] = pattern->neighbors[i];
+    const int place = pattern->on_node[i].place;
+    if (place < 0) continue;
+    if (receive.begin != receive.end) pattern->when_refreshing.sources.push_back(place);
+    if (!send.empty()) pattern->when_refreshing.readers.push_back(place);
+  }
+  pattern->when_combining = {.sources = pattern->when_refreshing.readers,
+                             .readers = pattern->when_refreshing.sources};
   return pattern;
 }
 
@@ -343,6 +357,15 @@ private:
     /// Says that this rank reads no more, and leaves the end of the others to the next change.
     void end_reading();
 
+    /// The ranks to wait for.
+    ///
+    /// @return The neighbors on this node, which stay as they are if the layout gets others. Null if
+    ///   all ranks wait for all.
+    [[nodiscard]] std::shared_ptr<const core::detail::NodeNeighbors> neighbors_on_node() const {
+      if (!values.uses_counters) return nullptr;
+      return {pattern, combine ? &pattern->when_combining : &pattern->when_refreshing};
+    }
+
     /// Computes a checksum of the values that other ranks read during the exchange.
     ///
     /// @return The checksum.
@@ -421,9 +444,10 @@ void GhostExchange<T, C>::Work::start(const C& communication) {
   }
   messages.emplace(communication.start_exchange(list));
   if (readers != nullptr) {
-    reading = values.node->start_read(values.memory);
+    reading = values.node->start_read(values.memory, neighbors_on_node());
   } else if (values.node != nullptr) {
-    copy = values.node->start_copy(values.memory, [this] { take_values(); });
+    copy = values.node->start_copy(values.memory, [this] { take_values(); },
+                                    neighbors_on_node());
   }
   *is_exchanging = true;
 #ifndef NDEBUG
