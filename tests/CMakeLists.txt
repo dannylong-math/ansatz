@@ -179,9 +179,11 @@ ansatz_test(guides/tensor_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::te
 
 if(ANSATZ_ALPAKA)
   ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka ansatz::linalg)
+  ansatz_test(derivatives_in_loops_alpaka_tests.cpp DERIVATIVES LIBRARIES ansatz::core_alpaka)
 else()
-  message(STATUS "Leaving out alpaka_tests.cpp, as ANSATZ_ALPAKA is off")
-  set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests alpaka_tests.cpp)
+  message(STATUS "Leaving out the tests of alpaka, as ANSATZ_ALPAKA is off")
+  set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests
+               alpaka_tests.cpp derivatives_in_loops_alpaka_tests.cpp)
 endif()
 ansatz_test(agree_on_failure_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(available_memory_tests.cpp LIBRARIES ansatz::core)
@@ -190,6 +192,7 @@ ansatz_test(communication_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(conformance_tests.cpp LIBRARIES ansatz::eos ansatz::linalg ansatz::mesh ansatz::phys)
 ansatz_test(cell_batches_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(derivatives_in_loops_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 # With the widest registers of this machine, where wrong alignment crashes. The malloc is not in
 # the test file, as Enzyme would then try to differentiate it.
@@ -198,12 +201,15 @@ if(ANSATZ_DERIVATIVE_TESTS)
   add_library(misaligned_malloc OBJECT misaligned_malloc.cpp)
   target_compile_features(misaligned_malloc PRIVATE cxx_std_23)
 endif()
+ansatz_test(derivatives_in_loops_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::core misaligned_malloc)
 ansatz_test(derivatives_native_tests.cpp DERIVATIVES LIBRARIES ansatz::core misaligned_malloc)
 ansatz_test(ideal_gas_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::core misaligned_malloc)
 ansatz_test(stated_derivatives_enzyme_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::core misaligned_malloc)
-set_source_files_properties(derivatives_native_tests.cpp ideal_gas_derivatives_native_tests.cpp
+set_source_files_properties(derivatives_in_loops_native_tests.cpp
+                            derivatives_native_tests.cpp ideal_gas_derivatives_native_tests.cpp
                             stated_derivatives_enzyme_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
 ansatz_test(eos/consistency_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
