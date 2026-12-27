@@ -73,6 +73,10 @@ target_link_libraries(ansatz INTERFACE
   ansatz::ode ansatz::phys ansatz::sbp ansatz::tensor)
 
 if(PROJECT_IS_TOP_LEVEL)
+  option(ANSATZ_BENCHMARKS "Build benchmarks, which downloads the libraries they compare with" OFF)
   enable_testing()
   add_subdirectory(tests)
+  if(ANSATZ_BENCHMARKS)
+    add_subdirectory(benchmarks)
+  endif()
 endif()
