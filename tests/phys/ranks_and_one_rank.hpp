@@ -36,11 +36,12 @@ ansatz::mesh::CartesianBox<D> box_with(const std::array<ansatz::core::GlobalInde
   return box;
 }
 
-// The values of all ranks, in the order of the nodes on a regular grid.
+// The values of all ranks, in the order of the nodes on a regular grid, with the components of each
+// node next to each other.
 template <int D>
 std::vector<double> collect(const auto& context, const auto& cells, const auto& space,
                             const NodeGrid<D>& grid, const auto& vector) {
-  std::vector<double> all(grid.size());
+  std::vector<double> all(grid.size() * static_cast<std::size_t>(space.shape().components));
   for_each_owned_value(cells, space, grid, [&](std::size_t here, std::size_t global) {
     all.at(global) = vector.values()[here];
   });
