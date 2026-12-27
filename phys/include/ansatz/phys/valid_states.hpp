@@ -28,6 +28,10 @@ namespace ansatz::phys {
 ///
 /// Added as a stage postprocessor, it also looks at the states within a step.
 ///
+/// An implicit step evaluates the residual at its final state, so it is repeated without this
+/// check if the state is impossible at a quadrature point. If those are the nodes, the check finds
+/// nothing more.
+///
 /// It checks the nodes. If the quadrature points are others, the state there can be impossible even
 /// so. The residual reports it, which is too late for a smaller step.
 ///

@@ -67,6 +67,12 @@ public:
     });
   }
 
+  // For a stepper that is created elsewhere, such as an implicit one.
+  [[nodiscard]] auto& registry() { return registry_; }
+  [[nodiscard]] const auto& layout() const { return layout_; }
+  [[nodiscard]] auto& residual() { return residual_; }
+  [[nodiscard]] auto& state() { return u_; }
+
   // Calls residual(t, u, u_dot).
   auto compute(double t) { return residual_(t, u_, u_dot_); }
 

@@ -484,6 +484,12 @@ ansatz_test(phys/flux_jacobian_tests.cpp DERIVATIVES
 ansatz_test(phys/implicit_advection_diffusion_runs_tests.cpp DERIVATIVES FAST_COVERAGE
             LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
                       ansatz::tensor)
+ansatz_test(phys/implicit_flow_runs_tests.cpp DERIVATIVES FAST_COVERAGE
+            LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
+                      ansatz::tensor)
+ansatz_test(phys/implicit_real_gas_runs_tests.cpp DERIVATIVES FAST_COVERAGE
+            LIBRARIES ansatz::eos ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
+                      ansatz::phys ansatz::tensor)
 ansatz_test(phys/implicit_steps_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
                       ansatz::phys)
