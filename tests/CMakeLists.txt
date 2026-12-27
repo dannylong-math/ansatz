@@ -368,6 +368,7 @@ ansatz_test(ode/preconditioner_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin
 ansatz_test(ode/radau_slab_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin ansatz::ode)
 ansatz_test(ode/requested_times_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)
 ansatz_test(ode/slab_orders_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin ansatz::ode)
+ansatz_test(ode/slab_steps_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin ansatz::ode)
 ansatz_test(ode/time_step_limit_mpi_tests.cpp RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::ode)
 ansatz_test(ode/time_step_limit_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)

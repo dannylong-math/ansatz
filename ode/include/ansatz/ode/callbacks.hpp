@@ -166,7 +166,8 @@ concept HasShiftUpdate = requires(P& p, Time shift) {
 /// \f]
 ///
 /// for an `ImplicitResidual` \f$F\f$. The shift \f$\sigma\f$ says how the time derivative follows
-/// from the state. For the backward Euler method, it is 1 / (size of the step).
+/// from the state. For the backward Euler method, it is 1 / (size of the step), and for a slab, a
+/// larger number that takes the place of the different ones at its nodes.
 ///
 /// Two functions are optional: `update_state`, see `HasStateUpdate`, and `update_shift`, see
 /// `HasShiftUpdate`. They are separate because the size of the step changes often, and the part of
