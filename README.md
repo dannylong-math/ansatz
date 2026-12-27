@@ -105,10 +105,12 @@ These programs measure what the settings of the library depend on. They are buil
 | Program | Compares |
 | --- | --- |
 | `sharing` | Passes over a box in 3D with orders 1, 2 and 4: the ways to share memory, barriers and counters, and which cells come first. Also with ranks that have no cells to compute first, or that are late |
+| `memory` | Allocating fields, changing their size, exchanging ghost values, and writing to memory for the first time, with the time to get and return the memory |
+| `loops` | Loops and passes on alpaka and without it. alpaka uses one thread here, so expect no gain, only the cost of starting a loop |
 
 ```bash
 cmake --preset benchmarks -DANSATZ_MPI=ON
-cmake --build --preset benchmarks --target sharing
+cmake --build --preset benchmarks --target sharing_and_loops
 benchmarks/run.sh build/benchmarks/benchmarks results.csv          # some minutes, on 1, 2 and 4 ranks
 benchmarks/run.sh build/benchmarks/benchmarks quick.csv --short    # less than a minute
 RANKS=8 benchmarks/run.sh build/benchmarks/benchmarks results.csv  # adds more ranks to the file
@@ -117,7 +119,7 @@ RANKS=8 benchmarks/run.sh build/benchmarks/benchmarks results.csv  # adds more r
 Each line of the file has the times of one variant in microseconds, those of the slowest rank: the best
 one, the median, and one that three quarters of the rounds stay below. Lines of the same run have the
 same time in the column `started`. `size` is the number of
-nodes on each rank. The first column says whether a default may be chosen
+nodes on each rank, or of numbers for `loop`. The first column says whether a default may be chosen
 from the line. **On a laptop or desktop it says no**: these have one processor, few cores that are not
 all alike, and other programs that run at the same time. Only the option `--for-defaults` makes it say yes. It
 also says no if there are more ranks than cores or if ranks are not bound to their own, as ranks then
