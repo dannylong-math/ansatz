@@ -107,6 +107,15 @@ template <class Physics>
   }
 }
 
+template <class Physics>
+[[nodiscard]] auto explicit_steps(const Physics& physics, [[maybe_unused]] double t) {
+  if constexpr (HasStepsInTime<Physics>) {
+    return physics.explicit_residual_steps(t);
+  } else {
+    return physics.explicit_residual_steps();
+  }
+}
+
 } // namespace detail
 
 /// Computes a residual with the steps that a method declares, on all cells of a mesh.
@@ -224,7 +233,7 @@ public:
   /// If the setup of the method fails on any rank, all of them return a failure and compute
   /// nothing. The next call tries again.
   ///
-  /// @param t The time. Steps do not use it yet.
+  /// @param t The time, for methods whose steps depend on it.
   /// @param u The state. Its ghost values are refreshed.
   /// @param[out] u_dot The time derivative. What it held before does not matter, as the first step
   ///   that writes it replaces that, or starts with 0 if it is a `field_operation`. Auxiliary fields
@@ -233,8 +242,7 @@ public:
   /// @throws core::FatalError if a vector has another layout than the state, or if a function space
   ///   and its layout do not have the same size.
   /// @pre The registry has called `create_storage` and allocated its arrays.
-  // TODO: give the time to the steps, once a method has a source that depends on it.
-  result_type operator()([[maybe_unused]] double t, const vector_type& u, vector_type& u_dot) {
+  result_type operator()(double t, const vector_type& u, vector_type& u_dot) {
     assert(storage_ != nullptr && "a CellResidual was used before MemoryRegistry::connect");
     if (!(u.layout() == layout_) || !(u_dot.layout() == layout_)) {
       core::fatal("a residual was called with a vector that does not have the layout of the state");
@@ -243,7 +251,7 @@ public:
     std::apply([&](const auto&... stored) { (require_size_of_space(stored), ...); },
                storage_->auxiliary);
     if (result_type ready = set_up(); !ready) return ready;
-    return run(physics_.explicit_residual_steps(), storage_->explicit_scratch,
+    return run(detail::explicit_steps(physics_, t), storage_->explicit_scratch,
                std::tuple_cat(std::tuple(name_field<field::State>(u, space_->index_map()),
                                          name_field<field::Output>(u_dot, space_->index_map())),
                               name_auxiliary_fields()));
@@ -251,7 +259,7 @@ public:
 
 private:
   /// The steps of the explicit residual.
-  using ExplicitSteps = decltype(std::declval<const Physics&>().explicit_residual_steps());
+  using ExplicitSteps = decltype(detail::explicit_steps(std::declval<const Physics&>(), 0.0));
   /// The steps that run before the first one.
   using SetupSteps = decltype(detail::setup_steps(std::declval<const Physics&>()));
   /// The scratch memory of the kernels of the setup.

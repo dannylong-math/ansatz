@@ -69,6 +69,25 @@ struct OnePass {
   }
 };
 
+// Adds a source that is the time, on cells of length 1.
+struct SourceInTime {
+  using value_type = double;
+  static constexpr int component_count = 1;
+  static constexpr int lanes = 2;
+  struct Kernel {
+    double time;
+    EvaluationError operator()(const auto& /*batch*/, const auto& /*in*/, auto& out) const {
+      for (auto& integral : out) { integral = time / 2; }
+      return EvaluationError::none;
+    }
+  };
+  [[nodiscard]] static auto auxiliary_fields() { return std::tuple(); }
+  [[nodiscard]] static auto explicit_residual_steps(double t) {
+    return std::tuple(phys::cell_pass<core::Combine::add>(Kernel{t}, phys::reads(),
+                                                          phys::field::output));
+  }
+};
+
 using LinearSpace = mesh::FunctionSpace<1, mesh::ContinuousNodes<1>>;
 template <class T, template <class> class Kernel>
 using Residual = phys::CellResidual<OnePass<T, Kernel>, LinearSpace>;
@@ -98,6 +117,22 @@ const suite<"cell residual"> cell_residual_suite = [] {
       } |
       std::tuple<OnePass<double, Differences>, OnePass<float, Differences>,
                  OnePass<double, DifferencesInScratch>>{};
+
+  tag("fn:ansatz::phys::CellResidual") / "gives the time to steps that depend on it"_test = [] {
+    const core::Context context;
+    const LinearSpace space({context.communication(), {.cells = {4}, .upper = {4}}});
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout(space.shape()));
+    const linalg::Vector u = layout.create_vector<double>(core::Lifetime::persistent);
+    linalg::Vector out = layout.create_vector<double>(core::Lifetime::scratch);
+    phys::CellResidual residual(SourceInTime(), space, layout);
+    registry.connect(residual);
+    registry.allocate();
+    for (const double t : {0.25, 3.0}) {
+      expect(static_cast<bool>(residual(t, u, out)));
+      for (const double value : out.values()) { expect(that % value == t); }
+    }
+  };
 
   tag("fn:ansatz::phys::CellResidual") / "returns the failure of a kernel"_test = [] {
     const core::Context context;
