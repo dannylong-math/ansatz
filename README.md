@@ -89,6 +89,9 @@ ctest --preset benchmarks                                # equal results, withou
 taskset -c 2 build/benchmarks/benchmarks/simd_O3_native  # on one core of Linux
 ```
 
+`simd` compares the libraries. `reaction` shows what faster versions of `exp` and `log` would gain
+in the rate of a chemical reaction and its derivatives.
+
 There is one program for each of `-O2` and `-O3`, with and without `-march=native`. It prints the
 time for each value and the largest error. Other programs on the machine disturb the times, so run
 it several times and compare the best ones.

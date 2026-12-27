@@ -3,6 +3,7 @@
 //   simd_O3_native            times and errors of all kernels, as Markdown tables
 //   simd_O3_native --check    only checks that the errors are small, in less than a second
 #include "libraries.hpp"
+#include "reaction.hpp"
 #include "timing.hpp"
 #include "values.hpp"
 
@@ -89,6 +90,15 @@ struct LogarithmNearOne {
   }
 };
 
+struct Reaction {
+  static constexpr const char* name = "reaction rate";
+  static constexpr std::array ranges = reaction_ranges;
+  static constexpr double accepted_error = 20; // exp makes the errors of its arguments larger
+  template <class Library, class Batch> static Batch at(const std::array<Batch, 5>& x) {
+    return reaction_rate<Library, Batch>(x[0], x[1], x[2], x[3], x[4]);
+  }
+};
+
 template <class Library, class Kernel, class T, std::size_t Count>
 [[gnu::noinline]] void run(const Inputs<T, Count>& inputs, T* __restrict out) {
   using Batch = Library::Batch;
@@ -168,6 +178,7 @@ template <class F> void for_each_kernel(const F& f) {
   f.template operator()<Exponential>();
   f.template operator()<Logarithm>();
   f.template operator()<LogarithmNearOne>();
+  f.template operator()<Reaction>();
 }
 
 template <class T> void print_header(std::string_view type) {
