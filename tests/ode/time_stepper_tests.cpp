@@ -232,8 +232,9 @@ const suite<"time stepper"> time_stepper_suite = [] {
   tag("fn:ansatz::ode::TimeStepper::solve") / "stops at the last good state after a failure"_test =
       [](int bad_stage) {
         Setup<double> s;
-        ode::TimeStepper stepper({.end_time = 1, .time_step = 0.25},
-                                                         s.layout);
+        // Without a smaller step to try after the failure.
+        ode::TimeStepper stepper({.end_time = 1, .time_step = 0.25, .min_time_step = 0.25},
+                                 s.layout);
         int calls = 0;
         stepper.add_explicit_residual<ode::Overwrite>(
             [&](double, const linalg::Vector<double>& u,
@@ -245,10 +246,10 @@ const suite<"time stepper"> time_stepper_suite = [] {
               return core::ok();
             });
         s.start_from(stepper, 3, 3);
-        const auto result = stepper.solve(s.u);
-        expect(not result) << fatal;
-        expect(result.error().error_code == ode::StepError::evaluation_failed);
-        expect(that % result.error().message == "negative density"sv);
+        const FailedRun run = failed_run(stepper, s.u);
+        expect(run.message.contains("negative density")) << run.message;
+        expect(that % run.is_fatal == (bad_stage > 1))
+            << "the first one belongs to the accepted state";
         expect(that % calls == 3 + bad_stage) << "nothing is evaluated after the failure";
         expect(that % stepper.statistics().step == 1U);
         expect(that % stepper.statistics().time == 0.25);

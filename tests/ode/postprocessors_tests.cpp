@@ -168,7 +168,7 @@ const suite<"postprocessors"> postprocessors_suite = [] {
       [](int bad_call) {
         const bool in_stage = bad_call > 0;
         Setup<double> s;
-        Stepper stepper({.end_time = 3, .time_step = 1}, s.layout);
+        Stepper stepper({.end_time = 3, .time_step = 1, .min_time_step = 1}, s.layout);
         int evaluations = 0;
         int calls = 0;
         Calls others;
@@ -190,10 +190,7 @@ const suite<"postprocessors"> postprocessors_suite = [] {
           stepper.add_step_postprocessor(fails).add_step_postprocessor(note(others, "step"));
         }
         s.start_from(stepper, 0, 0);
-        const auto result = stepper.solve(s.u);
-        expect(not result) << fatal;
-        expect(result.error().error_code == ode::StepError::evaluation_failed);
-        expect(that % result.error().message == "cannot limit"sv);
+        expect(fatal_message([&] { stepper.solve(s.u).ignore(); }).contains("cannot limit"));
         expect(approx(first(s.u), 1.0, 1e-12)) << "without the change of the failed function";
         expect(that % stepper.statistics().time == 1.0);
         expect(that % stepper.statistics().step == 1U);

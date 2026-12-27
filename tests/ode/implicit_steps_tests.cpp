@@ -75,8 +75,7 @@ struct Step {
     stepper.add_implicit_residual(decay).add_jvp(decay_jvp).add_nonlinear_solver(solver);
     add(stepper);
     s.start_from(stepper, 3.5, -7.5);
-    const auto result = stepper.solve(s.u);
-    if (not result) { message = result.error().message; }
+    message = failed_run(stepper, s.u).message;
   }
   Vector create() { return s.layout.create_vector<double>(core::Lifetime::scratch); }
 
@@ -158,7 +157,7 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
     expect(that % weights.message == "no weights"sv);
     expect(that % weights.s.u.owned_values()[0] == 3.5);
     const Step scale([&](auto& stepper) { stepper.add_residual_scale(fails); });
-    expect(that % scale.message == "no weights"sv);
+    expect(scale.message.contains("no weights")) << "after smaller steps";
     expect(that % scale.s.u.owned_values()[0] == 3.5);
     expect(scale.solver.unknowns.empty()) << "the solver was not called";
   };
@@ -266,7 +265,9 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
 
   tag("fn:ansatz::ode::TimeStepper::solve") / "a failed solve leaves the last good state"_test = [] {
     ImplicitSetup<double> s;
-    ode::TimeStepper stepper({.end_time = 1, .time_step = 0.25, .method = backward_euler}, s.layout);
+    ode::TimeStepper stepper(
+        {.end_time = 1, .time_step = 0.25, .min_time_step = 0.25, .method = backward_euler},
+        s.layout);
     int calls_in_second_step = 0;
     std::size_t residuals = 0;
     stepper
@@ -282,10 +283,7 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
         })
         .add_jvp(jvp_entrywise<double>([](double, double u, double v, double v_dot) { return v_dot + 8 * u * v; }));
     s.connect_and_start(stepper, 2, 2);
-    const auto result = stepper.solve(s.u);
-    expect(not result) << fatal;
-    expect(result.error().error_code == ode::StepError::nonlinear_solve_failed);
-    expect(result.error().message.contains("negative density")) << result.error().message;
+    expect(fatal_message([&] { stepper.solve(s.u).ignore(); }).contains("negative density"));
     expect(that % stepper.statistics().step == 1U);
     expect(that % stepper.statistics().time == 0.25);
     expect(that % stepper.statistics().nonlinear_iterations > 1U) << "also those of the failed solve";
@@ -307,15 +305,14 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
 
   tag("fn:ansatz::ode::TimeStepper::solve") / "too few iterations are a failure"_test = [] {
     ImplicitSetup<double> s({.max_iterations = 1});
-    ode::TimeStepper stepper({.end_time = 1, .time_step = 0.25, .method = backward_euler}, s.layout);
+    ode::TimeStepper stepper(
+        {.end_time = 1, .time_step = 0.25, .min_time_step = 0.25, .method = backward_euler},
+        s.layout);
     stepper
         .add_implicit_residual(implicit_entrywise<double>([](double, double u, double u_dot) { return u_dot + 4 * u * u; }))
         .add_jvp(jvp_entrywise<double>([](double, double u, double v, double v_dot) { return v_dot + 8 * u * v; }));
     s.connect_and_start(stepper, 2, 2);
-    const auto result = stepper.solve(s.u);
-    expect(not result) << fatal;
-    expect(result.error().error_code == ode::StepError::nonlinear_solve_failed);
-    expect(result.error().message.contains("used all iterations")) << result.error().message;
+    expect(fatal_message([&] { stepper.solve(s.u).ignore(); }).contains("used all iterations"));
     expect(that % stepper.statistics().step == 0U);
     expect(that % s.u.owned_values()[0] == 2.0);
   };
@@ -324,7 +321,9 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
       tag("fn:ansatz::ode::TimeStepper::add_step_postprocessor") /
       "change the state after an implicit step, or undo it"_test = [] {
     ImplicitSetup<double> s;
-    ode::TimeStepper stepper({.end_time = 1, .time_step = 0.25, .method = backward_euler}, s.layout);
+    ode::TimeStepper stepper(
+        {.end_time = 1, .time_step = 0.25, .min_time_step = 0.25, .method = backward_euler},
+        s.layout);
     stepper.add_implicit_residual(decay).add_jvp(decay_jvp);
     std::vector<double> times;
     stepper.add_stage_postprocessor([&](double t, Vector& u) -> ode::EvaluationResult {
@@ -338,9 +337,7 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
       return core::ok();
     });
     s.connect_and_start(stepper, 2, 2);
-    const auto result = stepper.solve(s.u);
-    expect(not result) << fatal;
-    expect(result.error().error_code == ode::StepError::evaluation_failed);
+    expect(fatal_message([&] { stepper.solve(s.u).ignore(); }).contains("not a number"));
     expect(that % times == std::vector{0.25, 0.5});
     expect(that % stepper.statistics().step == 1U);
     expect(approx(s.u.owned_values()[0], 20.0, 1e-5)) << "(2 / 2 + 1) * 10";

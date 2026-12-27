@@ -8,6 +8,7 @@
 #include <ansatz/ode/time_stepper.hpp>
 
 #include "../linalg/ring.hpp"
+#include "stepper_setup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -195,13 +196,15 @@ const suite<"implicit steps on several ranks"> implicit_steps_mpi_suite = [] {
         for (const int bad_rank : std::set{0, last_rank}) {
           for (const int call : {1, last_call}) {
             DividedRing divided(false, {.function = function, .rank = bad_rank, .call = call});
-            const auto result = divided.stepper.solve(divided.u);
-            expect(not result) << "bad_rank=" << bad_rank << "call=" << call << fatal;
-            expect(result.error().error_code == (is_of_solver ? ode::StepError::nonlinear_solve_failed
-                                                              : ode::StepError::evaluation_failed));
+            // It also fails for each smaller step.
+            const FailedRun run = failed_run(divided.stepper, divided.u);
+            const bool is_at_start =
+                function == Function::error_weights or function == Function::limit;
+            expect(that % run.is_fatal == not is_at_start)
+                << "bad_rank=" << bad_rank << "call=" << call;
             const std::string expected =
                 divided.rank() == bad_rank ? "negative density" : "rank " + std::to_string(bad_rank);
-            expect(result.error().message.contains(expected)) << result.error().message;
+            expect(run.message.contains(expected)) << run.message;
             const ode::StepStatistics& statistics = divided.stepper.statistics();
             expect(is_same(static_cast<double>(statistics.step)));
             expect(is_same(static_cast<double>(statistics.implicit_residual_evaluations)));

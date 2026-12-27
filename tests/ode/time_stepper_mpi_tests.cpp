@@ -10,6 +10,7 @@
 #include <ansatz/ode/time_stepper.hpp>
 
 #include "../linalg/ring.hpp"
+#include "stepper_setup.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +28,8 @@ namespace linalg = ansatz::linalg;
 namespace ode = ansatz::ode;
 
 constexpr ode::TimeStepperSettings settings{.end_time = 1, .time_step = 0.125};
+constexpr ode::TimeStepperSettings without_smaller_steps{
+    .end_time = 1, .time_step = 0.125, .min_time_step = 0.125};
 constexpr int entries = Ring::entries;
 constexpr int components = Ring::components;
 
@@ -112,7 +115,7 @@ void check_failure(int bad_rank, int bad_call) {
   const bool fails_here = divided.ring().rank() == bad_rank;
   std::vector<double> after_first_step;
   int calls = 0;
-  ode::TimeStepper stepper(settings, divided.ring().layout());
+  ode::TimeStepper stepper(without_smaller_steps, divided.ring().layout());
   stepper.add_explicit_residual([&](double t, const DividedRing::Vector& u,
                                     DividedRing::Vector& u_dot) -> ode::EvaluationResult {
     if (++calls == 4) { after_first_step.assign_range(u.owned_values()); }
@@ -123,11 +126,11 @@ void check_failure(int bad_rank, int bad_call) {
     return core::ok();
   });
   divided.ring().connect(stepper);
-  const auto result = stepper.solve(divided.u);
-  expect(not result) << "bad_rank=" << bad_rank << "bad_call=" << bad_call << fatal;
-  expect(result.error().error_code == ode::StepError::evaluation_failed);
+  const FailedRun run = failed_run(stepper, divided.u);
   const std::string elsewhere = "evaluation_failed on rank " + std::to_string(bad_rank);
-  expect(that % result.error().message == (fails_here ? "negative density" : elsewhere));
+  expect(run.message.ends_with(fails_here ? "negative density" : elsewhere))
+      << run.message << "bad_rank=" << bad_rank << "bad_call=" << bad_call;
+  expect(that % run.is_fatal == (bad_call > 4)) << "the fourth call is for the accepted state";
   expect(that % calls == bad_call) << "no rank goes on after the failure";
   expect(that % stepper.statistics().time == settings.time_step);
   expect(std::ranges::equal(divided.u.owned_values(), after_first_step));
@@ -149,7 +152,7 @@ void check_failing_postprocessor(Kind kind, int bad_rank) {
   DividedRing divided(false);
   const bool fails_here = divided.ring().rank() == bad_rank;
   int calls = 0;
-  ode::TimeStepper stepper(settings, divided.ring().layout());
+  ode::TimeStepper stepper(without_smaller_steps, divided.ring().layout());
   stepper.add_explicit_residual([&](double t, const DividedRing::Vector& u,
                                     DividedRing::Vector& u_dot) -> ode::EvaluationResult {
     divided.evaluate(t, u, u_dot);
@@ -176,10 +179,11 @@ void check_failing_postprocessor(Kind kind, int bad_rank) {
     break;
   }
   divided.ring().connect(stepper);
-  const auto result = stepper.solve(divided.u);
-  expect(not result) << "bad_rank=" << bad_rank << fatal;
+  const FailedRun run = failed_run(stepper, divided.u);
   const std::string elsewhere = "evaluation_failed on rank " + std::to_string(bad_rank);
-  expect(that % result.error().message == (fails_here ? "not a number" : elsewhere));
+  expect(run.message.ends_with(fails_here ? "not a number" : elsewhere))
+      << run.message << "bad_rank=" << bad_rank;
+  expect(that % run.is_fatal == (kind != Kind::scheduled));
   expect(that % stepper.statistics().step == 1U);
 }
 
