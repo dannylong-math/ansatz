@@ -169,6 +169,9 @@ ansatz_test(guides/linalg_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ans
 ansatz_test(guides/core_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(guides/eos_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(guides/linalg_small_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
+ansatz_test(guides/mesh_tests.cpp LIBRARIES ansatz::linalg ansatz::mesh)
+ansatz_test(guides/mesh_mpi_tests.cpp RANKS 1 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(guides/nonlin_tests.cpp LIBRARIES ansatz::nonlin)
 ansatz_test(guides/sbp_tests.cpp LIBRARIES ansatz::sbp)
 ansatz_test(guides/tensor_tests.cpp LIBRARIES ansatz::linalg ansatz::mesh ansatz::tensor)

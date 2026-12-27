@@ -1,0 +1,117 @@
+---
+title: mesh
+description: Boxes of cells, the numbering of the unknowns on them, and how ranks share both.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::mesh` answers three questions about a field on a mesh: which cells there are, which unknowns
+belong to each cell, and which rank holds them. It does not know what the unknowns mean, and it moves no
+data. [`linalg`](/ansatz/guides/linalg/) stores the fields and sends messages, and
+[`tensor`](/ansatz/guides/tensor/) evaluates them in the cells.
+
+So far, there is one kind of mesh: a periodic box of cells that all have the same size.
+
+## Cells
+
+The examples use these headers and names:
+
+<CppSnippet file="guides/mesh_pass.hpp" tag="types" />
+
+Say how many cells there are in each direction. The box goes from 0 to 1 unless you set its corners:
+
+<CppSnippet file="guides/mesh_tests.cpp" tag="mesh" />
+
+The [context](/ansatz/guides/core/) says where the program runs. The mesh asks it how many ranks there are.
+
+- Cells are counted from 0, first along x, then y, then z.
+- What leaves the box on one side comes back on the other, so every cell has neighbors on all sides. A
+  direction may also have only one cell, which is then its own neighbor.
+- `neighbor` takes a step of -1, 0 or 1 in each direction, so it also finds cells that touch only at a corner.
+
+## Function spaces
+
+A function space numbers the unknowns of a field. All it has to know is where the nodes are:
+
+<CppSnippet file="guides/mesh_pass.hpp" tag="space" />
+
+Neighboring cells share the nodes between them, and each node has one unknown. With several components, such as
+the density and the momentum of a gas, give their number as the third argument. The components of a node are
+next to each other in a vector.
+
+| Function of the space | What it is for |
+| --- | --- |
+| `shape()` | The size of a field, for the layout of its vectors |
+| `ghost_neighbors()` | What ranks exchange, also for the layout |
+| `index_map()` | Where the values of a cell are, for `gather_from` and `scatter_into` |
+| `batches<4>()` | The cells of this rank, four at a time, for `run_pass` |
+| `node_coordinates(cells, nodes)` | Where the nodes are, for example for an initial state |
+
+Create as many spaces on a mesh as you need, for example quadratic functions for the solution and linear ones for
+a coefficient. One pass can use all of them, with the batches of any. Keep a space as long as you use its map and its
+batches. The mesh is not needed after the space was created.
+
+For other nodes, write a type with two numbers: how many nodes are at each end of a line, where cells share them, and
+how many are between the ends. See `ansatz::mesh::LineNodes`.
+
+<CppSnippet file="guides/mesh_tests.cpp" tag="nodes" />
+
+## Passes over cells
+
+A pass reads the values of each cell, runs a kernel, and combines what the cells give to each node:
+
+<CppSnippet file="guides/mesh_pass.hpp" tag="pass" />
+
+A kernel gets the nodes of a cell first along x, then y, then z. With several components, all nodes of the
+first component come before those of the second. This is the order that the evaluators of `tensor` need.
+
+## Where the nodes are
+
+To start with a function of the position, or to compare a result with one, ask for the coordinates of the nodes:
+
+<CppSnippet file="guides/mesh_pass.hpp" tag="initial" />
+
+- The space counts nodes but does not know where they are in a cell, so pass their places on a line from 0 to 1.
+  From order 3 on, they are usually not evenly spaced. Take them from the basis, with `nodes()` of
+  `ansatz::tensor::LagrangeBasis`.
+- Each node appears once, on the rank that owns it, in the order of the values in a vector. With several
+  components, the values of node `i` start at `i * components`.
+- Nodes at the upper end of the box are those at its lower end. They appear there only, so the function has to be
+  periodic as well.
+
+## Several ranks
+
+With MPI, each rank gets a block of the cells. The kernel, the pass and the function above stay as they are. Only the
+context is another one, and the layout needs to know the neighbors:
+
+<CppSnippet file="guides/mesh_mpi_tests.cpp" tag="ranks" />
+
+- The mesh chooses the blocks so that few cells touch other ranks. To choose yourself, set `ranks` in
+  `ansatz::mesh::CartesianBox`. If there are more ranks than cells in a direction, some ranks have no cells. That
+  works, but they have nothing to do.
+- A node between two ranks belongs to one of them. The other one has a *ghost* of it. A rank numbers its own unknowns
+  first, then its ghosts. In code of your own, refresh the ghosts before you read them.
+- `ansatz::core::run_pass` refreshes ghosts before it reads them, and adds results for ghosts to the values of their
+  owners.
+- The space does not know how ghost values get from one rank to another. That is the choice of the
+  [layout](/ansatz/guides/linalg/#several-ranks), and it does not change the results.
+- `batches` lists the cells first that touch no other rank. A pass computes them while ghost values are on
+  their way. This holds for the fields of all spaces on the mesh.
+
+Another number of ranks adds up the results of the cells in another order. So results differ in the last digits, but not
+between two runs with the same number of ranks.
+
+## When the mesh changes
+
+A mesh and a space stay as they are. For other cells, or another split between the ranks, create new ones. Then give
+the vectors their new size, and the layout its new neighbors:
+
+<CppSnippet file="guides/mesh_mpi_tests.cpp" tag="change" />
+
+- All ranks do this together, also those whose own size stays the same. On one rank, the calls are the same.
+- Without `replace_neighbors`, the next exchange of ghost values stops the program with an error.
+- The transfer turns the old values into the new ones, see
+  [changing the size](/ansatz/guides/linalg/#changing-the-size-during-a-run). The one above does nothing, as the
+  field gets new values anyway. One that interpolates needs both spaces, so keep a copy of the old one.
+- Maps and batches of the old space are no longer valid. Get them anew from the new one.
+- A `ansatz::phys::CellResidual` also needs new physics. Its description lists the order.
