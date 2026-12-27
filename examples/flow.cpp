@@ -8,16 +8,21 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/eos/constant_heat_capacity.hpp>
 #include <ansatz/eos/equation_of_state.hpp>
 #include <ansatz/eos/properties.hpp>
+#include <ansatz/linalg/block_basis.hpp>
+#include <ansatz/linalg/gmres.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/cartesian.hpp>
 #include <ansatz/mesh/function_space.hpp>
+#include <ansatz/nonlin/newton_solver.hpp>
 #include <ansatz/ode/time_stepper.hpp>
 #include <ansatz/phys/cell_residual.hpp>
 #include <ansatz/phys/compressible_flow.hpp>
+#include <ansatz/phys/flow_error_weights.hpp>
 #include <ansatz/phys/pure_fluid.hpp>
 #include <ansatz/phys/valid_states.hpp>
 #include <ansatz/sbp/polynomial_operator.hpp>
@@ -38,12 +43,13 @@
 #include <print>
 #include <span>
 #include <stdexcept>
-#include <string_view>
+#include <string>
 
 namespace core = ansatz::core;
 namespace eos = ansatz::eos;
 namespace linalg = ansatz::linalg;
 namespace mesh = ansatz::mesh;
+namespace nonlin = ansatz::nonlin;
 namespace ode = ansatz::ode;
 namespace phys = ansatz::phys;
 namespace sbp = ansatz::sbp;
@@ -55,10 +61,12 @@ using State = std::array<double, 5>; // density, momentum and total energy, all 
 using Gas = eos::EquationOfState<eos::ConstantHeatCapacity<1>>; // of one species
 using Fluid = phys::PureFluid<eos::ConstantHeatCapacity<1>, eos::NoResidual<1>>;
 
-// Data of air as an ideal gas with constant heat capacities, in SI units.
-eos::ConstantHeatCapacitySpecies air() {
-  const double heat_capacity = 3.5 * eos::gas_constant; // as for all molecules of two atoms
-  return {.molar_mass = 0.028965,
+// Data of an ideal gas with constant heat capacities, in SI units.
+eos::ConstantHeatCapacitySpecies find_gas(const std::string& name) {
+  // Molecules of two atoms, as in air, store more heat than single atoms.
+  const double heat_capacity = (name == "air" ? 3.5 : 2.5) * eos::gas_constant;
+  const double molar_mass = name == "air" ? 0.028965 : name == "argon" ? 0.039948 : 0.0040026;
+  return {.molar_mass = molar_mass,
           .heat_capacity = heat_capacity,
           .reference_temperature = 298.15,
           .reference_enthalpy = heat_capacity * 298.15}; // so the energy is 0 at 0 K
@@ -111,6 +119,17 @@ struct Vortex {
   double fastest_wave() const { return mean_properties().sound_speed() + 2 * speed; }
 };
 
+//! [preconditioner]
+// The volumes that belong to the nodes differ a lot: at a corner of a cell, inside, and more so for
+// high degrees. GMRES needs far fewer iterations if each entry is divided by its volume first.
+template <class Residual> struct DivideByMass {
+  using Vector = Residual::vector_type;
+  Residual& residual;
+
+  ode::EvaluationResult apply(const Vector& r, Vector& z) { return residual.divide_by_mass(r, z); }
+};
+//! [preconditioner]
+
 // Runs a simulation with polynomials of the degree `Order`. Returns the exit code of the program.
 template <int Order, class C>
 int run(const Settings& settings, const core::Context<core::backend::Serial, C>& context) {
@@ -121,7 +140,7 @@ int run(const Settings& settings, const core::Context<core::backend::Serial, C>&
   using Space = mesh::FunctionSpace<3, mesh::ContinuousNodes<Order>, 5>; // 5 unknowns at each node
   using Physics = phys::CompressibleFlow<Basis, 3, Fluid>;
 
-  const Vortex vortex{.gas = Gas(eos::ConstantHeatCapacity(std::array{air()}))};
+  const Vortex vortex{.gas = Gas(eos::ConstantHeatCapacity(std::array{find_gas(settings.gas)}))};
   const Fluid fluid(vortex.gas, {.lower = 100, .upper = 1000}); // temperatures that may occur [K]
 
   const core::GlobalIndex side = settings.cells;
@@ -132,7 +151,9 @@ int run(const Settings& settings, const core::Context<core::backend::Serial, C>&
 
   //! [memory]
   core::MemoryRegistry registry(context);
-  const linalg::Layout layout(registry.create_layout(space.shape()), space.ghost_neighbors());
+  const linalg::Layout layout(
+      registry.create_layout(space.shape(), {.sharing = settings.sharing}),
+      space.ghost_neighbors());
   auto u = layout.template create_vector<double>(core::Lifetime::persistent);
   auto mass = layout.template create_vector<double>(core::Lifetime::persistent);
   phys::CellResidual residual(physics, space, layout);
@@ -143,13 +164,34 @@ int run(const Settings& settings, const core::Context<core::backend::Serial, C>&
   // The time in which the fastest wave gets from a node to the next one, on average.
   const double node_time = cells.cell_size()[0] / Order / vortex.fastest_wave();
   ode::TimeStepper stepper({.end_time = settings.end_time,
-                            .time_step = settings.courant * node_time},
+                            .time_step = settings.courant * node_time,
+                            .method = settings.method,
+                            .slab_nodes = settings.nodes},
                            layout);
-  stepper.template add_explicit_residual<ode::Overwrite>(std::ref(residual))
-      .add_step_postprocessor(phys::RequireValidStates(fluid));
+  stepper.add_step_postprocessor(phys::RequireValidStates(fluid));
+  //! [stepper]
+
+  //! [solvers]
+  linalg::Gmres gmres({.start_from_zero = true, .flexible = false}, stepper.slab_layout());
+  // Relative to the errors that FlowErrorWeights accepts. The default of 6e-6 is for equations
+  // without such weights, and would ask for a state that is far more accurate than --tolerance.
+  nonlin::NewtonSolver newton({.residual_tolerance = 0.1}, stepper.slab_layout());
+  DivideByMass preconditioner{residual};
+  if (settings.method == ode::Method::ssprk3) {
+    stepper.template add_explicit_residual<ode::Overwrite>(std::ref(residual));
+  } else {
+    stepper.template add_implicit_residual<ode::Overwrite>(std::ref(residual))
+        .template add_jvp<ode::Overwrite>(residual.jvp())
+        .add_error_weights(phys::FlowErrorWeights(fluid, settings.tolerance))
+        .add_preconditioner(preconditioner)
+        .add_nonlinear_solver(newton);
+    newton.add_linear_solver(gmres);
+    registry.connect(gmres, "GMRES");
+    registry.connect(newton, "Newton's method");
+  }
   registry.connect(stepper, "time stepper");
   const core::MemoryReport memory = registry.allocate();
-  //! [stepper]
+  //! [solvers]
 
   //! [mass]
   // The entries of the diagonal mass matrix: how much volume belongs to each node.
@@ -183,10 +225,24 @@ int run(const Settings& settings, const core::Context<core::backend::Serial, C>&
   //! [start]
 
   if (prints) {
-    std::println("polynomials of degree {}, {} cells, ranks: {}", Order, side * side * side,
-                 context.communication().size());
-    std::println("\nMemory of rank 0: {}", to_string(memory));
+    const std::array ways{"messages", "shared_copy", "in_place"}; // as in core::Sharing
+    std::println("{} with polynomials of degree {}, {} cells, ranks: {}, sharing: {}, gas: {}",
+                 to_string(settings.method), Order, side * side * side,
+                 context.communication().size(),
+                 ways[static_cast<std::size_t>(layout.options().sharing)], settings.gas);
+    std::println("\nMemory of rank 0: {}\n", to_string(memory));
   }
+
+  //! [output]
+  // This runs only after steps that were accepted. All ranks compute the sums, and one prints.
+  stepper.add_postprocessor(
+      [&](double t, const auto& state) -> core::Result<void, core::EvaluationError> {
+        const double kinetic_energy = find_totals(state)[5];
+        if (prints) std::println("t = {:.4e} s, kinetic energy {:.6e} J", t, kinetic_energy);
+        return core::ok();
+      },
+      core::AnyOf(core::EverySteps(10), core::AtTimes{settings.end_time}));
+  //! [output]
 
   //! [solve]
   if (auto result = stepper.solve(u); !result) {
@@ -200,7 +256,13 @@ int run(const Settings& settings, const core::Context<core::backend::Serial, C>&
   const ode::StepStatistics& statistics = stepper.statistics();
   std::println("\nsteps: {}, repeated after a failure: {}", statistics.step,
                statistics.rejected_steps);
-  std::println("residuals: {}", statistics.explicit_residual_evaluations);
+  if (settings.method == ode::Method::ssprk3) {
+    std::println("residuals: {}", statistics.explicit_residual_evaluations);
+  } else {
+    std::println("residuals: {}", statistics.implicit_residual_evaluations);
+    std::println("Newton iterations: {}", statistics.nonlinear_iterations);
+    std::println("GMRES iterations: {}", statistics.linear_iterations);
+  }
 
   const std::array names{"mass",       "x-momentum", "y-momentum",
                          "z-momentum", "energy",     "kinetic energy"};
@@ -221,7 +283,7 @@ int main(int argc, const char** argv) {
   //! [context]
   const std::span arguments(argv + 1, static_cast<std::size_t>(std::max(argc - 1, 0)));
   const bool prints = context.communication().rank() == 0;
-  if (!arguments.empty() && std::string_view(arguments[0]) == "--help") {
+  if (!arguments.empty() && std::string(arguments[0]) == "--help") {
     if (prints) std::print("{}", usage);
     return 0;
   }
