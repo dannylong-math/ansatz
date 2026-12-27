@@ -6,6 +6,7 @@
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/ghost_neighbor.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/node_ranks.hpp>
@@ -33,16 +34,7 @@ template <core::RealNumber T, core::Backend B, core::Communication C>
 class Vector;
 
 /// The entries of a vector that this rank shares with another one.
-///
-/// `receive` lists the entries of `send` on the other rank here, in the same order, and the other
-/// way round. An entry that the other rank has several ghosts of is in `send` several times.
-///
-/// The rank may be this one, at a periodic border.
-struct GhostNeighbor {
-  int rank;                           ///< The other rank.
-  std::vector<core::LocalIndex> send; ///< Owned entries that are ghost entries of the other rank.
-  core::IndexRange receive;           ///< Ghost entries that the other rank owns.
-};
+using GhostNeighbor = core::GhostNeighbor;
 
 namespace detail {
 

@@ -17,7 +17,9 @@
 template <int D>
 class NodeGrid {
 public:
-  NodeGrid(const Position<D>& cells, int order) : cells_(cells), order_(order) {}
+  // Each cell adds `order` nodes along a direction and shares `shared` more with the next one.
+  NodeGrid(const Position<D>& cells, int order, int shared = 1)
+      : cells_(cells), order_(order), line_nodes_(order + shared) {}
 
   // Number of different points. The last ones in each direction are the first ones again.
   [[nodiscard]] std::size_t size() const {
@@ -28,7 +30,7 @@ public:
 
   [[nodiscard]] std::size_t nodes_per_cell() const {
     std::size_t nodes = 1;
-    for (int d = 0; d < D; ++d) { nodes *= static_cast<std::size_t>(order_ + 1); }
+    for (int d = 0; d < D; ++d) { nodes *= static_cast<std::size_t>(line_nodes_); }
     return nodes;
   }
 
@@ -38,9 +40,9 @@ public:
     std::size_t stride = 1;
     for (std::size_t d = 0; d < D; ++d) {
       const auto along = cells_[d] * order_;
-      number += stride * static_cast<std::size_t>((cell[d] * order_ + i % (order_ + 1)) % along);
+      number += stride * static_cast<std::size_t>((cell[d] * order_ + i % line_nodes_) % along);
       stride *= static_cast<std::size_t>(along);
-      i /= order_ + 1;
+      i /= line_nodes_;
     }
     return number;
   }
@@ -48,6 +50,7 @@ public:
 private:
   Position<D> cells_;
   int order_;
+  int line_nodes_;
 };
 
 // All boxes with one to three cells in each direction.
