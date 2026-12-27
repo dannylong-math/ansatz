@@ -19,6 +19,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -53,6 +54,17 @@ concept HasComponents =
     requires { typename mesh::FunctionSpace<1, mesh::ContinuousNodes<1>, Components>; };
 static_assert(HasComponents<1> and not HasComponents<0>);
 static_assert(core::CellMap<mesh::FunctionSpace<3, mesh::ContinuousNodes<2>>::IndexMap>);
+
+// Maps and batches refer to the space, so none can be taken from one that ends at once.
+template <class Space>
+concept GivesMap = requires { std::declval<Space>().index_map(); };
+template <class Space>
+concept GivesBatches = requires { std::declval<Space>().template batches<4>(); };
+using LinearLine = mesh::FunctionSpace<1, mesh::ContinuousNodes<1>>;
+static_assert(GivesMap<LinearLine&> and GivesMap<const LinearLine&>);
+static_assert(not GivesMap<LinearLine> and not GivesMap<const LinearLine>);
+static_assert(GivesBatches<LinearLine&> and GivesBatches<const LinearLine&>);
+static_assert(not GivesBatches<LinearLine> and not GivesBatches<const LinearLine>);
 
 // The unknown of each node of a cell.
 template <class Space>

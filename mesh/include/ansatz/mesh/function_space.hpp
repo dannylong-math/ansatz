@@ -162,18 +162,18 @@ struct SharedGroup {
   auto operator<=>(const SharedGroup&) const = default;
 };
 
-// The groups that this rank shares with others.
+// The groups that this rank shares with others. They are on the cells that touch other ranks.
 struct SharedGroups {
   std::vector<SharedGroup> from_others; // those that this rank uses, on its ghost cells
   std::vector<SharedGroup> to_others;   // those of its own cells that others use
 };
 
 template <class Cell, int Dimension>
-[[nodiscard]] SharedGroups find_shared_groups(const CartesianMesh<Dimension>& mesh) {
+[[nodiscard]] SharedGroups find_shared_groups(const CartesianMesh<Dimension>& mesh,
+                                              std::span<const core::LocalIndex> border_cells) {
   SharedGroups shared;
   const core::LocalIndex owned = mesh.owned_cells().end;
-  // TODO(benchmarks): this goes through all cells, but only those next to other ranks matter.
-  for (core::LocalIndex cell = 0; cell < owned; ++cell) {
+  for (const core::LocalIndex cell : border_cells) {
     for (const auto& group : Cell::groups) {
       PerDirection<int, Dimension> back = group.offset;
       for (int& offset : back) offset = -offset;
@@ -291,7 +291,10 @@ public:
   explicit FunctionSpace(const CartesianMesh<Dimension>& mesh)
       : cell_count_(mesh.owned_cells().end) {
     if (cell_count_ > most_unknowns / Cell::numbered_by_cell) fail_too_many();
-    const auto shared = detail::find_shared_groups<Cell>(mesh);
+    order_cells(mesh);
+    const auto border_cells =
+        std::span<const core::LocalIndex>(cells_).subspan(static_cast<std::size_t>(interior_cells_));
+    const auto shared = detail::find_shared_groups<Cell>(mesh, border_cells);
     const std::vector<core::LocalIndex> first_ghosts = number_ghosts(shared.from_others);
     list_neighbors(mesh, shared);
 
@@ -336,20 +339,33 @@ public:
   /// Where the values of each cell are, for `ansatz::core::gather_from` and
   /// `ansatz::core::scatter_into`.
   ///
-  /// @return The map. It is valid as long as this space.
-  [[nodiscard]] IndexMap index_map() const noexcept { return IndexMap(first_); }
+  /// @return The map. It is valid as long as this space, and until another one is assigned to it.
+  [[nodiscard]] IndexMap index_map() const& noexcept { return IndexMap(first_); }
+
+  /// Not possible for a space that ends at once, as the map refers to it.
+  void index_map() const&& = delete;
 
   /// Cells to compute at once, for `ansatz::core::run_pass`.
   ///
-  /// A pass that uses several spaces on the same mesh can take the batches of any of them.
+  /// The cells that touch no cell of another rank come first, so a pass can compute them while ghost
+  /// values are on their way. This depends only on the mesh: all its spaces have the same cells in
+  /// the same order, and a pass that uses several of them can take the batches of any. On one rank,
+  /// the cells are in the order of their numbers.
   ///
   /// @tparam Lanes Number of cells in a batch, a power of two.
-  /// @return All cells of this rank, as an `ansatz::core::CellBatchList`. Its type can change, so
-  ///   store it with `auto`.
+  /// @return All cells of this rank, as an `ansatz::core::InteriorFirstBatchList`. It is valid as
+  ///   long as this space, and until another one is assigned to it. Its type can change, so store it
+  ///   with `auto`.
   template <int Lanes>
-  [[nodiscard]] core::CellBatchList auto batches() const {
-    return core::CellBatches<Lanes>({.begin = 0, .end = cell_count_});
+  [[nodiscard]] core::InteriorFirstBatchList auto batches() const& {
+    return core::ListedCellBatches<Lanes>(cells_, interior_cells_);
   }
+
+  /// Not possible for a space that ends at once, as the batches refer to it.
+  ///
+  /// @tparam Lanes Number of cells in a batch.
+  template <int Lanes>
+  void batches() const&& = delete;
 
 private:
   /// How many unknowns a rank can have.
@@ -361,6 +377,32 @@ private:
   /// @throws FatalError always.
   [[noreturn]] static void fail_too_many() {
     core::fatal("a rank has more values of a field than a LocalIndex can count");
+  }
+
+  /// Lists the cells, first those that touch no other rank.
+  ///
+  /// Whether a cell reads ghosts of this space does not matter, as other fields can have more of
+  /// them.
+  ///
+  /// @param mesh The cells.
+  // TODO(benchmarks): only cells with another rank on an upper side use ghosts, as a shared node
+  // belongs to the cell at its lower side. If just these came last, more cells would not have to
+  // wait: 67% instead of 42% of a block of 8^3 cells, 91% instead of 82% of 32^3. The present rule
+  // also holds for passes that read values of neighboring cells on all sides, such as fluxes.
+  void order_cells(const CartesianMesh<Dimension>& mesh) {
+    std::vector<bool> is_at_border(static_cast<std::size_t>(cell_count_));
+    for (const NeighborRank& other : mesh.neighbor_ranks()) {
+      for (const core::LocalIndex cell : other.send) {
+        is_at_border[static_cast<std::size_t>(cell)] = true;
+      }
+    }
+    cells_.reserve(is_at_border.size());
+    for (const bool border : {false, true}) {
+      for (core::LocalIndex cell = 0; cell < cell_count_; ++cell) {
+        if (is_at_border[static_cast<std::size_t>(cell)] == border) cells_.push_back(cell);
+      }
+      if (!border) interior_cells_ = static_cast<core::LocalIndex>(cells_.size());
+    }
   }
 
   /// Numbers the unknowns of other ranks that this rank uses.
@@ -408,6 +450,8 @@ private:
 
   core::LocalIndex cell_count_ = 0;            ///< Number of cells.
   core::LocalIndex ghost_count_ = 0;           ///< Number of unknowns of other ranks.
+  core::LocalIndex interior_cells_ = 0;        ///< How many of `cells_` touch no other rank.
+  std::vector<core::LocalIndex> cells_;        ///< All cells, in the order of the batches.
   std::vector<core::GhostNeighbor> neighbors_; ///< What to exchange with other ranks.
   std::vector<core::LocalIndex> first_;        ///< The table of the index map.
 };
