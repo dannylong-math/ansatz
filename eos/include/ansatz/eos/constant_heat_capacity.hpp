@@ -7,11 +7,11 @@
 #include <ansatz/core/math.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/eos/gas_constant.hpp>
+#include <ansatz/eos/mixing.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 
 #include <array>
 #include <cmath>
-#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <string>
@@ -100,23 +100,16 @@ public:
     Real energy = 0;
     Real heat_capacity = 0;
     Real entropy = 0;
-    Real mixing = 0;
     for (std::size_t i = 0; i < N; ++i) {
       energy += rho[i] * Real(energies_[i]);
       heat_capacity += rho[i] * Real(heat_capacities_[i]);
       entropy += rho[i] * Real(entropies_[i]);
-      mixing += rho[i] * core::log(core::max(rho[i], Real(smallest<Real>)));
     }
-    return energy +
-           T * (heat_capacity * (1 - core::log(T)) - entropy + Real(gas_constant) * mixing);
+    return energy + T * (heat_capacity * (1 - core::log(T)) - entropy +
+                         Real(gas_constant) * detail::mixing(rho));
   }
 
 private:
-  // The square is not 0, as second derivatives of the logarithm divide by it.
-  template <core::Number Real>
-  static constexpr double smallest =
-      std::same_as<decltype(core::reduce(Real(0))), float> ? 1e-18 : 1e-30;
-
   static void check(std::size_t i, const ConstantHeatCapacitySpecies& s) {
     const auto require = [i](bool condition, const char* message) {
       if (!condition) core::fatal("species " + std::to_string(i) + ": " + message);
