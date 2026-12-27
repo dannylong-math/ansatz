@@ -95,7 +95,7 @@ public:
       }
       const auto at_points = evaluator.evaluate(ansatz::tensor::eval::value, u);
       for (std::size_t q = 0; q < evaluator.point_count; ++q) {
-        const State<D> want = exact(position<sbp::Gauss, Order + 3>(cell, q));
+        const State<D> want = exact(position(cell, q));
         for (std::size_t c = 0; c < components; ++c) {
           const double difference = at_points.value(q)[c] - want[c];
           sum[c] += evaluator.weight(q) * difference * difference;
@@ -121,13 +121,11 @@ public:
     return sum;
   }
 
-  // Calls function(node, position), more than once for nodes that several cells share.
+  // Calls function(node, position) for each node.
   void for_each_node(const auto& function) const {
-    for (core::LocalIndex cell = 0; cell < cells_->owned_cells().end; ++cell) {
-      for (int i = 0; i < cell_nodes; ++i) {
-        function(static_cast<std::size_t>(space_.index_map()(cell, i)) / components,
-                 position<sbp::Lobatto, Order + 1>(cell, static_cast<std::size_t>(i)));
-      }
+    const auto coordinates = space_.node_coordinates(*cells_, Line::nodes());
+    for (core::LocalIndex node = 0; node < space_.shape().owned; ++node) {
+      function(static_cast<std::size_t>(node), coordinates(node));
     }
   }
 
@@ -141,10 +139,10 @@ private:
   using Line = sbp::PolynomialOperator<sbp::Lobatto, Order + 1>;
   static constexpr int cell_nodes = Space::IndexMap::size / (D + 2);
 
-  // Where a point of a cell is, for points at the products of those of a rule.
-  template <class Rule, std::size_t N>
+  // Where a quadrature point of the error is.
   [[nodiscard]] Point<D> position(core::LocalIndex cell, std::size_t point) const {
-    constexpr auto on_line = Rule::template quadrature<N>().nodes;
+    constexpr std::size_t N = Order + 3;
+    constexpr auto on_line = sbp::Gauss::quadrature<N>().nodes;
     Point<D> x = cells_->lower_corner(cell);
     for (std::size_t d = 0; d < x.size(); ++d) {
       x[d] += on_line[point % N] * cells_->cell_size()[d];
