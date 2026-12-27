@@ -62,6 +62,9 @@ concept LinearOperator = requires(A& a, const In& x, Out& y) {
 /// - `basis.local_multi_dot(x, products)` computes what this rank adds to the dot products of `x`
 ///   with the first vectors, one for each number in `products`, which is a `std::span<double>`.
 /// - `y.add_scaled_basis(coefficients, basis)` adds a multiple of each of the first vectors.
+/// - `y.set_random(seed)` sets each entry to a random number between -1 and 1, for methods that need
+///   a vector with nothing special about it. The seed is a `std::uint64_t`. The same seed gives the
+///   same numbers in every run on the same ranks.
 ///
 /// `Vector` is such a type, with its `Basis`.
 ///
@@ -79,6 +82,7 @@ concept KrylovVector =
       y.copy(std::as_const(basis)[0]);
       std::as_const(basis).local_multi_dot(x, products);
       y.add_scaled_basis(coefficients, std::as_const(basis));
+      y.set_random(std::uint64_t{1});
     };
 
 /// Why a linear system was not solved to its tolerance.

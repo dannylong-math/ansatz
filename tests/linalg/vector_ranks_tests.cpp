@@ -145,6 +145,24 @@ const suite<"vector on several ranks"> vector_ranks_suite = [] {
     expect(that % norm == std::sqrt(34.25));
   };
 
+  tag("fn:ansatz::linalg::Vector::set_random") / "gives each rank other numbers, without a message"_test = [] {
+    const core::Context<Serial, Recording> context{Serial(), Recording()};
+    core::MemoryRegistry<Serial, Recording> registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 2}));
+    auto x = layout.create_vector<double>(Lifetime::persistent);
+    registry.allocate();
+    x.set_random(7);
+    // Computed in Python from the definition of SplitMix64.
+    constexpr std::array first{-0.78121095086365, 0.8183589972094503};
+    constexpr std::array second{0.3359640658994105, 0.10477006678395373};
+    const int rank = context.communication().rank();
+    for (std::size_t i = 0; i < 2; ++i) {
+      expect((x.values()[i] == first.at(i)) == (rank == 0)) << "i=" << i;
+      expect((x.values()[i] == second.at(i)) == (rank == 1)) << "i=" << i;
+    }
+    expect(context.communication().log->reductions.empty());
+  };
+
   // The parts of the ranks nearly cancel: 1e16 + 1 - 1e16 is 0 or 1, depending on which two are
   // added first. It takes the three ranks with values of a run on 4 ranks to see this. With fewer,
   // the test cannot fail because of the order.

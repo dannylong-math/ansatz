@@ -20,6 +20,7 @@
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -114,6 +115,11 @@ struct DistributedFunctions : NamedFunctions<double> {
   void set_error_weights(const DistributedFunctions& x, double relative, double absolute) {
     for (std::size_t i = 0; i < 4; ++i) {
       numbers[i] = 1 / (relative * std::abs(x.numbers[i]) + absolute);
+    }
+  }
+  void set_random(std::uint64_t seed) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      numbers[i] = std::sin(static_cast<double>((7 * seed + i + 1) * (i + 2)));
     }
   }
   [[nodiscard]] double max_norm() const {

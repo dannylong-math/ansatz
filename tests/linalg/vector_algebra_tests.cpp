@@ -165,6 +165,37 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     expect(that % values(v.x) == std::vector<T>{0.5, 0.25, 2, 2});
   } | std::tuple<float, double>{};
 
+  tag("fn:ansatz::linalg::Vector::set_random") / "gives known numbers for a seed"_test = []<class T>() {
+    Vectors<T> v({.owned = 3, .ghost = 1});
+    v.y.values()[3] = 1000;
+    v.y.set_random(7);
+    // Computed in Python from the definition of SplitMix64.
+    constexpr std::array expected{-0.78121095086365, 0.8183589972094503, -0.006525638752262308};
+    for (std::size_t i = 0; i < 3; ++i) {
+      expect(that % v.y.values()[i] == static_cast<T>(expected[i])) << "i=" << i;
+    }
+    expect(that % v.y.values()[3] == T(1000)) << "ghost values are not changed";
+  } | std::tuple<float, double>{};
+
+  tag("fn:ansatz::linalg::Vector::set_random") / "numbers are spread evenly between -1 and 1"_test = [] {
+    constexpr int n = 100'000;
+    Vectors<double> v({.owned = n});
+    v.x.set_random(0);
+    v.y.set_random(1);
+    std::array<int, 10> counts{};
+    for (const double value : v.x.values()) {
+      expect(value >= -1 and value < 1) << value << fatal;
+      ++counts.at(static_cast<std::size_t>(5 * (value + 1)));
+    }
+    // About five standard deviations of what independent numbers give.
+    for (const int count : counts) { expect(approx(count, n / 10, 500)); }
+    const double deviation = 5 * std::sqrt(n) / 3;
+    expect(approx(v.x.dot(v.y), 0.0, deviation)) << "another seed gives other numbers";
+    std::ranges::copy(v.x.values().subspan(1), v.y.values().begin());
+    v.y.values().back() = 0;
+    expect(approx(v.x.dot(v.y), 0.0, deviation)) << "neighbors have nothing in common";
+  };
+
   tag("fn:ansatz::linalg::Vector::dot") /
       "small numbers next to large ones count in float"_test = [] {
     Vectors<float> v({.owned = 3});

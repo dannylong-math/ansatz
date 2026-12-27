@@ -13,6 +13,7 @@
 #include <ansatz/core/vector_operators.hpp>
 #include <ansatz/linalg/block_kernels.hpp>
 #include <ansatz/linalg/ghosts.hpp>
+#include <ansatz/linalg/random.hpp>
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -542,6 +544,22 @@ public:
     for_each_owned([y, x = x.owned_values().data(), r = static_cast<T>(relative),
                     a = static_cast<T>(absolute)](core::LocalIndex i) {
       y[i] = 1 / (r * std::abs(x[i]) + a);
+    });
+  }
+
+  /// Sets each value to a random number between -1 and 1. All of them are equally likely.
+  ///
+  /// The numbers depend only on the seed, the number of the rank, and the place of the value on this
+  /// rank. So a run on as many ranks, with the same entries on each, gets the same numbers every
+  /// time, also with another compiler or another way to share memory. If the entries are divided in
+  /// another way, they get other numbers. No message is sent.
+  ///
+  /// @param seed Where the numbers start. Vectors with different seeds have nothing in common.
+  void set_random(std::uint64_t seed) {
+    T* const y = owned_values().data();
+    const auto rank = static_cast<std::uint64_t>(layout_.context().communication().rank());
+    for_each_owned([y, seed = detail::random_seed(seed, rank)](core::LocalIndex i) {
+      y[i] = static_cast<T>(detail::random_number(seed, static_cast<std::uint64_t>(i)));
     });
   }
 

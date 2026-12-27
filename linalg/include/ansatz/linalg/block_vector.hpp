@@ -20,6 +20,7 @@
 #include <ansatz/core/vector_operators.hpp>
 #include <ansatz/linalg/block_kernels.hpp>
 #include <ansatz/linalg/operator_parts.hpp>
+#include <ansatz/linalg/random.hpp>
 #include <ansatz/linalg/vector.hpp>
 
 #include <algorithm>
@@ -27,6 +28,7 @@
 #include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <span>
@@ -417,6 +419,16 @@ public:
   /// @param absolute Acceptable error in addition to that, in the unit of the entries.
   void set_error_weights(const BlockVector& x, double relative, double absolute) {
     for_each_block([=](V& y, const V& x_k) { y.set_error_weights(x_k, relative, absolute); }, x);
+  }
+
+  /// Sets each value to a random number between -1 and 1, as `Vector::set_random` does.
+  ///
+  /// @param seed Where the numbers start. Each block makes another seed from it.
+  void set_random(std::uint64_t seed) {
+    check_not_moved();
+    for (std::size_t k = 0; k < blocks_.size(); ++k) {
+      blocks_[k].set_random(detail::random_seed(seed, k));
+    }
   }
 
   /// Adds a multiple of each of the first vectors of a basis: \f$y = y + \sum_j c_j v_j\f$.
