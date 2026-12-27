@@ -113,15 +113,17 @@ class RingCells {
   }
 
   // Sets each value of `out` to the one before it in `first` plus 100 times the one behind it in
-  // `second`.
+  // `second`. Calls `when_reading` at each batch.
   template <class First, class Second, class Out>
   ansatz::core::Result<void, ansatz::core::EvaluationError> combine_two(
-      const First& first, const Second& second, Out& out) const {
+      const First& first, const Second& second, Out& out,
+      const std::function<void()>& when_reading = [] {}) const {
     out.zero();
     const Ends ends{ends_.data()};
     return ansatz::core::run_pass(
         first.layout().context(), batches(),
-        [](const auto& /*batch*/, const auto& reads, auto& local) {
+        [call = &when_reading](const auto& /*batch*/, const auto& reads, auto& local) {
+          (*call)();
           const auto& [before, behind] = reads;
           local[0] = before[0] + 100.0 * behind[1];
           return ansatz::core::EvaluationError::none;
