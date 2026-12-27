@@ -2,6 +2,7 @@
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/linalg/conjugate_gradient.hpp>
 #include <ansatz/linalg/gmres.hpp>
 #include <ansatz/linalg/linear_solver.hpp>
 #include <ansatz/linalg/vector.hpp>
@@ -85,6 +86,7 @@ using Status = core::Result<void, DirectSolveError>;
 template <class S>
 constexpr bool is_linear_solver = nonlin::LinearSolver<S, Operator, Operator, Vector>;
 static_assert(is_linear_solver<linalg::Gmres<Vector>>);
+static_assert(is_linear_solver<linalg::ConjugateGradient<Vector>>);
 static_assert(is_linear_solver<Direct<Status, linalg::LinearSolveStatistics>>);
 static_assert(not is_linear_solver<Direct<core::Result<int, DirectSolveError>, linalg::LinearSolveStatistics>>);
 static_assert(not is_linear_solver<Direct<bool, linalg::LinearSolveStatistics>>);

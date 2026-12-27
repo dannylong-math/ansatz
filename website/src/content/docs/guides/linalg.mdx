@@ -127,6 +127,26 @@ The solver takes its memory from the registry, like any other object with vector
 - On many ranks, `Orthogonalization::delayed` sends one message in each iteration instead of two.
 - `solver.add_monitor(f, core::EverySteps(10))` calls `f` with the statistics in every tenth iteration.
 
+### Symmetric matrices
+
+The heat conduction above has a symmetric positive definite matrix, as the influence of two cells on
+each other is the same. `ansatz::linalg::ConjugateGradient` needs only five vectors for such a system,
+however many iterations it takes. It is used in the same way:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="conjugate-gradient" />
+
+- If the matrix is not positive definite, the solve ends with the error `breakdown`. If it is only not
+  symmetric, the solver cannot tell, and usually makes no progress. It never reports a wrong solution
+  as a success, as it computes the residual at the end.
+- A preconditioner has to be symmetric and positive definite as well. It may change from one iteration
+  to the next, like an `ansatz::linalg::InnerSolve`. If it never does, `.flexible = false` in
+  `ansatz::linalg::ConjugateGradientSettings` saves a dot product.
+- The residual can grow for a while before it falls. After a few iterations it may still be larger than
+  at the start, and then `x` stays the initial guess. So give an inner solve a tolerance rather than a
+  small number of iterations.
+- On many ranks, `.single_message = true` sends one message in each iteration instead of two. For a
+  condition number above about 1e6, it needs noticeably more iterations.
+
 ## Operators made of others
 
 In an implicit time step, the matrix is often a sum. Here, one part is the heat that the cells store,
