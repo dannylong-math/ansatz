@@ -5,7 +5,26 @@ description: Types that every other namespace builds on.
 
 import { CppSnippet } from "varde/components";
 
-`ansatz::core` holds what every other namespace builds on.
+`ansatz::core` holds what every other namespace builds on: loops, memory, errors, derivatives, and what
+connects the processes of a run. This guide goes through it in the order in which a program needs it. For
+large vectors and solvers, go on with [`linalg`](/ansatz/guides/linalg/).
+
+## Where a program computes
+
+A `ansatz::core::Context` says where a program computes. Create one at the start of `main`, and
+pass it on by reference. The simplest one runs ordinary loops in a single process:
+
+<CppSnippet file="guides/core_tests.cpp" tag="context" />
+
+It has two parts, which you can choose:
+
+| Part | Choices |
+| --- | --- |
+| The *backend* runs loops | `ansatz::core::backend::Serial`, the default, or `ansatz::core::backend::Alpaka` |
+| The *communication* connects processes | `ansatz::core::comm::Single`, the default for a single one, or `ansatz::core::comm::Mpi` |
+
+Both are types, so the compiler knows them. Code that takes the type of the context as a template
+parameter works with all choices.
 
 ## Two kinds of index
 
@@ -21,9 +40,6 @@ Both types are signed, so differences can be negative. Their sizes are
 
 ## Loops
 
-A `ansatz::core::Context` says where a program computes. Create one at the start of `main`, and
-pass it on by reference. By default it runs ordinary loops in a single process.
-
 `ansatz::core::for_each` runs a function for each index of a range. The function returns an error
 code, and the loop turns the codes into one `ansatz::core::Result`:
 
@@ -32,8 +48,85 @@ code, and the loop turns the codes into one `ansatz::core::Result`:
 If several indices fail, the result names the smallest, for example `invalid_state at index 2`. It
 is the same in every run.
 
-An error that nobody can recover from is thrown with `ansatz::core::fatal`. Once a context exists,
-an exception that nobody catches is printed and ends the run.
+A loop that cannot fail can go to the backend directly:
+
+<CppSnippet file="guides/core_loop.hpp" tag="own-loop" />
+
+- A backend may return before the loop has finished. Call `wait()` before you use the results outside of
+  loops, also those from `values()` of an array or a vector. Functions of vectors, passes over cells and
+  residuals take care of that themselves. `Serial` never returns early, so a missing `wait()` shows up
+  only on another backend.
+- Capture pointers and numbers by value, as here, and not a `std::vector` or a reference.
+- The indices can run in any order, so no index may use what another one writes. For sums and maxima, use
+  `reduce` of the backend.
+
+The same function runs on another backend:
+
+<CppSnippet file="guides/core_alpaka_tests.cpp" tag="alpaka" />
+
+`Alpaka` runs loops through the library [alpaka](https://github.com/alpaka-group/alpaka). So far it uses one
+thread of the CPU and gives the same results as `Serial`, bit by bit, so it brings no speed yet. It is a
+[setting of the build](https://github.com/dannylong-math/ansatz#settings), and programs that use it link to
+the CMake target <code>ansatz::core_alpaka</code>.
+
+## Results and errors
+
+There are two kinds of errors. One that the caller may know a way out of is returned, as a
+`ansatz::core::Result`. A solver can then try a smaller time step, for example:
+
+<CppSnippet file="guides/core_tests.cpp" tag="result" />
+
+- Test each result before you use its `value()`. Builds with assertions end the program if a result is
+  never tested, even if it was a success. To drop one on purpose, call `ignore()`.
+- `and_then`, `transform` and `or_else` do the same as the `if` above in one expression.
+- A function with nothing to return gives a `Result<void, ...>`, and ends with `return ansatz::core::ok();`.
+
+An error that nobody can recover from, such as a wrong setting, is thrown with `ansatz::core::fatal`. Once a
+context exists, an exception that nobody catches is printed and ends the run.
+
+## Memory
+
+Everything as large as a field gets its memory from one `ansatz::core::MemoryRegistry`, all at once:
+
+<CppSnippet file="guides/core_tests.cpp" tag="memory" />
+
+- A `ansatz::core::Layout` says how many entries a rank holds. All its arrays have this size.
+- `persistent` arrays carry information, such as the solution. `scratch` arrays only matter for a while.
+- `values()` of an array is a `std::span` of its numbers. It can be used after `allocate()`.
+
+When the mesh changes, `resize` changes all arrays of a layout together. A function says how the old values
+of a persistent array become the new ones. This one keeps them, and the new nodes start at 0:
+
+<CppSnippet file="guides/core_tests.cpp" tag="resize" />
+
+Take `values()` anew afterwards. The [guide of `linalg`](/ansatz/guides/linalg/#all-memory-from-one-place) shows the
+report of the registry, and how a solver gets its memory from it.
+
+## Several numbers at once
+
+A processor can calculate with several numbers in one step. `ansatz::core::Simd` holds such a group, and each number
+has its own *lane*. Write a formula for one point, with the number type as a template parameter, and it works for
+`double`, `float` and `Simd`:
+
+<CppSnippet file="guides/core_tests.cpp" tag="simd" />
+
+The lanes can differ, so `if (T > 100)` does not compile for `Simd`:
+
+- `ansatz::core::select` chooses a value in each lane. Both values are computed.
+- `ansatz::core::any_of` and `ansatz::core::all_of` ask about all lanes, for example to report an error.
+- `ansatz::core::if_any` skips expensive work that no lane needs.
+- Take functions such as `exp` and `sqrt` from `ansatz/core/math.hpp`, not from `std`.
+
+## Vectors
+
+`ansatz::core::Vector` is the concept of a type with the algebra of vectors. An algorithm written for it works for
+the two numbers of a small vector in a kernel, and for a vector that is spread over many ranks:
+
+<CppSnippet file="guides/core_tests.cpp" tag="vector" />
+
+A sum such as `y = 2 * x - z` is computed in one loop when it is assigned, without a vector on the way.
+[`linalg`](/ansatz/guides/linalg/#algebra) has vectors of both kinds. A type of your own gets the operators from
+`ansatz::core::VectorOperators`.
 
 ## Passes over cells
 
@@ -70,10 +163,28 @@ Do not catch such an error while the context exists: the other ranks may be wait
 and destroying the context waits for them, so the run would hang. A handler that has to be there
 ends the run itself, with `ansatz::core::comm::Mpi::end_run`.
 
+If a function that returns a `Result` fails on one rank, the others do not know. Do not return early there, as the others
+would wait forever. `ansatz::core::agree_on_failure` gives all ranks the same error, see
+[passes on several ranks](/ansatz/guides/linalg/#passes-over-cells).
+
 See `ansatz::core::Communication` for the exchange of messages between ranks.
 
 MPI is a [setting of the build](https://github.com/dannylong-math/ansatz#settings), and this is
 the only header that needs it.
+
+### Ways to share memory
+
+Ranks on the same computer do not have to send messages to each other. A layout chooses how they exchange
+values, with `.sharing` in `ansatz::core::LayoutOptions`:
+
+| `ansatz::core::Sharing` | How a rank gets a value of another one |
+| --- | --- |
+| `messages` | In a message, as between computers. This is the default |
+| `shared_copy` | It copies the value from memory that both can read |
+| `in_place` | Passes over cells read it where it is, without a copy |
+
+The results are the same, bit by bit, on every backend. What to look out for is in the
+[guide of `linalg`](/ansatz/guides/linalg/#ranks-on-the-same-computer).
 
 ## Derivatives
 
@@ -138,3 +249,6 @@ their steps exactly at the times that these ask for.
 
 `ansatz::core::AnyOf` and `ansatz::core::AllOf` combine schedules. For other rules, write a class
 with a function `is_due`, see `ansatz::core::Schedule`.
+
+Solvers have a function `add_monitor`, which takes a function of yours and a schedule. In a class of your own, a member
+`ansatz::core::Monitors` does this.
