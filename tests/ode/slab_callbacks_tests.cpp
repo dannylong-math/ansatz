@@ -186,6 +186,66 @@ static_assert(ode::SlabJacobianVectorProductSetup<PrepareSlab, Vector>);
 static_assert(ode::SlabJacobianVectorProductSetup<PrepareSlab, Vector, double, 2>);
 static_assert(not ode::SlabJacobianVectorProductSetup<Prepare, Vector>);
 
+// A state at which the residual was computed, with its time derivative.
+struct Evaluation {
+  double time;
+  std::array<double, 2> u;
+  std::array<double, 2> u_dot;
+  bool operator==(const Evaluation&) const = default;
+};
+Evaluation evaluation_of(double t, const Vector& u, const Vector& u_dot) {
+  return {.time = t,
+          .u = {u.owned_values()[0], u.owned_values()[1]},
+          .u_dot = {u_dot.owned_values()[0], u_dot.owned_values()[1]}};
+}
+
+// The mass depends on the state, and so the Jacobian on u_dot: (2 + x y) x' = -x and y' = -y.
+struct Mass {
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot, Vector& out) const {
+    evaluations->push_back(evaluation_of(t, u, u_dot));
+    const auto [time, x, d] = evaluations->back();
+    out.owned_values()[0] += (2 + x[0] * x[1]) * d[0] + x[0];
+    out.owned_values()[1] += d[1] + x[1];
+    return core::ok();
+  }
+  std::vector<Evaluation>* evaluations;
+};
+// The setup and the products expect the arguments of a residual, for one node or for all.
+struct MassSetup {
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot) const {
+    ++calls->node;
+    expect(std::ranges::contains(*evaluations, evaluation_of(t, u, u_dot))) << "t=" << t;
+    return core::ok();
+  }
+  std::vector<Evaluation>* evaluations;
+  Calls* calls;
+};
+struct MassJvp {
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot, const Vector& v,
+                                   const Vector& v_dot, Vector& out) const {
+    ++calls->node;
+    const Evaluation here = evaluation_of(t, u, u_dot);
+    expect(std::ranges::contains(*evaluations, here)) << "t=" << t;
+    const auto [time, dv, dv_dot] = evaluation_of(t, v, v_dot);
+    const auto [x, y] = here.u;
+    out.owned_values()[0] += (2 + x * y) * dv_dot[0] + (y * dv[0] + x * dv[1]) * here.u_dot[0] + dv[0];
+    out.owned_values()[1] += dv_dot[1] + dv[1];
+    return core::ok();
+  }
+  std::vector<Evaluation>* evaluations;
+  Calls* calls;
+};
+// Adds a form for all nodes, which calls that for one.
+template <class F>
+struct ForAllNodes : F {
+  using F::operator();
+  ode::EvaluationResult operator()(Times t, auto... vectors) const {
+    ++this->calls->slab;
+    for (std::size_t k = 0; k < t.size(); ++k) { F::operator()(t[k], vectors[k]...).ignore(); }
+    return core::ok();
+  }
+};
+
 struct Result {
   std::array<double, 2> end;
   ode::StepStatistics statistics;
@@ -273,6 +333,26 @@ const suite<"functions for all nodes of a slab"> slab_callbacks_suite = [] {
     check(Prepare{}, PreparedSlabJvp{}, false);
     check(PrepareSlab{}, PreparedJvp{}, false);
     check(Prepare{}, PreparedJvp{}, false);
+  } | std::vector{2, 3};
+
+  tag("fn:ansatz::ode::TimeStepper::add_jvp") / tag("fn:ansatz::ode::TimeStepper::add_jvp_setup") /
+      "the Jacobian is that at the time derivative of each node"_test = [](int nodes) {
+    std::vector<Evaluation> evaluations;
+    Calls calls;
+    const Mass mass{&evaluations};
+    const MassSetup setup{.evaluations = &evaluations, .calls = &calls};
+    const MassJvp product{.evaluations = &evaluations, .calls = &calls};
+    const Result a = run(radau_slab, nodes, [&](auto& stepper) {
+      stepper.add_implicit_residual(mass).add_jvp_setup(setup).add_jvp(product);
+    });
+    expect(that % calls.slab == 0);
+    expect(that % a.statistics.nonlinear_iterations <= 5 * a.statistics.step) << "converges fast";
+    evaluations.clear();
+    const Result b = run(radau_slab, nodes, [&](auto& stepper) {
+      stepper.add_implicit_residual(mass).add_jvp_setup(ForAllNodes{setup}).add_jvp(ForAllNodes{product});
+    });
+    expect(that % calls.slab > 4);
+    expect_same(a, b);
   } | std::vector{2, 3};
 
   tag("fn:ansatz::ode::SlabImplicitResidual") / "a form for three nodes is used for three"_test = [] {
