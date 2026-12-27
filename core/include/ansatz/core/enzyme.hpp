@@ -28,14 +28,21 @@
 extern int enzyme_const; // held constant: one argument
 extern int enzyme_dup;   // differentiated: the argument, and a pointer to its derivative
 
+// Without an argument: lets Enzyme decide while the program runs, where it has to, whether data is
+// constant. A function can choose between a pointer to a captured vector and one to a vector that
+// it has calculated, or keep both in one array. Enzyme otherwise takes the captured vector for its
+// own derivative, so that `gradient` changes the captured numbers. Forward mode has the same
+// problem, but this would make it fail wherever Enzyme does not know the type of a copied `Simd`.
+extern int enzyme_runtime_activity;
+
 namespace ansatz::core::detail {
 
 // Pointers to void, because these have no definition: the type of a lambda, which is local to
 // its file, may not appear in their signatures.
 void __enzyme_fwddiff(void* call, int, const void* f, int, const void* x, const void* dx, int,
                       void* y, void* dy);
-void __enzyme_autodiff(void* call, int, const void* f, int, const void* x, void* x_bar, int,
-                       void* y, void* y_bar);
+void __enzyme_autodiff(void* call, int, int, const void* f, int, const void* x, void* x_bar,
+                       int, void* y, void* y_bar);
 
 // Tell Enzyme that `size` bytes hold numbers of this type, where it cannot see that by itself. It
 // recognizes them by the beginning of the name and removes the calls. They have a body, for
@@ -111,8 +118,8 @@ void differentiate_forward(const F& f, const X& x, const X& dx, Y& y, Y& dy) {
 // Reverse mode: y = f(x), and f'(x)^T y_bar is added to x_bar. Overwrites y_bar.
 template <class F, class X, class Y>
 void differentiate_reverse(const F& f, const X& x, X& x_bar, Y& y, Y& y_bar) {
-  __enzyme_autodiff(reinterpret_cast<void*>(&call<F, X, Y>), enzyme_const, &f, enzyme_dup, &x,
-                    &x_bar, enzyme_dup, &y, &y_bar);
+  __enzyme_autodiff(reinterpret_cast<void*>(&call<F, X, Y>), enzyme_runtime_activity, enzyme_const,
+                    &f, enzyme_dup, &x, &x_bar, enzyme_dup, &y, &y_bar);
 }
 
 } // namespace ansatz::core::detail

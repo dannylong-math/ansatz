@@ -380,6 +380,8 @@ ansatz_test(linalg/block_ranks_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::nonlin)
 ansatz_test(linalg/block_solvers_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin)
 ansatz_test(linalg/block_vector_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/captured_vectors_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
+ansatz_test(linalg/captured_vectors_tests.cpp DERIVATIVES FLAGS -O1 LIBRARIES ansatz::linalg)
 ansatz_test(linalg/composed_operators_ranks_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/composed_operators_ranks_tests.cpp NDEBUG RANKS 2 4
