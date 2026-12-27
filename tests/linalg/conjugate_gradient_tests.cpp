@@ -4,6 +4,7 @@
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/conjugate_gradient.hpp>
+#include <ansatz/linalg/inner_solve.hpp>
 #include <ansatz/linalg/vector.hpp>
 
 #include "../allocation_counter.hpp"
@@ -23,6 +24,7 @@ namespace core = ansatz::core;
 namespace linalg = ansatz::linalg;
 using linalg::ConjugateGradient;
 using linalg::LinearSolveError;
+using Vector = linalg::Vector<double>;
 
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
 
@@ -383,6 +385,159 @@ const suite<"conjugate gradient"> conjugate_gradient_suite = [] {
     expect(that % system.solution() == std::vector<double>(100));
   };
 
+  tag("fn:ansatz::linalg::ConjugateGradient::solve") / "a preconditioner brings eigenvalues together"_test =
+      [](bool flexible) {
+    System system(6);
+    ConjugateGradient solver({.flexible = flexible}, system.layout);
+    system.connect(solver);
+    system.set(system.b, {1, 2, 3, 4, 5, 6});
+    Matrix a = diagonal({1, 10, 100, 1000, 3, 30});
+    Matrix p = diagonal({1, 0.1, 0.01, 0.001, 1, 0.1});  // leaves the eigenvalues 1 and 3
+    constexpr double tolerance = 1e-12;
+    expect(bool(solver.solve(a, p, system.b, system.x, tolerance))) << fatal;
+    const auto& statistics = solver.last_statistics();
+    expect(that % statistics.step == 2);
+    expect(that % a.residual(system.b, system.x) <= tolerance);
+    expect(approx(system.x.values()[3], 0.004, tolerance));
+    expect(approx(statistics.initial_residual_norm, std::sqrt(91.0), tolerance)) << "that of the system";
+    expect(that % statistics.preconditioner_applications == p.applications);
+    expect(that % p.applications == 3) << "one more than there are steps";
+    expect(that % a.applications == 4);
+  } | std::vector{false, true};
+
+  tag("fn:ansatz::linalg::ConjugateGradientSettings::flexible") / "allows a preconditioner that changes"_test = [] {
+    // Good for one half of the unknowns, then for the other.
+    struct Alternating {
+      Matrix matrix;
+      Evaluation apply(const Vector& x, Vector& y) {
+        const int turn = matrix.applications++ % 2;
+        for (std::size_t i = 0; i < x.values().size(); ++i) {
+          const bool is_good = static_cast<int>(i) % 2 == turn;
+          y.values()[i] = x.values()[i] * (is_good ? matrix.rows[i][i] : 0.1);
+        }
+        return core::ok();
+      }
+    };
+    std::vector<double> eigenvalues(20);
+    std::vector<double> inverses(20);
+    for (std::size_t i = 0; i < 20; ++i) {
+      eigenvalues[i] = 1 + static_cast<double>(i);
+      inverses[i] = 1 / eigenvalues[i];
+    }
+    System system(20);
+    Matrix a = diagonal(eigenvalues);
+    std::ranges::fill(system.b.values(), 1.0);
+    constexpr double tolerance = 1e-9;
+    std::vector<int> steps;
+    for (const bool flexible : {true, false}) {
+      ConjugateGradient solver({.max_iterations = 200, .flexible = flexible}, system.layout);
+      system.connect(solver);
+      system.x.zero();
+      Alternating p{diagonal(inverses)};
+      const auto result = solver.solve(a, p, system.b, system.x, tolerance);
+      expect(result or not flexible);
+      expect(approx(solver.last_statistics().residual_norm, a.residual(system.b, system.x), 1e-12));
+      steps.push_back(solver.last_statistics().step);
+    }
+    expect(that % steps[0] < 60);
+    expect(that % (2 * steps[0]) < steps[1]) << "the other form needs the same one each time";
+  };
+
+  tag("fn:ansatz::linalg::ConjugateGradientSettings::flexible") /
+      "changes nothing if the preconditioner stays the same"_test = [] {
+    System system(50);
+    Matrix a = diffusion(50, 0.1);
+    std::vector<double> numbers(50);
+    for (std::size_t i = 0; i < 50; ++i) { numbers[i] = 1 / (2 + static_cast<double>(i % 3)); }
+    Matrix p = diagonal(numbers);
+    std::ranges::fill(system.b.values(), 1.0);
+    std::vector<std::vector<double>> solutions;
+    std::vector<int> steps;
+    for (const bool flexible : {false, true}) {
+      ConjugateGradient solver({.flexible = flexible}, system.layout);
+      system.connect(solver);
+      system.x.zero();
+      expect(bool(solver.solve(a, p, system.b, system.x, 1e-8)));
+      solutions.push_back(system.solution());
+      steps.push_back(solver.last_statistics().step);
+    }
+    expect(that % steps[0] == steps[1]);
+    for (std::size_t i = 0; i < 50; ++i) { expect(approx(solutions[0][i], solutions[1][i], 1e-12)); }
+  };
+
+  tag("fn:ansatz::linalg::ConjugateGradient::solve") / "an inner solve as preconditioner"_test = [] {
+    System system(200);
+    Matrix a = diffusion(200, 0.001);
+    for (std::size_t i = 0; i < 200; ++i) { system.b.values()[i] = std::sin(static_cast<double>(i * i)); }
+    ConjugateGradient outer({}, system.layout);
+    ConjugateGradient inner({.start_from_zero = true}, system.layout);
+    system.connect(outer);
+    system.connect(inner);
+    linalg::InnerSolve p({.relative_tolerance = 0.1}, inner, a);
+    constexpr double tolerance = 1e-9;
+    expect(bool(outer.solve(a, p, system.b, system.x, tolerance)));
+    expect(that % a.residual(system.b, system.x) <= 1.0001 * tolerance);
+    expect(that % outer.last_statistics().step < 30) << "each step should win about one digit";
+  };
+
+  tag("fn:ansatz::linalg::ConjugateGradient::solve") / "a preconditioner that is not positive definite"_test =
+      [](bool flexible) {
+    System system(4);
+    ConjugateGradient solver({.max_iterations = 100, .flexible = flexible}, system.layout);
+    system.connect(solver);
+    Matrix a = diffusion(4);
+    constexpr double tolerance = 1e-10;
+    const Matrix rotation{{{0, 1, 0, 0}, {-1, 0, 0, 0}, {0, 0, 0, 1}, {0, 0, -1, 0}}};
+    for (Matrix p : {diagonal({-1, -1, -1, -1}), diagonal({0, 0, 0, 0}), diagonal({1, 1, -2, 1}), rotation}) {
+      system.set(system.b, {1, 2, 3, 4});
+      system.x.zero();
+      const auto result = solver.solve(a, p, system.b, system.x, tolerance);
+      expect_error(result, LinearSolveError::breakdown);
+      expect(result.error().message.contains("preconditioner is not positive")) << result.error().message;
+    }
+    // It makes progress in the first step.
+    Matrix identity = diagonal({1, 1, 1, 1});
+    Matrix p = diagonal({1, 1, 1, -1});
+    system.set(system.b, {1, 1, 1, 0.1});
+    system.x.zero();
+    expect_error(solver.solve(identity, p, system.b, system.x, tolerance), LinearSolveError::breakdown);
+    expect(that % solver.last_statistics().residual_norm < 1.0);
+    expect(that % solver.last_statistics().restarts == 0) << "it does not try again";
+
+    // Not symmetric. It can work or not, but the result has to be true.
+    for (int seed = 1; seed <= 50; ++seed) {
+      p = transport(4);
+      for (std::size_t i = 0; i < 4; ++i) { p.rows[i][(i + 2) % 4] = 2 * std::sin(static_cast<double>(i) + seed); }
+      system.x.zero();
+      const auto result = solver.solve(a, p, system.b, system.x, tolerance);
+      const double residual = a.residual(system.b, system.x);
+      expect(not result or residual <= 1.0001 * tolerance) << "seed=" << seed;
+      expect(approx(solver.last_statistics().residual_norm, residual, 1e-12)) << "seed=" << seed;
+    }
+  } | std::vector{false, true};
+
+  tag("fn:ansatz::linalg::ConjugateGradient::solve") / "a failure of the preconditioner ends the solve"_test = [] {
+    System system(4);
+    ConjugateGradient solver({}, system.layout);
+    system.connect(solver);
+    system.set(system.b, {1, 2, 3, 4});
+    for (int failing = 1; failing <= 5; ++failing) {
+      system.x.zero();
+      Matrix a = diffusion(4);
+      FailsAt p{.matrix = diagonal({1, 2, 1, 2}), .failing = failing};
+      const auto result = solver.solve(a, p, system.b, system.x, 1e-10);
+      if (failing == 5) {
+        expect(bool(result)) << "the residual is small already, so this call is not needed";
+        continue;
+      }
+      expect_error(result, LinearSolveError::evaluation_failed);
+      expect(result.error().message.contains("no density")) << result.error().message;
+      expect(that % p.matrix.applications == failing);
+      expect(that % solver.last_statistics().step == failing - 1);
+      expect(that % system.solution() == std::vector<double>(4)) << "failing=" << failing;
+    }
+  };
+
   tag("fn:ansatz::linalg::ConjugateGradient::solve") / "a scale changes only the norm"_test = [] {
     System system(20);
     ConjugateGradient solver({}, system.layout);
@@ -455,6 +610,9 @@ const suite<"conjugate gradient"> conjugate_gradient_suite = [] {
     x.zero();
     expect(bool(solver.solve(Stretch{{1, 2, 4, 8}}, b, x, tolerance, &b)));
     expect(approx(x.numbers[2], 3.0, tolerance));
+    x.zero();
+    expect(bool(solver.solve(Stretch{{1, 2, 4, 8}}, Stretch{{1, 1, 0.5, 0.5}}, b, x, tolerance, &b)));
+    expect(approx(x.numbers[2], 3.0, tolerance));
   };
 
   tag("fn:ansatz::linalg::ConjugateGradient::solve") / "allocates nothing"_test = [] {
@@ -463,8 +621,9 @@ const suite<"conjugate gradient"> conjugate_gradient_suite = [] {
     system.connect(solver);
     std::ranges::fill(system.b.values(), 1.0);
     Matrix a = diffusion(50, 0.1);
+    Matrix p = diagonal(std::vector(50, 0.5));
     expect(that % count_allocations([&] {
-      expect(bool(solver.solve(a, system.b, system.x, 1e-10)));
+      expect(bool(solver.solve(a, p, system.b, system.x, 1e-10)));
     }) == 0);
   };
 
