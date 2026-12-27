@@ -26,6 +26,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace ansatz::phys {
 
@@ -52,12 +53,13 @@ template <class Name, class... Fields>
   return std::get<place>(fields);
 }
 
-// An auxiliary field and its values.
+// An auxiliary field and its values. There is one vector for each node of a slab if the setup of
+// products writes it, and a single one otherwise.
 template <class Field, class Vector>
 struct StoredField {
   using name = Field::name;
   Field field;
-  Vector vector;
+  std::vector<Vector> vectors;
 };
 
 // The same for each field of a method.
@@ -111,6 +113,13 @@ template <class List, class Physics>
   }
 }
 
+// Whether a step of a list writes a field.
+template <class Name, class Steps>
+inline constexpr bool is_written_by = false;
+template <class Name, class... Steps>
+inline constexpr bool is_written_by<Name, std::tuple<Steps...>> =
+    (std::same_as<Name, typename Steps::result> || ...);
+
 } // namespace detail
 
 /// Computes a residual with the steps that a method declares, on all cells of a mesh.
@@ -127,6 +136,7 @@ template <class List, class Physics>
 ///
 /// ```cpp
 /// stepper.add_implicit_residual<ode::Overwrite>(std::ref(residual))
+///     .add_jvp_setup(residual.jvp_setup())
 ///     .add_jvp<ode::Overwrite>(residual.jvp());
 /// ```
 ///
@@ -178,9 +188,14 @@ public:
   /// @param space Where the values of each cell are in the state. It has to live longer than this
   ///   object.
   /// @param layout The layout of the state.
-  /// @throws core::FatalError if the space does not fit the layout or the physics.
-  CellResidual(Physics physics, const Space& space, layout_type layout)
-      : physics_(std::move(physics)), space_(&space), layout_(std::move(layout)) {
+  /// @param slab_nodes For how many nodes of a time slab `jvp_setup` keeps its results, at least 1.
+  ///   Only a method with `jvp_setup_steps` needs more than one, and takes memory for each.
+  /// @throws core::FatalError if the space does not fit the layout or the physics, or if there is
+  ///   no node.
+  CellResidual(Physics physics, const Space& space, layout_type layout, int slab_nodes = 1)
+      : physics_(std::move(physics)), space_(&space), layout_(std::move(layout)),
+        slab_nodes_(slab_nodes) {
+    if (slab_nodes < 1) core::fatal("a time slab has at least one node");
     require_size_of_space();
     if (space.shape().components != Physics::component_count) {
       core::fatal("the function space has another number of components than the physics");
@@ -188,7 +203,8 @@ public:
   }
 
   /// Not possible, as the space would end at once.
-  CellResidual(Physics physics, const Space&& space, layout_type layout) = delete;
+  CellResidual(Physics physics, const Space&& space, layout_type layout,
+               int slab_nodes = 1) = delete;
 
   CellResidual(const CellResidual&) = delete;
   CellResidual& operator=(const CellResidual&) = delete;
@@ -201,17 +217,18 @@ public:
     // One after the other, as all ranks have to create their arrays in the same order.
     StoredFields auxiliary = std::apply(
         [&](const auto&... field) {
-          return StoredFields{detail::StoredField{field, create_vector(registry, field)}...};
+          return StoredFields{detail::StoredField{field, create_vectors(registry, field)}...};
         },
         physics_.auxiliary_fields());
     auto setup_scratch = Scratch<detail::SetupList>::create(registry);
     auto explicit_scratch = Scratch<detail::ExplicitList>::create(registry);
     auto implicit_scratch = Scratch<detail::ImplicitList>::create(registry);
+    auto jvp_setup_scratch = Scratch<detail::JvpSetupList>::create(registry);
     auto jvp_scratch = Scratch<detail::JvpList>::create(registry);
     storage_ = std::make_unique<Storage>(std::move(auxiliary), std::move(setup_scratch),
                                          std::move(explicit_scratch), std::move(implicit_scratch),
-                                         std::move(jvp_scratch));
-    is_set_up_ = false; // the arrays are new
+                                         std::move(jvp_setup_scratch), std::move(jvp_scratch));
+    forget_setups(); // the arrays are new
   }
 
   /// Replaces the equations and the method, such as for another size of the cells or other spaces
@@ -220,12 +237,13 @@ public:
   /// If the size of the state or of an auxiliary field changes, call
   /// `ansatz::core::MemoryRegistry::resize` afterwards, as described at this class.
   ///
-  /// All ranks call it together, as they also prepare together.
+  /// All ranks call it together, as they also prepare together. Products need a new `jvp_setup`
+  /// first.
   ///
   /// @param physics The new physics, of which this object keeps a copy.
   void replace_physics(Physics physics) {
     physics_ = std::move(physics);
-    is_set_up_ = false;
+    forget_setups();
     if (storage_ == nullptr) return;
     // The declarations point to spaces that may have ended with the old physics.
     [&]<std::size_t... I>(std::index_sequence<I...>) {
@@ -235,11 +253,12 @@ public:
   }
 
   /// Gives auxiliary fields the size and the neighbors of their spaces, and lets the next residual
-  /// prepare again. `ansatz::core::MemoryRegistry::resize` calls it, on all ranks.
+  /// prepare again. Products need a new `jvp_setup` too.
+  /// `ansatz::core::MemoryRegistry::resize` calls it, on all ranks.
   ///
   /// @throws core::FatalError if there is not enough memory.
   void after_resize() {
-    is_set_up_ = false;
+    forget_setups();
     std::apply([&](const auto&... stored) { (resize_vector(stored), ...); }, storage_->auxiliary);
   }
 
@@ -316,6 +335,40 @@ public:
                          [&](std::size_t k) { return (*this)(t[k], u[k], u_dot[k], out[k]); });
   }
 
+  /// The function that `jvp_setup` returns: an `ansatz::ode::JacobianVectorProductSetup`, and an
+  /// `ansatz::ode::SlabJacobianVectorProductSetup`.
+  class JvpSetup {
+  public:
+    /// Prepares for products at one state.
+    ///
+    /// @param t The time.
+    /// @param u The state.
+    /// @param u_dot Its time derivative.
+    /// @return A success, or the first failure on this rank.
+    result_type operator()(double t, const vector_type& u, const vector_type& u_dot) const {
+      return (*this)({&t, 1}, {&u, 1}, {&u_dot, 1});
+    }
+
+    /// Prepares for products at all nodes of a slab.
+    ///
+    /// @param t The time of each node.
+    /// @param u The state at each node.
+    /// @param u_dot The time derivative at each node.
+    /// @return A success, or the first failure on this rank.
+    result_type operator()(std::span<const double> t, std::span<const vector_type> u,
+                           std::span<const vector_type> u_dot) const {
+      return residual_->set_up_products(t, u, u_dot);
+    }
+
+  private:
+    friend CellResidual;
+    /// From `jvp_setup`.
+    ///
+    /// @param residual Does the work.
+    explicit JvpSetup(CellResidual& residual) : residual_(&residual) {}
+    CellResidual* residual_; ///< Does the work.
+  };
+
   /// The function that `jvp` returns: an `ansatz::ode::JacobianVectorProduct`, and an
   /// `ansatz::ode::SlabJacobianVectorProduct`.
   class Jvp {
@@ -358,10 +411,26 @@ public:
     CellResidual* residual_; ///< Does the work.
   };
 
+  /// The function that prepares for products at one state, or at the states of all nodes of a slab.
+  ///
+  /// It replaces what it kept before. For a method without `jvp_setup_steps`, it does nothing but
+  /// check sizes, and can be left out. All ranks call it together. It stops with a
+  /// `core::FatalError` if a slab has more nodes than the constructor was told, and the method
+  /// keeps data for them.
+  ///
+  /// @return A small object that refers to this one, for `ansatz::ode::TimeStepper::add_jvp_setup`.
+  [[nodiscard]] JvpSetup jvp_setup() noexcept
+    requires detail::HasSteps<Physics, detail::JvpList>
+  {
+    return JvpSetup(*this);
+  }
+
   /// The function that multiplies the Jacobian of the implicit residual with a vector:
   /// \f$\frac{\partial F}{\partial u} v + \frac{\partial F}{\partial \dot u} \dot v\f$.
   ///
-  /// All ranks call it together.
+  /// All ranks call it together. It uses the data of the last `jvp_setup`, whatever residuals were
+  /// computed since then, and stops with a `core::FatalError` if they are missing: before the first
+  /// setup, after a change of the size or the physics, or if the setup was for fewer nodes.
   ///
   /// @return A small object that refers to this one, for `ansatz::ode::TimeStepper::add_jvp`. Its
   ///   output is replaced, so add it with `ansatz::ode::Overwrite`.
@@ -380,6 +449,18 @@ private:
       detail::ScratchOf<decltype(detail::steps_of<List>(std::declval<const Physics&>(), 0.0)),
                         core::MemoryRegistry<B, C>>;
 
+  /// The steps that prepare for products.
+  using JvpSetupSteps =
+      decltype(detail::steps_of<detail::JvpSetupList>(std::declval<const Physics&>(), 0.0));
+  /// Whether that prepares anything.
+  static constexpr bool has_jvp_setup = std::tuple_size_v<JvpSetupSteps> > 0;
+
+  /// Whether an auxiliary field holds what the setup of products has computed.
+  ///
+  /// @tparam Name Name of the field.
+  template <class Name>
+  static constexpr bool belongs_to_products = detail::is_written_by<Name, JvpSetupSteps>;
+
   /// The auxiliary fields with their values, as a `std::tuple`.
   using StoredFields =
       detail::StoredFields<decltype(std::declval<const Physics&>().auxiliary_fields()),
@@ -391,8 +472,43 @@ private:
     Scratch<detail::SetupList>::type setup_scratch;       ///< For the steps of the setup.
     Scratch<detail::ExplicitList>::type explicit_scratch; ///< For those of the explicit residual.
     Scratch<detail::ImplicitList>::type implicit_scratch; ///< For those of the implicit residual.
+    Scratch<detail::JvpSetupList>::type jvp_setup_scratch; ///< For those of the setup of products.
     Scratch<detail::JvpList>::type jvp_scratch;           ///< For those of the products.
   };
+
+  /// Lets the next call run the setup of the method again, and products ask for a new one.
+  void forget_setups() {
+    is_set_up_ = false;
+    prepared_nodes_ = 0;
+  }
+
+  /// Does the work of `jvp_setup`.
+  ///
+  /// @param t The time of each node.
+  /// @param u The state at each node.
+  /// @param u_dot The time derivative at each node.
+  /// @return A success, or the first failure on this rank.
+  result_type set_up_products(std::span<const double> t, std::span<const vector_type> u,
+                              std::span<const vector_type> u_dot) {
+    require_size_of_slab(t.size(), {u.size(), u_dot.size()});
+    if (has_jvp_setup && t.size() > static_cast<std::size_t>(slab_nodes_)) {
+      core::fatal("a CellResidual was not created for as many nodes of a time slab; give their "
+                  "number to its constructor");
+    }
+    prepared_nodes_ = t.size();
+    can_multiply_ = true;
+    return for_each_node(t.size(), [&](std::size_t k) {
+      if (result_type ready = prepare({&u[k], &u_dot[k]}, nullptr); !ready) {
+        can_multiply_ = false; // on all ranks, as they agree on this failure
+        return ready;
+      }
+      return run(detail::steps_of<detail::JvpSetupList>(physics_, t[k]),
+                 storage_->jvp_setup_scratch,
+                 std::tuple_cat(std::tuple(name_field<field::State>(u[k]),
+                                           name_field<field::TimeDerivative>(u_dot[k])),
+                                name_auxiliary_fields<true>(k)));
+    });
+  }
 
   /// Does the work of `jvp`.
   ///
@@ -407,6 +523,16 @@ private:
                        std::span<const vector_type> u_dot, std::span<const vector_type> v,
                        std::span<const vector_type> v_dot, std::span<vector_type> out) {
     require_size_of_slab(t.size(), {u.size(), u_dot.size(), v.size(), v_dot.size(), out.size()});
+    if constexpr (has_jvp_setup) {
+      if (t.size() > prepared_nodes_) {
+        core::fatal("a product with a Jacobian needs a setup for its state first, also after a "
+                    "change of the size or the physics");
+      }
+      if (!can_multiply_) {
+        return core::recoverable(core::EvaluationError::other,
+                                 "the setup for products with a Jacobian failed");
+      }
+    }
     return for_each_node(t.size(), [&](std::size_t k) {
       if (result_type ready = prepare({&u[k], &u_dot[k], &v[k], &v_dot[k]}, &out[k]); !ready) {
         return ready;
@@ -417,7 +543,7 @@ private:
                                            name_field<field::StateChange>(v[k]),
                                            name_field<field::TimeDerivativeChange>(v_dot[k]),
                                            name_field<field::Output>(out[k])),
-                                name_auxiliary_fields()));
+                                name_auxiliary_fields<true>(k)));
     });
   }
 
@@ -464,24 +590,33 @@ private:
     return result;
   }
 
-  /// Creates a vector for an auxiliary field.
+  /// Creates the vectors for an auxiliary field.
   ///
-  /// It is scratch memory, so a change of the size does not convert it. That is enough also for the
-  /// results of the setup, which runs again then. Ranks share it like the state.
+  /// They are scratch memory, so a change of the size does not convert them. That is enough also
+  /// for the results of a setup, which runs again then. Ranks share them like the state.
   ///
-  /// @param registry Allocates it.
+  /// @param registry Allocates them.
   /// @param field The declaration of the field.
-  /// @return The vector.
+  /// @return One vector, or one for each node of a slab. They have the same layout.
   template <class Name, class FieldSpace>
-  [[nodiscard]] vector_type create_vector(core::MemoryRegistry<B, C>& registry,
-                                          const AuxiliaryField<Name, FieldSpace>& field) const {
-    if constexpr (std::same_as<FieldSpace, StateSpace>) {
-      return layout_.template create_vector<value_type>(core::Lifetime::scratch);
-    } else {
-      const layout_type layout(registry.create_layout(field.space->shape(), layout_.options()),
-                               field.space->ghost_neighbors());
-      return layout.template create_vector<value_type>(core::Lifetime::scratch);
+  [[nodiscard]] std::vector<vector_type>
+  create_vectors(core::MemoryRegistry<B, C>& registry,
+                 const AuxiliaryField<Name, FieldSpace>& field) const {
+    const layout_type layout = [&] {
+      if constexpr (std::same_as<FieldSpace, StateSpace>) {
+        return layout_;
+      } else {
+        return layout_type(registry.create_layout(field.space->shape(), layout_.options()),
+                           field.space->ghost_neighbors());
+      }
+    }();
+    const int count = belongs_to_products<Name> ? slab_nodes_ : 1;
+    std::vector<vector_type> vectors;
+    vectors.reserve(static_cast<std::size_t>(count));
+    for (int k = 0; k < count; ++k) {
+      vectors.push_back(layout.template create_vector<value_type>(core::Lifetime::scratch));
     }
+    return vectors;
   }
 
   /// Gives an auxiliary field the size and the neighbors of its space. Those on the space of the
@@ -492,10 +627,11 @@ private:
   void resize_vector(
       const detail::StoredField<AuxiliaryField<Name, FieldSpace>, vector_type>& stored) {
     if constexpr (!std::same_as<FieldSpace, StateSpace>) {
+      const layout_type& layout = stored.vectors.front().layout();
       // Also if this rank has the right size, as another one may not. There is nothing to convert.
-      registry_->resize(stored.vector.layout(), stored.field.space->shape(),
+      registry_->resize(layout, stored.field.space->shape(),
                         []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
-      stored.vector.layout().replace_neighbors(stored.field.space->ghost_neighbors());
+      layout.replace_neighbors(stored.field.space->ghost_neighbors());
     }
   }
 
@@ -521,7 +657,7 @@ private:
         core::fatal("the function spaces of the state and of an auxiliary field do not have the same "
                     "number of cells");
       }
-      if (!has_size_of(stored.vector.layout(), space)) {
+      if (!has_size_of(stored.vectors.front().layout(), space)) {
         core::fatal("an auxiliary field does not have the size of its function space; replace the "
                     "physics before the size of the state is changed");
       }
@@ -555,14 +691,24 @@ private:
 
   /// Lets steps find the auxiliary fields.
   ///
+  /// @tparam ForProducts Whether to include those of the setup of products. Other steps could
+  ///   otherwise replace what products still need.
+  /// @param node The node of a slab, for fields that have values for each.
   /// @return A `std::tuple` of what `name_field` returns.
-  [[nodiscard]] auto name_auxiliary_fields() {
-    return std::apply(
-        [&](auto&... stored) {
-          return std::tuple(name_field<typename std::remove_cvref_t<decltype(stored)>::name>(
-              stored.vector, map_of(stored.field))...);
-        },
-        storage_->auxiliary);
+  template <bool ForProducts = false>
+  [[nodiscard]] auto name_auxiliary_fields(std::size_t node = 0) {
+    const auto name = [&]<class Field>(detail::StoredField<Field, vector_type>& stored) {
+      using Name = Field::name;
+      if constexpr (!belongs_to_products<Name>) {
+        return std::tuple(name_field<Name>(stored.vectors.front(), map_of(stored.field)));
+      } else if constexpr (ForProducts) {
+        return std::tuple(name_field<Name>(stored.vectors[node], map_of(stored.field)));
+      } else {
+        return std::tuple();
+      }
+    };
+    return std::apply([&](auto&... stored) { return std::tuple_cat(name(stored)...); },
+                      storage_->auxiliary);
   }
 
   /// Lets steps find a vector by a name.
@@ -674,6 +820,9 @@ private:
   core::MemoryRegistry<B, C>* registry_ = nullptr; ///< Where the arrays are from.
   std::unique_ptr<Storage> storage_; ///< The arrays, once there is a registry.
   bool is_set_up_ = false; ///< Whether the setup was done for the current size.
+  int slab_nodes_;         ///< For how many nodes there are vectors for the setup of products.
+  std::size_t prepared_nodes_ = 0; ///< The number of nodes in the last setup of products.
+  bool can_multiply_ = false;      ///< Whether its steps ran, even if one of them failed.
 };
 
 } // namespace ansatz::phys

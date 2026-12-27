@@ -1,12 +1,14 @@
 // The equation u' = t (u^2 + u)'' with linear functions on a periodic line with cells of length 1
-// and a diagonal mass matrix, with derivatives written by hand. The formulas for whole vectors are
-// below, for comparison.
+// and a diagonal mass matrix, with derivatives written by hand. The product with the Jacobian takes
+// 2 t u from a field that its setup computes. The formulas for whole vectors are below, for
+// comparison.
 #pragma once
 
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/result.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/cartesian.hpp>
@@ -39,11 +41,14 @@ struct ResidualKernel {
   }
 };
 
+// Name of the field with 2 t u, which the products with the Jacobian take from their setup.
+struct Factor {};
+
 struct ProductKernel {
   double time;
   EvaluationError operator()(const auto& /*batch*/, const auto& in, auto& out) const {
-    const auto& [u, v, v_dot] = in;
-    const auto flux = time * ((2.0 * u[1] + 1.0) * v[1] - (2.0 * u[0] + 1.0) * v[0]);
+    const auto& [v, v_dot, factor] = in;
+    const auto flux = (factor[1] + time) * v[1] - (factor[0] + time) * v[0];
     out[0] = 0.5 * v_dot[0] - flux;
     out[1] = 0.5 * v_dot[1] + flux;
     return EvaluationError::none;
@@ -55,17 +60,30 @@ struct Method {
   static constexpr int component_count = 1;
   static constexpr int lanes = 2;
 
-  [[nodiscard]] static auto auxiliary_fields() { return std::tuple(); }
+  [[nodiscard]] static auto auxiliary_fields() {
+    return std::tuple(phys::auxiliary_field(Factor()));
+  }
   [[nodiscard]] static auto implicit_residual_steps(double t) {
     return std::tuple(phys::cell_pass<core::Combine::add>(
         ResidualKernel{t}, phys::reads(phys::field::state, phys::field::time_derivative),
         phys::field::output));
   }
+  // Fails if a value of the state is negative.
+  [[nodiscard]] static auto jvp_setup_steps(double t) {
+    return std::tuple(phys::field_operation(
+        [t](const auto& u, auto& factor) -> core::Result<void, EvaluationError> {
+          factor = 2.0 * t * u;
+          if (std::ranges::all_of(u.owned_values(), [](double x) { return x >= 0; })) {
+            return core::ok();
+          }
+          return core::recoverable(EvaluationError::invalid_state, "a negative value");
+        },
+        phys::reads(phys::field::state), Factor()));
+  }
   [[nodiscard]] static auto jvp_steps(double t) {
     return std::tuple(phys::cell_pass<core::Combine::add>(
         ProductKernel{t},
-        phys::reads(phys::field::state, phys::field::state_change,
-                    phys::field::time_derivative_change),
+        phys::reads(phys::field::state_change, phys::field::time_derivative_change, Factor()),
         phys::field::output));
   }
 };
@@ -112,7 +130,8 @@ struct Problem {
   using Residual = phys::CellResidual<Method, LinearSpace>;
   static constexpr std::size_t size = 5;
 
-  Problem() {
+  // `slab_nodes` is the number of nodes for which the residual keeps what a setup computes.
+  explicit Problem(int slab_nodes = 1) : residual(Method(), space, layout, slab_nodes) {
     registry.connect(residual);
     registry.allocate();
     for (std::size_t node = 0; node < times.size(); ++node) {
@@ -140,6 +159,6 @@ struct Problem {
   std::vector<Vector> u = create_vectors();
   std::vector<Vector> u_dot = create_vectors();
   std::vector<Vector> out = create_vectors();
-  Residual residual{Method(), space, layout};
+  Residual residual;
 };
 }  // namespace quadratic_diffusion
