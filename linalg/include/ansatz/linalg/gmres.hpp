@@ -11,15 +11,13 @@
 /// ```
 #pragma once
 
-#include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
-#include <ansatz/core/monitors.hpp>
-#include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/hessenberg.hpp>
+#include <ansatz/linalg/iterative_solve.hpp>
 #include <ansatz/linalg/linear_solver.hpp>
 
 #include <algorithm>
@@ -30,8 +28,6 @@
 #include <limits>
 #include <memory>
 #include <span>
-#include <sstream>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -107,7 +103,8 @@ public:
   /// @param layout Size of the vectors.
   /// @throws core::FatalError if a number of iterations is not positive.
   Gmres(const GmresSettings& settings, const layout_type& layout)
-      : settings_(checked(settings)), layout_(layout), least_squares_(settings.restart),
+      : settings_(checked(settings)), layout_(layout),
+        solve_("GMRES", settings.max_iterations, layout), least_squares_(settings.restart),
         numbers_(2 * static_cast<std::size_t>(settings.restart) + 4),
         columns_(static_cast<std::size_t>(settings.restart) *
                  (static_cast<std::size_t>(settings.restart) + 1)) {}
@@ -127,7 +124,7 @@ public:
   template <class F, core::Schedule<LinearSolveStatistics> S = core::Always>
     requires std::invocable<F&, const LinearSolveStatistics&>
   Gmres& add_monitor(F monitor, S schedule = {}) {
-    monitors_.add(std::move(monitor), std::move(schedule));
+    solve_.monitors.add(std::move(monitor), std::move(schedule));
     return *this;
   }
 
@@ -202,7 +199,7 @@ public:
   ///
   /// @return The statistics, valid as long as this object.
   [[nodiscard]] const LinearSolveStatistics& last_statistics() const noexcept {
-    return statistics_;
+    return solve_.statistics;
   }
 
 private:
@@ -269,53 +266,30 @@ private:
   template <class A, class P>
   core::Result<void, LinearSolveError> run(const Problem<A, P>& problem, V& x, double tolerance) {
     if (!storage_) core::fatal("GMRES has no memory: connect it to the registry before solve");
-    if (!(tolerance >= 0)) core::fatal("the tolerance of GMRES has to be 0 or positive");
-    statistics_ = {};
-    if (settings_.start_from_zero) x.zero();
-    auto first = settings_.start_from_zero ? residual_of_zero(problem) : residual(problem, x);
-    if (!first) return std::move(first).error();
-    double norm = first.value();
-    statistics_.initial_residual_norm = norm;
-    statistics_.residual_norm = norm;
-    monitors_.notify(statistics_);
-
-    while (norm > tolerance) {
-      // In each cycle, the residual of x is in storage_->w at the start.
-      const auto cycle = settings_.orthogonalization == Orthogonalization::delayed
+    const auto start = [&] {
+      if (!settings_.start_from_zero) return residual(problem, x);
+      x.zero();
+      return residual_of_zero(problem);
+    };
+    // In each cycle, the residual of x is in storage_->w at the start.
+    const auto cycle = [&](double norm) -> core::Result<detail::CycleEnd, LinearSolveError> {
+      const auto state = settings_.orthogonalization == Orthogonalization::delayed
                              ? run_delayed_cycle(problem, norm, tolerance)
                              : run_cycle(problem, norm, tolerance);
-      statistics_.residual_norm = norm; // that of x, which has not changed yet
-      if (!cycle) return core::Failure(cycle.error());
-      V& next = storage_->correction;
+      if (!state) return core::Failure(state.error());
+      detail::CycleEnd end{.obstacle = {}, .is_cut_short = is_cut_short_};
+      if (state.value() == CycleState::breakdown) {
+        end.obstacle = "cannot continue, as the operator seems to be singular, or too close to it "
+                       "for the precision of the basis";
+      }
+      return end;
+    };
+    const auto finish = [&] {
       Evaluation corrected = compute_correction(problem);
-      next += x;
-      const auto next_norm = residual(problem, next, std::move(corrected));
-      if (!next_norm) return core::Failure(next_norm.error());
-
-      // Less than this in a whole cycle would take forever. It may also be only rounding.
-      constexpr double least_progress = 1e-3;
-      const bool has_progress = next_norm.value() < (1 - least_progress) * norm;
-      if (next_norm.value() < norm) {
-        x = next;
-        norm = next_norm.value();
-        statistics_.residual_norm = norm;
-      }
-      if (norm <= tolerance) break;
-      const bool is_out_of_iterations = statistics_.step == settings_.max_iterations;
-      if (!has_progress && cycle.value() == CycleState::breakdown) {
-        return failure(LinearSolveError::breakdown,
-                       "cannot continue, as the operator seems to be singular, or too close to it "
-                       "for the precision of the basis", tolerance);
-      }
-      if (!has_progress && !(is_out_of_iterations && is_cut_short_)) {
-        return failure(LinearSolveError::stagnation, "makes no progress", tolerance);
-      }
-      if (is_out_of_iterations) {
-        return failure(LinearSolveError::max_iterations, "used all iterations", tolerance);
-      }
-      ++statistics_.restarts;
-    }
-    return core::ok();
+      storage_->correction += x;
+      return residual(problem, storage_->correction, std::move(corrected));
+    };
+    return solve_.run(x, storage_->correction, tolerance, start, cycle, finish);
   }
 
   /// Iterates until the tolerance is reached or the basis is full.
@@ -331,7 +305,7 @@ private:
     Basis& basis = storage_->basis;
     basis.set(0, 1 / norm, w);
     least_squares_.start(norm);
-    const int remaining = settings_.max_iterations - statistics_.step;
+    const int remaining = settings_.max_iterations - solve_.statistics.step;
     is_cut_short_ = remaining < settings_.restart;
     const auto columns = static_cast<std::size_t>(std::min(settings_.restart, remaining));
     for (std::size_t k = 0; k < columns; ++k) {
@@ -366,7 +340,7 @@ private:
     Basis& basis = storage_->basis;
     w.scale(static_cast<typename V::value_type>(1 / norm));
     least_squares_.start(norm);
-    const int remaining = settings_.max_iterations - statistics_.step;
+    const int remaining = settings_.max_iterations - solve_.statistics.step;
     is_cut_short_ = remaining < settings_.restart;
     const auto columns = static_cast<std::size_t>(std::min(settings_.restart, remaining));
     bool is_step_open = false; // whether the last column still lacks what the second time finds
@@ -381,9 +355,10 @@ private:
       numbers_[2 * k] = w.local_dot(product).numbers[0];
       numbers_[2 * k + 1] = w.local_norm().numbers[0];
       numbers_[2 * k + 2] = product.local_norm().numbers[0];
-      if (sum_over_ranks(2 * k + 3, evaluated ? 0 : 1) > 0) return failed(std::move(evaluated));
+      const double failures = sum_over_ranks(2 * k + 3, evaluated ? 0 : 1);
+      if (failures > 0) return solve_.failed(std::move(evaluated));
       const double product_squares = numbers_[2 * k + 2];
-      if (!std::isfinite(product_squares + numbers_[2 * k + 1])) return not_finite();
+      if (!std::isfinite(product_squares + numbers_[2 * k + 1])) return solve_.not_finite();
 
       // The second time for the candidate, which becomes vector k.
       const double length = remaining_length(shares, numbers_[2 * k + 1]);
@@ -473,12 +448,10 @@ private:
   /// @return Whether to go on.
   CycleState finish_step(std::size_t k, double tolerance) {
     const bool is_useful = least_squares_.add_column(column(k), rounding);
-    ++statistics_.step;
-    statistics_.residual_norm = least_squares_.residual_norm();
-    monitors_.notify(statistics_);
+    solve_.finish_step(least_squares_.residual_norm());
     if (!is_useful) return CycleState::breakdown;
     // Without a new vector, the method expects to have the exact solution.
-    const bool is_done = column(k)[k + 1] == 0 || statistics_.residual_norm <= tolerance;
+    const bool is_done = column(k)[k + 1] == 0 || solve_.statistics.residual_norm <= tolerance;
     return is_done ? CycleState::done : CycleState::running;
   }
 
@@ -503,13 +476,13 @@ private:
     V& direction = storage_->correction;
     const V& input = *without_scale(&v, problem.scale);
     const auto apply_operator = [&](const V& to) {
-      ++statistics_.operator_applications;
+      ++solve_.statistics.operator_applications;
       Evaluation evaluated = problem.a.apply(to, w);
       if (problem.scale != nullptr) w.set_product(*problem.scale, w);
       return evaluated;
     };
     if constexpr (detail::is_preconditioner<P>) {
-      ++statistics_.preconditioner_applications;
+      ++solve_.statistics.preconditioner_applications;
       Evaluation evaluated = problem.p.apply(input, direction);
       if (settings_.flexible) storage_->directions->set(static_cast<int>(k), 1, direction);
       return std::move(evaluated).and_also([&] { return apply_operator(direction); });
@@ -549,7 +522,7 @@ private:
     const std::span column = this->column(count - 1);
 
     basis.local_multi_dot(w, products);
-    if (sum_over_ranks(count, evaluated ? 0 : 1) > 0) return failed(std::move(evaluated));
+    if (sum_over_ranks(count, evaluated ? 0 : 1) > 0) return solve_.failed(std::move(evaluated));
     double squares = 0; // of the length of w before
     for (std::size_t j = 0; j < count; ++j) {
       column[j] = products[j];
@@ -561,7 +534,7 @@ private:
     basis.local_multi_dot(w, products);
     double rest = sum_over_ranks(count, w.local_norm().numbers[0]);
     squares += rest;
-    if (!std::isfinite(squares)) return not_finite();
+    if (!std::isfinite(squares)) return solve_.not_finite();
     for (std::size_t j = 0; j < count; ++j) {
       column[j] += products[j];
       rest -= products[j] * products[j]; // by Pythagoras, as w is about to lose this part
@@ -592,7 +565,7 @@ private:
       input.zero();
       input.add_scaled_basis(factors, std::as_const(storage_->basis));
       if (problem.scale != nullptr) input.set_quotient(input, *problem.scale);
-      ++statistics_.preconditioner_applications;
+      ++solve_.statistics.preconditioner_applications;
       return problem.p.apply(std::as_const(input), correction);
     } else {
       correction.add_scaled_basis(factors, std::as_const(storage_->basis));
@@ -610,7 +583,7 @@ private:
   template <class A, class P>
   core::Result<double, LinearSolveError> residual(const Problem<A, P>& problem, const V& x,
                                                   Evaluation before = core::ok()) {
-    ++statistics_.operator_applications;
+    ++solve_.statistics.operator_applications;
     V& w = storage_->w;
     Evaluation evaluated = std::move(before).and_also([&] { return problem.a.apply(x, w); });
     w = problem.b - w;
@@ -635,11 +608,7 @@ private:
   /// @param evaluated Whether this rank could compute it.
   /// @return The norm, which is finite, or a failure.
   core::Result<double, LinearSolveError> norm_of_residual(Evaluation evaluated) {
-    numbers_[0] = storage_->w.local_norm().numbers[0];
-    const double failures = sum_over_ranks(1, evaluated ? 0 : 1);
-    if (failures > 0) return failed(std::move(evaluated));
-    if (!std::isfinite(numbers_[0])) return not_finite();
-    return std::sqrt(numbers_[0]);
+    return solve_.norm_of_residual(storage_->w.local_norm().numbers[0], std::move(evaluated));
   }
 
   /// Adds numbers of all ranks, with one message.
@@ -649,53 +618,13 @@ private:
   /// @return The sum of the last number.
   double sum_over_ranks(std::size_t count, double last) {
     numbers_[count] = last;
-    const auto& communication = layout_.context().communication();
-    core::detail::check_in_step(communication, core::detail::Step::sum);
-    communication.sum(std::span(numbers_).first(count + 1));
+    solve_.sum_over_ranks(std::span(numbers_).first(count + 1));
     return numbers_[count];
-  }
-
-  /// Tells all ranks why an operator failed on one of them.
-  ///
-  /// @param evaluated What happened on this rank.
-  /// @return The failure for all ranks.
-  core::Failure<LinearSolveError> failed(Evaluation evaluated) const {
-    auto agreed = core::agree_on_failure(layout_.context(), std::move(evaluated));
-    return std::move(agreed)
-        .transform_error([](core::EvaluationError /*error*/) {
-          return LinearSolveError::evaluation_failed;
-        })
-        .error();
-  }
-
-  /// Says that the numbers became useless.
-  ///
-  /// @return The failure.
-  static core::Failure<LinearSolveError> not_finite() {
-    return core::recoverable(LinearSolveError::breakdown,
-                             "a vector in GMRES has a norm that is not finite");
-  }
-
-  /// Describes why the tolerance was not reached.
-  ///
-  /// @param error The error code.
-  /// @param reason What happened, as the end of a sentence about the method.
-  /// @param tolerance The tolerance.
-  /// @return The failure.
-  [[nodiscard]] core::Failure<LinearSolveError> failure(LinearSolveError error,
-                                                        std::string_view reason,
-                                                        double tolerance) const {
-    std::ostringstream message;
-    message << "GMRES " << reason << ": after " << statistics_.step
-            << " iterations, the norm of the residual is " << statistics_.residual_norm
-            << ", and the tolerance " << tolerance;
-    return core::recoverable(error, message.str());
   }
 
   GmresSettings settings_;                       ///< The options.
   layout_type layout_;                           ///< Size of the vectors.
-  LinearSolveStatistics statistics_;             ///< What happened in the last solve.
-  core::Monitors<LinearSolveStatistics> monitors_; ///< Told about each iteration.
+  detail::IterativeSolve<V> solve_;              ///< Decides when a solve ends.
   detail::HessenbergLeastSquares least_squares_; ///< Finds the factors of the basis vectors.
   std::vector<double> numbers_;                  ///< For messages, and for factors of the basis.
   std::vector<double> columns_;                  ///< See `column`.
