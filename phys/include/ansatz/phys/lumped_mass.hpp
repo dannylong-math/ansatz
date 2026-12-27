@@ -1,5 +1,5 @@
 /// @file
-/// A diagonal mass matrix for explicit methods.
+/// A diagonal mass matrix, for explicit time stepping and as an approximation for implicit one.
 ///
 /// With a method of Galerkin type, the time derivative of the state follows from
 /// \f$M \dot u = r\f$. If \f$M\f$ is replaced by a diagonal matrix with the same sums of rows, no
@@ -99,6 +99,18 @@ template <class Evaluator> [[nodiscard]] auto compute_lumped_mass(const Evaluato
         return core::ok();
       },
       reads(LumpedMass()), field::output);
+}
+
+/// The step that divides `field::state` by `LumpedMass`, for `mass_inverse_steps` of a method.
+///
+/// @return The step.
+[[nodiscard]] inline auto apply_inverse_lumped_mass() {
+  return field_operation(
+      [](const auto& mass, const auto& r, auto& out) -> core::Result<void, core::EvaluationError> {
+        out.set_quotient(r, mass);
+        return core::ok();
+      },
+      reads(LumpedMass(), field::state), field::output);
 }
 
 } // namespace ansatz::phys

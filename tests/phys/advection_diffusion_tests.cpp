@@ -6,6 +6,7 @@
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/cartesian.hpp>
 #include <ansatz/mesh/function_space.hpp>
+#include <ansatz/ode/callbacks.hpp>
 #include <ansatz/phys/advection_diffusion.hpp>
 #include <ansatz/phys/cell_residual.hpp>
 #include <ansatz/sbp/polynomial_operator.hpp>
@@ -19,6 +20,7 @@
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <ranges>
 #include <span>
 #include <tuple>
 #include <vector>
@@ -182,6 +184,41 @@ const suite<"advection-diffusion"> advection_diffusion_suite = [] {
           expect(approx(out.values()[i], want, tolerance)) << "node" << i;
         }
       } | std::tuple<sbp::Lobatto, sbp::Gauss>{};
+
+  // An error e in the time derivative of node i changes the residual by m[i] e, where m is the size
+  // of the part of the line that belongs to the node: 1 / 6 or 4 / 6 of a cell for each of its
+  // cells.
+  tag("fn:ansatz::phys::CellResidual::residual_scale") /
+      tag("fn:ansatz::phys::AdvectionDiffusion") /
+      "the scale of the residual divides by the mass of each node"_test = [] {
+        const core::Context context;
+        const mesh::CartesianMesh<1> cells(context.communication(), {.cells = {4}, .upper = {2}});
+        const mesh::FunctionSpace<1, mesh::ContinuousNodes<2>> space(cells);
+        core::MemoryRegistry registry(context);
+        const linalg::Layout layout(registry.create_layout(space.shape()));
+        const linalg::Vector u = layout.create_vector<double>(core::Lifetime::persistent);
+        linalg::Vector weights = layout.create_vector<double>(core::Lifetime::persistent);
+        linalg::Vector scale = layout.create_vector<double>(core::Lifetime::persistent);
+        using Basis = sbp::PolynomialOperator<sbp::Lobatto, 3>;
+        phys::CellResidual residual(phys::AdvectionDiffusion<Basis, 1>(
+                                        {.velocity = {1}, .diffusivity = 1}, cells.cell_size()),
+                                    space, layout);
+        static_assert(ansatz::ode::ResidualScale<decltype(residual.residual_scale()),
+                                                 linalg::Vector<double>>);
+        registry.connect(residual);
+        registry.allocate();
+        std::ranges::fill(weights.values(), 3.0);
+        constexpr double dt = 0.1;
+        expect(static_cast<bool>(residual.residual_scale()(dt, u, weights, scale)));
+        const auto coordinate = space.node_coordinates(cells, Basis::nodes());
+        for (const auto i : std::views::iota(core::LocalIndex{0}, space.shape().owned)) {
+          const bool is_end = std::abs(std::remainder(coordinate(i)[0], 0.5)) < 0.1;
+          const double mass = 0.5 * (is_end ? 2.0 / 6 : 4.0 / 6);
+          constexpr double tolerance = 1e-13;
+          const double got = scale.values()[static_cast<std::size_t>(i)];
+          expect(approx(got, 3 * dt / mass, tolerance)) << "node" << i;
+        }
+      };
 
   tag("fn:ansatz::phys::AdvectionDiffusion") / "rejects parameters that make no sense"_test = [] {
     const auto create = []<class T = double>(double velocity, double diffusivity, T /*number*/ = 0) {

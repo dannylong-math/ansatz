@@ -79,8 +79,8 @@ The headers are `<ansatz/linalg/gmres.hpp>`, `<ansatz/linalg/block_basis.hpp>` a
   They do not change the size of the steps. If unknowns have different units, use `add_error_weights`.
 - If the residual is not of the form `u_dot - f(t, u)`, for example with a mass matrix, the solver needs
   its scale. Otherwise the result can be wrong without an error. An object with a member function
-  `residual_scale()` brings its own, also through `std::ref`. For others, such as a lambda
-  that calls such an object, use `add_residual_scale`.
+  `residual_scale()`, such as `ansatz::phys::CellResidual`, brings its own, also through `std::ref`.
+  For others, such as a lambda that calls such an object, use `add_residual_scale`.
 
 ### Preconditioners
 
