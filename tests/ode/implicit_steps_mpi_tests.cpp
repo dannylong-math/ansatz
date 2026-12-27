@@ -39,23 +39,25 @@ double derivative(double t, double before, double here, double after) {
   return before - here + (0.1 * std::sin(t) * here * after);
 }
 
-// All values after `steps` steps, computed on this rank alone. Fixed-point iterations solve
+// All values after steps of these sizes, computed on this rank alone. Fixed-point iterations solve
 // u = start + dt f(t, u), as the steps are short enough for that.
-std::vector<double> reference(int steps) {
+std::vector<double> reference(const std::vector<double>& sizes) {
   constexpr int size = entries * components;
   std::vector<double> u(size);
   for (int i = 0; i < size; ++i) {
     u[static_cast<std::size_t>(i)] = start_value(i / components, i % components);
   }
-  for (int step = 1; step <= steps; ++step) {
+  double t = 0;
+  for (const double dt : sizes) {
+    t += dt;
     const std::vector<double> start = u;
     for (int iteration = 0; iteration < 200; ++iteration) {
       const std::vector<double> last = u;
       const auto value = [&](int k) { return last[static_cast<std::size_t>((k + size) % size)]; };
       for (int i = 0; i < size; ++i) {
         const auto place = static_cast<std::size_t>(i);
-        u[place] = start[place] + settings.time_step * derivative(step * settings.time_step, value(i - components),
-                                                                  value(i), value(i + components));
+        u[place] = start[place] +
+                   dt * derivative(t, value(i - components), value(i), value(i + components));
       }
     }
   }
@@ -64,17 +66,19 @@ std::vector<double> reference(int steps) {
 
 enum class Function { none, residual, jvp_setup, jvp, error_weights, residual_scale, limit, step };
 
-// Where one function reports a failure, after it did all its work.
+// Where one function reports failures, after it did all its work: from a call on, and for steps
+// that are too long.
 struct Fault {
   Function function = Function::none;
   int rank = 0;
   int call = 0;
+  double above_dt = -1;
 };
 
 // The equation on a ring that is divided among the ranks. Every function exchanges messages.
 class DividedRing {
  public:
-  explicit DividedRing(bool some_ranks_empty, Fault fault = {})
+  explicit DividedRing(bool some_ranks_empty, const Fault& fault = {})
       : ring_(some_ranks_empty), own_(ring_.owned(ring_.rank())), local_(own_), fault_(fault) {
     std::ranges::copy(ring_.ghosts(ring_.rank()), std::back_inserter(local_));
     for (std::size_t i = 0; i < u.owned_values().size(); ++i) {
@@ -123,18 +127,23 @@ class DividedRing {
           state.refresh_ghosts();
           return check(Function::step);
         })
+        .add_postprocessor([this](double, const Vector&) -> ode::EvaluationResult {
+          if (stepper.statistics().step > 0) { sizes.push_back(stepper.statistics().dt); }
+          return core::ok();
+        })
         .add_nonlinear_solver(newton_);
     ring_.connect(gmres_);
     ring_.connect(newton_);
     ring_.connect(stepper);
   }
 
-  // Compares the state on this rank with that after a number of steps.
-  void expect_state(int steps) const {
-    const std::vector<double> want = reference(steps);
+  // Compares the state on this rank with that after the steps so far.
+  void expect_state() const {
+    const std::vector<double> want = reference(sizes);
     for (std::size_t i = 0; i < u.owned_values().size(); ++i) {
       const auto global = (static_cast<std::size_t>(own_[i / components]) * components) + (i % components);
-      expect(approx(u.owned_values()[i], want[global], 1e-9)) << "i=" << i << "steps=" << steps;
+      expect(approx(u.owned_values()[i], want[global], 1e-9))
+          << "i=" << i << "steps=" << sizes.size();
     }
   }
   [[nodiscard]] int rank() const { return ring_.rank(); }
@@ -151,7 +160,8 @@ class DividedRing {
   }
 
   ode::EvaluationResult check(Function called) {
-    if (called == fault_.function and ++calls_ >= fault_.call and rank() == fault_.rank) {
+    if (called == fault_.function and ++calls_ >= fault_.call and rank() == fault_.rank and
+        stepper.statistics().dt > fault_.above_dt) {
       return core::recoverable(core::EvaluationError::invalid_state, "negative density");
     }
     return core::ok();
@@ -166,6 +176,7 @@ class DividedRing {
   nonlin::NewtonSolver<Vector> newton_{{}, ring_.layout()};
 
  public:
+  std::vector<double> sizes;  // of all steps so far
   Vector u = ring_.create_vector<double>();
   ode::TimeStepper<Vector> stepper{settings, ring_.layout()};
 };
@@ -183,7 +194,7 @@ const suite<"implicit steps on several ranks"> implicit_steps_mpi_suite = [] {
         DividedRing divided(some_ranks_empty);
         expect(static_cast<bool>(divided.stepper.solve(divided.u))) << fatal;
         expect(that % divided.stepper.statistics().step == 8U);
-        divided.expect_state(8);
+        divided.expect_state();
       } | std::vector{false, true};
 
   tag("fn:ansatz::ode::TimeStepper::solve") / "all ranks see a failure in an implicit step"_test =
@@ -210,10 +221,30 @@ const suite<"implicit steps on several ranks"> implicit_steps_mpi_suite = [] {
             expect(is_same(static_cast<double>(statistics.implicit_residual_evaluations)));
             expect(that % statistics.time == static_cast<double>(statistics.step) * settings.time_step);
             if (not is_of_solver) { expect(that % statistics.step == static_cast<std::size_t>(call - 1)); }
-            divided.expect_state(static_cast<int>(statistics.step));
+            divided.expect_state();
           }
         }
       } | std::vector{Function::residual, Function::jvp_setup, Function::jvp, Function::error_weights,
                       Function::residual_scale, Function::limit, Function::step};
+
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "all ranks repeat an implicit step that failed on one"_test =
+      [](Function function) {
+        const int last_rank = core::comm::Mpi().size() - 1;
+        for (const int bad_rank : std::set{0, last_rank}) {
+          DividedRing divided(false, {.function = function, .rank = bad_rank, .above_dt = 0.1});
+          expect(static_cast<bool>(divided.stepper.solve(divided.u)))
+              << "bad_rank=" << bad_rank << fatal;
+          const ode::StepStatistics& statistics = divided.stepper.statistics();
+          expect(that % statistics.time == 1.0);
+          expect(that % statistics.rejected_steps > 1U) << "when the steps have grown again";
+          expect(is_same(static_cast<double>(statistics.step)));
+          expect(is_same(static_cast<double>(statistics.rejected_steps)));
+          expect(is_same(static_cast<double>(statistics.implicit_residual_evaluations)));
+          divided.expect_state();
+        }
+      } |
+      std::vector{Function::residual, Function::jvp_setup, Function::jvp, Function::residual_scale,
+                  Function::step};
 };
 }  // namespace
