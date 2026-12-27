@@ -57,9 +57,11 @@ public:
   using Vector = linalg::Vector<T, core::backend::Serial, C>;
   static constexpr std::size_t components = D + 2;
 
-  Flow(const mesh::CartesianMesh<D>& cells, const Physics& physics, C communication = {})
+  Flow(const mesh::CartesianMesh<D>& cells, const Physics& physics, C communication = {},
+       const core::LayoutOptions& options = {})
       : cells_(&cells), space_(cells),
         context_(core::backend::Serial(), std::move(communication)),
+        layout_(registry_.create_layout(space_.shape(), options), space_.ghost_neighbors()),
         residual_(physics, space_, layout_) {
     registry_.connect(residual_);
     registry_.allocate();
@@ -170,8 +172,7 @@ private:
   Space space_;
   core::Context<core::backend::Serial, C> context_;
   core::MemoryRegistry<core::backend::Serial, C> registry_{context_};
-  linalg::Layout<core::backend::Serial, C> layout_{registry_.create_layout(space_.shape()),
-                                                   space_.ghost_neighbors()};
+  linalg::Layout<core::backend::Serial, C> layout_;
   Vector u_ = layout_.template create_vector<T>(core::Lifetime::persistent);
   Vector u_dot_ = layout_.template create_vector<T>(core::Lifetime::scratch);
   phys::CellResidual<Physics, Space, core::backend::Serial, C> residual_;

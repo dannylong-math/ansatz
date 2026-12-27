@@ -516,6 +516,12 @@ ansatz_test(phys/conjugate_gradient_preconditioner_tests.cpp DERIVATIVES
 ansatz_test(phys/failures_mpi_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::phys)
 ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
+ansatz_test(phys/flow_3d_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
+                      ansatz::phys ansatz::tensor)
+ansatz_test(phys/flow_3d_mpi_tests.cpp DERIVATIVES NDEBUG RANKS 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
+                      ansatz::phys ansatz::tensor)
 ansatz_test(phys/flow_error_weights_tests.cpp LIBRARIES ansatz::linalg ansatz::ode ansatz::phys)
 ansatz_test(phys/flow_jacobian_tests.cpp DERIVATIVES
             LIBRARIES ansatz::eos ansatz::linalg ansatz::mesh ansatz::phys ansatz::tensor)
