@@ -9,8 +9,10 @@
 #include <ansatz/core/simd.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <concepts>
+#include <cstdint>
 #include <type_traits>
 
 namespace ansatz::core {
@@ -30,6 +32,23 @@ namespace ansatz::core {
 namespace detail {
 
 template <class T, int N> using Register = T __attribute__((ext_vector_type(N)));
+
+// The same number, about which the compiler knows nothing. Enzyme marks its results as finite, and
+// comparisons with them, such as x != x for NaN, then become constants.
+//
+// The empty assembly code could change `zero`, so x + zero can be anything, but it costs no more
+// than a 0 in a register. It does not get x itself, as Enzyme cannot differentiate assembly code
+// that does. This works inside functions that Enzyme differentiates, and does not change their
+// derivatives.
+//
+// For `gradient` of a function that calls this, Enzyme prints "caching call" with the assembly code
+// while it compiles, which is harmless.
+template <Number T> ANSATZ_FUNCTION T with_unknown_origin(const T& x) {
+  using Lane = decltype(reduce(x));
+  std::conditional_t<sizeof(Lane) == sizeof(std::int32_t), std::int32_t, std::int64_t> zero = 0;
+  asm("" : "+r"(zero));
+  return x + T(std::bit_cast<Lane>(zero));
+}
 
 } // namespace detail
 
@@ -154,6 +173,35 @@ template <std::floating_point T> ANSATZ_FUNCTION T max(T a, std::type_identity_t
 /// @return Larger number in each lane, or that of `a` where one of them is NaN.
 template <class T, int N> Simd<T, N> max(Simd<T, N> a, std::type_identity_t<Simd<T, N>> b) {
   return Simd<T, N>([&](int lane) { return std::max(a[lane], b[lane]); });
+}
+
+/// Whether a number is neither infinite nor NaN. It also works for derivatives.
+///
+/// The compiler takes for granted that a derivative from Enzyme is finite. In the function that
+/// takes it, `std::isfinite(slope)` and `slope - slope == 0` can therefore be true for any slope.
+///
+/// If the whole program is compiled with `-ffast-math` or `-ffinite-math-only`, the answer means
+/// nothing, as for `std::isfinite`.
+///
+/// @param x Number to check, for example a derivative.
+/// @return `true` if `x` is finite. For a `Simd`, a `SimdMask` with one answer for each lane.
+template <Number T> ANSATZ_FUNCTION auto is_finite(const T& x) {
+  const T y = detail::with_unknown_origin(x);
+  // For infinity, the difference is NaN.
+  return y - y == 0;
+}
+
+/// Whether a number is NaN. It also works for derivatives.
+///
+/// `std::isnan(slope)` and `slope != slope` can be false for any derivative from Enzyme, see
+/// `ansatz::core::is_finite`. With `-ffast-math` or `-ffinite-math-only` for the whole program,
+/// this answer means nothing either.
+///
+/// @param x Number to check, for example a derivative.
+/// @return `true` if `x` is NaN. For a `Simd`, a `SimdMask` with one answer for each lane.
+template <Number T> ANSATZ_FUNCTION auto is_nan(const T& x) {
+  const T y = detail::with_unknown_origin(x);
+  return y != y;
 }
 
 } // namespace ansatz::core

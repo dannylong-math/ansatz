@@ -5,11 +5,11 @@
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/context.hpp>
+#include <ansatz/core/math.hpp>
 #include <ansatz/core/ranks_in_step.hpp>
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <concepts>
 #include <limits>
 
@@ -30,8 +30,8 @@ struct LocalMaxNorm {
   /// @param number The value, which can be NaN.
   /// @return The part.
   [[nodiscard]] static LocalMaxNorm of(double number) {
-    const bool is_nan = std::isnan(number);
-    return {.largest = is_nan ? 0.0 : number, .has_nan = is_nan};
+    const bool has_nan = is_nan(number);
+    return {.largest = has_nan ? 0.0 : number, .has_nan = has_nan};
   }
 
   /// Takes the values of another part into account, for the norm of several vectors together.

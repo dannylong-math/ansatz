@@ -6,6 +6,7 @@
 
 #include <boost/ut.hpp>
 #include <ansatz/core/cell_batches.hpp>
+#include <ansatz/core/combine.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/error.hpp>
@@ -135,6 +136,42 @@ struct OnePerCell {
 
 template <class... Backends>
 void add_program_tests() {
+  tag("fn:ansatz::core::for_each") / tag("fn:ansatz::core::is_finite") /
+      "a point with an infinite slope fails"_test = []<class B>() {
+    const core::Context context{B()};
+    for (const double last : {4.0, 0.0}) {
+      const std::vector<double> x{1, 2, 3, last};
+      std::vector<double> slopes(x.size());
+      const auto result = core::for_each(
+          context, {.begin = 0, .end = 4}, [x = x.data(), out = slopes.data()](LocalIndex i) {
+            out[i] = core::gradient([](double y) { return core::log(y); }, x[i]);
+            return core::is_finite(out[i]) ? EvaluationError::none : EvaluationError::other;
+          });
+      expect(that % static_cast<bool>(result) == (last > 0)) << "last=" << last;
+      expect_close(slopes[1], 0.5, 1);
+    }
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::gradient") /
+      "a maximum does not hide a slope that is NaN"_test = []<class B>() {
+    const core::Context context{B()};
+    const Field x{{0.25, -1, 0.25}};  // the slopes of the root are 1, NaN and 1
+    Field largest{{2, 2, 0}};
+    const auto result = core::run_pass(
+        context, core::CellBatches<1>({.begin = 0, .end = 3}),
+        [](const auto& /*batch*/, const auto& in, auto& local) {
+          const auto& [at] = in;
+          local[0] = core::gradient([](const auto& y) { return core::sqrt(y); }, at[0]);
+          return EvaluationError::none;
+        },
+        std::tuple{core::gather_from(x, OnePerCell())},
+        core::scatter_into<core::Combine::max>(largest, OnePerCell()));
+    expect(static_cast<bool>(result));
+    expect(that % largest.numbers[0] == 2.0);
+    expect(std::isnan(largest.numbers[1]));
+    expect(that % largest.numbers[2] == 1.0);
+  } | std::tuple<Backends...>{};
+
   tag("fn:ansatz::core::gradient") / tag("fn:ansatz::core::WithDerivative") /
       "an object with physics runs a loop in a member function"_test = []<class B>() {
     const core::Context context{B()};
