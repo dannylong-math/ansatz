@@ -12,7 +12,6 @@
 #include <ansatz/linalg/small_vector.hpp>
 
 #include <cstddef>
-#include <limits>
 #include <type_traits>
 
 namespace ansatz::eos {
@@ -96,14 +95,13 @@ public:
   [[nodiscard]] ANSATZ_FUNCTION auto
   is_valid(const linalg::SmallVector<Real, component_count>& rho,
            const std::type_identity_t<Real>& T) const {
-    const Real infinity = Real(std::numeric_limits<float>::infinity());
-    auto valid = T > 0 && T < infinity; // false for NaN
+    auto valid = core::is_finite(T) && T > 0;
     Real concentration = 0;
     for (std::size_t i = 0; i < component_count; ++i) {
       valid = valid && rho[i] >= 0;
       concentration += rho[i];
     }
-    valid = valid && concentration > 0 && concentration < infinity;
+    valid = valid && core::is_finite(concentration) && concentration > 0;
     if constexpr (detail::HasValidStates<Ideal, Real>) valid = valid && ideal_.is_valid(rho, T);
     if constexpr (detail::HasValidStates<Residual, Real>) {
       valid = valid && residual_.is_valid(rho, T);
