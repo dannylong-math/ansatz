@@ -278,6 +278,11 @@ between ranks:
 
 <CppSnippet file="guides/linalg_mpi_tests.cpp" tag="pass" />
 
+Most cells need no ghost values. If the list of batches starts with these cells and says how many
+there are, as `ansatz::core::ListedCellBatches` does, the pass computes them while the ghost values are
+on their way. The results are the same, bit by bit, as for the same list with
+`{.compute_while_waiting = false}`, see `ansatz::core::PassOptions`.
+
 If a kernel fails on one rank, only that rank knows. The pass has still sent all messages, but if
 that rank then leaves out the next pass, the others wait forever. So do not return early between
 passes. Builds with assertions end the run with a message if a rank does. `and_also` runs the next one

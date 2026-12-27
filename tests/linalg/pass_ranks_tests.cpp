@@ -15,6 +15,7 @@
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/cartesian.hpp>
 
+#include "../child_process.hpp"
 #include "../pass_checks.hpp"
 #include "../pretended_nodes.hpp"
 #include "../recording_communication.hpp"
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +53,8 @@ using Box = std::array<core::GlobalIndex, 2>;
 constexpr Box large{7, 5};
 constexpr Box tiny{2, 1};
 constexpr std::array with_shared_memory{core::Sharing::shared_copy, core::Sharing::in_place};
+constexpr std::array every_sharing{core::Sharing::messages, core::Sharing::shared_copy,
+                                   core::Sharing::in_place};
 
 // The first of the two values at each node.
 template <class Nodes>
@@ -59,6 +63,9 @@ struct FirstValue {
   Nodes nodes;
   core::LocalIndex operator()(core::LocalIndex cell, int i) const { return 2 * nodes(cell, i); }
 };
+
+// Which cells a rank computes.
+enum class Cells { all, interior, others };
 
 // A periodic box of square cells. The node at the lower corner of a cell has the number of the cell.
 template <core::Communication C>
@@ -83,12 +90,30 @@ class Grid {
       }
       before_.push_back(mesh_.neighbor(cell, {-1, -1}));
     }
+    const core::LocalIndex owned = mesh_.owned_cells().end;
+    const auto is_interior = [&](core::LocalIndex cell) {
+      return before()(cell, 0) < owned and
+             std::ranges::all_of(std::views::iota(0, 8),
+                                 [&](int i) { return corners()(cell, i) < 2 * owned; });
+    };
+    for (core::LocalIndex cell = 0; cell < owned; ++cell) { interior_first_.push_back(cell); }
+    const auto rest = std::ranges::stable_partition(interior_first_, is_interior);
+    interior_cells_ = owned - static_cast<core::LocalIndex>(rest.size());
   }
 
   [[nodiscard]] const core::Context<Serial, C>& context() const { return context_; }
   template <int Lanes = 4>
   [[nodiscard]] core::CellBatches<Lanes> batches() const {
     return core::CellBatches<Lanes>(mesh_.owned_cells());
+  }
+  // The same cells, but first those that read no ghosts through corners() and before().
+  template <int Lanes = 4>
+  [[nodiscard]] core::ListedCellBatches<Lanes> interior_first(Cells which = Cells::all) const {
+    const std::span<const core::LocalIndex> all = interior_first_;
+    const auto interior = static_cast<std::size_t>(interior_cells_);
+    if (which == Cells::interior) { return {all.first(interior), interior_cells_}; }
+    if (which == Cells::others) { return {all.subspan(interior), 0}; }
+    return {all, interior_cells_};
   }
   [[nodiscard]] core::LocalIndex owned_cells() const { return mesh_.owned_cells().end; }
   [[nodiscard]] std::vector<int> neighbor_ranks() const {
@@ -164,6 +189,8 @@ class Grid {
   linalg::Layout<Serial, C> cells_;
   std::vector<core::LocalIndex> corners_;
   std::vector<core::LocalIndex> before_;
+  std::vector<core::LocalIndex> interior_first_;
+  core::LocalIndex interior_cells_ = 0;
 };
 
 double wave(core::GlobalIndex i) { return std::sin(1.7 * static_cast<double>(i)); }
@@ -188,7 +215,8 @@ struct Diffusion {
 // Two steps of an explicit method, so that the second one reads values that the first one changed.
 template <core::Communication C>
 std::vector<double> diffuse(const Box& cells, const core::LayoutOptions& options = {},
-                            C communication = C()) {
+                            C communication = C(), core::PassOptions pass = {},
+                            Cells which = Cells::all) {
   const Grid<C> grid(cells, options, std::move(communication));
   auto u = grid.on_nodes(wave);
   const auto w = grid.on_nodes(conductivity);  // of the same type as u, but another field
@@ -197,11 +225,11 @@ std::vector<double> diffuse(const Box& cells, const core::LayoutOptions& options
   for (int step = 0; step < 2; ++step) {
     residual.zero();
     const auto result = core::run_pass(
-        grid.context(), grid.batches(), Diffusion(),
+        grid.context(), grid.interior_first(which), Diffusion(),
         std::tuple{core::gather_from(u, grid.corners()), core::gather_from(u, FirstValue{grid.before()}),
                    core::gather_from(w, FirstValue{grid.before()}),
                    core::gather_from(k, grid.before())},
-        core::scatter_into<Combine::add>(residual, grid.corners()));
+        core::scatter_into<Combine::add>(residual, grid.corners()), pass);
     expect(static_cast<bool>(result));
     u += -0.1 * residual;
   }
@@ -276,6 +304,118 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       expect_same(diffuse<Single>(cells, shared), diffuse<Single>(cells), 0);
     }
   } | with_shared_memory;
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
+      "results do not depend on when ranks wait, bit by bit"_test = [](core::Sharing sharing) {
+    constexpr core::PassOptions wait_first{.compute_while_waiting = false};
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    const int rank = Mpi().rank();
+    for (const Box& cells : {large, tiny, Box{16, 16}}) {
+      // Some ranks compute only one kind of cells, starting with another rank each time.
+      for (const int first : {-1, 0, 1, 2}) {
+        const Cells which = first < 0 ? Cells::all : static_cast<Cells>((rank + first) % 3);
+        const std::vector<double> want =
+            diffuse(cells, {}, PretendedNodes(1), wait_first, which);
+        for (const int nodes : {1, 2}) {
+          // One of the ranks may also wait first when the others do not.
+          for (const int waiting : {-1, 0}) {
+            const std::vector<double> got =
+                diffuse(cells, {.sharing = sharing}, PretendedNodes(nodes),
+                        rank == waiting ? wait_first : core::PassOptions(), which);
+            expect(std::ranges::equal(got, want, {}, bits, bits))
+                << cells[0] << "x" << cells[1] << "first=" << first << "nodes=" << nodes;
+          }
+        }
+      }
+    }
+  } | every_sharing;
+
+  // One rank starts the pass only once all others have computed a batch, so they cannot have its
+  // values. Builds with assertions wait for each other at the start of a pass.
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
+      "interior batches run before the others have started"_test = [](core::Sharing sharing) {
+    if (has_assertions) {
+      expect(true);
+      return;
+    }
+    const Mpi ranks;
+    constexpr int message = 20;
+    for (int late = 0; late < ranks.size(); ++late) {
+      const Grid<Mpi> grid({16, 16}, {.sharing = sharing});
+      const auto u = grid.on_nodes(wave);
+      auto out = grid.on_nodes(zero);
+      auto want = grid.on_nodes(zero);
+      expect(grid.interior_first().interior_size() > 0) << fatal;
+      if (ranks.rank() == late) {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        for (int missing = ranks.size() - 1; missing > 0;) {
+          int is_there = 0;
+          MPI_Iprobe(MPI_ANY_SOURCE, message, MPI_COMM_WORLD, &is_there, MPI_STATUS_IGNORE);
+          if (is_there != 0) {
+            MPI_Recv(nullptr, 0, MPI_INT, MPI_ANY_SOURCE, message, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            --missing;
+          }
+          if (std::chrono::steady_clock::now() > give_up) {
+            expect(that % missing == 0) << "ranks computed nothing";
+            break;
+          }
+        }
+      }
+      bool has_told = ranks.rank() == late;
+      const auto run = [&](auto& result) {
+        return core::run_pass(
+            grid.context(), grid.interior_first(),
+            [told = &has_told, late](const auto& /*batch*/, const auto& in, auto& local) {
+              // An empty message does not wait for the other rank.
+              if (not std::exchange(*told, true)) {
+                MPI_Send(nullptr, 0, MPI_INT, late, message, MPI_COMM_WORLD);
+              }
+              local = std::get<0>(in);
+              return EvaluationError::none;
+            },
+            std::tuple{core::gather_from(u, grid.corners())},
+            core::scatter_into<Combine::add>(result, grid.corners()));
+      };
+      expect(static_cast<bool>(run(out)));
+      expect(static_cast<bool>(run(want)));  // where nobody is late
+      expect(that % grid.collect(out) == grid.collect(want));
+    }
+  } | every_sharing;
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
+      "a failure in any cell is reported once and stops nobody"_test = [](core::Sharing sharing) {
+    const Grid<Mpi> grid(large, {.sharing = sharing});
+    const Mpi& ranks = grid.context().communication();
+    const auto u = grid.on_nodes([](core::GlobalIndex i) { return static_cast<double>(i + 1); });
+    for (core::GlobalIndex bad_cell = 0; bad_cell < 35; ++bad_cell) {
+      const auto sign = grid.on_cells([&](core::GlobalIndex i) { return i == bad_cell ? -1 : 1; });
+      const auto run = [&](bool compute_while_waiting) {
+        auto out = grid.on_nodes(zero);
+        const auto result = core::run_pass(
+            grid.context(), grid.template interior_first<1>(),
+            [](const auto& /*batch*/, const auto& in, auto& local) {
+              const auto& [values, signs] = in;
+              local[0] = values[6];  // of the opposite corner, often a ghost
+              return core::any_of(signs[0] < 0) ? EvaluationError::invalid_state
+                                                : EvaluationError::none;
+            },
+            std::tuple{core::gather_from(u, grid.corners()), core::gather_from(sign, PerCell())},
+            core::scatter_into<Combine::add>(out, FirstValue{PerCell()}),
+            {.compute_while_waiting = compute_while_waiting});
+        std::array failures{result ? 0.0 : 1.0};
+        ranks.sum(failures);
+        expect(that % failures[0] == 1.0) << "cell" << bad_cell;
+        const std::vector<double> values = grid.collect(out);
+        for (core::GlobalIndex cell = 0; cell < 35; ++cell) {
+          const core::GlobalIndex node = ((cell + 1) % 7) + (7 * (((cell / 7) + 1) % 5));
+          const double want = cell == bad_cell ? 0.0 : static_cast<double>((2 * node) + 1);
+          expect(that % values[static_cast<std::size_t>(2 * cell)] == want) << "cell" << cell;
+        }
+        return result ? std::string("none") : std::string(result.error().message);
+      };
+      expect(that % run(true) == run(false));
+    }
+  } | every_sharing;
 
   // MPI libraries before version 4 do not know sockets. With others it depends on the library, and
   // on how the ranks were started.

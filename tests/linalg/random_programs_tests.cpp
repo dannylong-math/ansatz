@@ -5,6 +5,7 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/run_pass.hpp>
 #include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/vector.hpp>
 
@@ -177,14 +178,17 @@ class Program {
     }
   }
 
+  // Each rank chooses on its own, as it makes no difference to the others.
+  core::PassOptions options() { return {.compute_while_waiting = draw(own_, 0, 2) != 0}; }
+
   // Either each entry reads its neighbors, or it writes to them.
   void pass(double a, std::size_t from, double b, std::size_t to, bool writes_to_ghosts) {
     wait(from);
     wait(to);
     const auto slow = [this] { pause(own_); };
     expect(static_cast<bool>(
-        writes_to_ghosts ? cells_.add_to_neighbors(b, a, *got_[from], *got_[to], slow)
-                         : cells_.combine_neighbors(a, b, *got_[from], *got_[to], slow)));
+        writes_to_ghosts ? cells_.add_to_neighbors(b, a, *got_[from], *got_[to], slow, options())
+                         : cells_.combine_neighbors(a, b, *got_[from], *got_[to], slow, options())));
     want_[to] = neighbors(a, want_[from], b);
   }
 
@@ -193,7 +197,7 @@ class Program {
     wait(from);
     LocalResults results(ring_);
     expect(static_cast<bool>(
-        cells_.combine_neighbors(a, b, *got_[from], results, [this] { pause(own_); })));
+        cells_.combine_neighbors(a, b, *got_[from], results, [this] { pause(own_); }, options())));
     const Values all = neighbors(a, want_[from], b);
     Values want;
     for (const std::size_t place : places(ring_.owned(ring_.rank()))) { want.push_back(all[place]); }
@@ -204,7 +208,7 @@ class Program {
     wait(to);
     basis_.set(1, 2, *got_[from]);
     expect(static_cast<bool>(
-        cells_.combine_neighbors(a, b, basis_[1], *got_[to], [this] { pause(own_); })));
+        cells_.combine_neighbors(a, b, basis_[1], *got_[to], [this] { pause(own_); }, options())));
     want_[to] = neighbors(2 * a, want_[from], 2 * b);
   }
 

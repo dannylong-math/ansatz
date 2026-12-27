@@ -69,16 +69,28 @@ class RingCells {
         ends_.push_back((right * Ring::components) + c);
       }
     }
+    // The first and the last entry read ghosts, so their values come last.
+    const auto values = static_cast<ansatz::core::LocalIndex>(ends_.size() / 2);
+    constexpr ansatz::core::LocalIndex at_an_end = Ring::components;
+    for (ansatz::core::LocalIndex i = at_an_end; i < values - at_an_end; ++i) { cells_.push_back(i); }
+    interior_ = static_cast<ansatz::core::LocalIndex>(cells_.size());
+    for (ansatz::core::LocalIndex i = 0; i < values; ++i) {
+      if (i < at_an_end or i >= values - at_an_end) { cells_.push_back(i); }
+    }
   }
 
   // Adds each value of `in`, times `a` to the value before it in `out`, and times `b` to the one
   // behind it, after setting `out` to 0. This writes to ghosts.
   template <class In, class Out>
   ansatz::core::Result<void, ansatz::core::EvaluationError> add_to_neighbors(
-      double a, double b, const In& in, Out& out, const std::function<void()>& when_reading) const {
+      double a, double b, const In& in, Out& out, const std::function<void()>& when_reading,
+      ansatz::core::PassOptions options = {}) const {
     out.zero();
+    // It reads no ghosts at all, so its batches write to them before the pass waits.
+    const ansatz::core::ListedCellBatches<4> all_interior(
+        cells_, static_cast<ansatz::core::LocalIndex>(cells_.size()));
     return ansatz::core::run_pass(
-        in.layout().context(), batches(),
+        in.layout().context(), all_interior,
         [a, b, call = &when_reading](const auto& /*batch*/, const auto& reads, auto& ends) {
           (*call)();
           ends[0] = a * std::get<0>(reads)[0];
@@ -86,7 +98,7 @@ class RingCells {
           return ansatz::core::EvaluationError::none;
         },
         std::tuple{ansatz::core::gather_from(in, Itself())},
-        ansatz::core::scatter_into<ansatz::core::Combine::add>(out, Ends{ends_.data()}));
+        ansatz::core::scatter_into<ansatz::core::Combine::add>(out, Ends{ends_.data()}), options);
   }
 
   // Sets each value of `out` to `a` times the value before it and `b` times the one behind it.
@@ -94,7 +106,8 @@ class RingCells {
   template <class In, class Out>
   ansatz::core::Result<void, ansatz::core::EvaluationError> combine_neighbors(
       double a, double b, const In& in, Out& out,
-      const std::function<void()>& when_reading = [] {}) const {
+      const std::function<void()>& when_reading = [] {},
+      ansatz::core::PassOptions options = {}) const {
     using T = typename Out::value_type;
     out.zero();
     return ansatz::core::run_pass(
@@ -109,7 +122,7 @@ class RingCells {
           return ansatz::core::EvaluationError::none;
         },
         std::tuple{ansatz::core::gather_from(in, Ends{ends_.data()})},
-        ansatz::core::scatter_into<ansatz::core::Combine::add>(out, Itself()));
+        ansatz::core::scatter_into<ansatz::core::Combine::add>(out, Itself()), options);
   }
 
   // Sets each value of `out` to the one before it in `first` plus 100 times the one behind it in
@@ -133,10 +146,9 @@ class RingCells {
   }
 
  private:
-  [[nodiscard]] ansatz::core::CellBatches<4> batches() const {
-    const auto values = static_cast<ansatz::core::LocalIndex>(ends_.size() / 2);
-    return ansatz::core::CellBatches<4>({.begin = 0, .end = values});
-  }
+  [[nodiscard]] ansatz::core::ListedCellBatches<4> batches() const { return {cells_, interior_}; }
 
   std::vector<ansatz::core::LocalIndex> ends_;
+  std::vector<ansatz::core::LocalIndex> cells_;  // one for each value, those without ghosts first
+  ansatz::core::LocalIndex interior_ = 0;        // how many of them read no ghosts
 };
