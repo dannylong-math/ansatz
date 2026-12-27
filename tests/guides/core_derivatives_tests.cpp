@@ -61,6 +61,26 @@ struct SolveTemperature {
 constexpr core::WithDerivative temperature{SolveTemperature{}};
 //! [own-derivative]
 
+//! [loop]
+#include <ansatz/core/for_each.hpp>
+
+#include <vector>
+
+// The derivative of the pressure by the temperature [Pa/K] at each point.
+core::Result<void, core::EvaluationError>
+pressure_slopes(const core::Context<>& context, const std::vector<double>& concentrations,
+                const std::vector<double>& temperatures, std::vector<double>& slopes) {
+  const auto points = static_cast<core::LocalIndex>(slopes.size());
+  return core::for_each(context, {.begin = 0, .end = points},
+                        [c = concentrations.data(), T = temperatures.data(),
+                         out = slopes.data()](core::LocalIndex i) {
+                          const auto at_point = [&](double x) { return pressure(c[i], x); };
+                          out[i] = core::jvp(at_point, T[i], 1.0).derivative;
+                          return core::EvaluationError::none;
+                        });
+}
+//! [loop]
+
 namespace {
 using namespace boost::ut;
 
@@ -73,6 +93,15 @@ const suite<"core guide derivatives"> core_guide_derivatives_suite = [] {
     const double e = 500 * (a + b * 500 / 2);
     expect(approx(temperature(e), 500.0, 1e-9));
     expect(approx(core::gradient(temperature, e), 1 / (a + b * 500), 1e-15));
+  };
+
+  tag("fn:ansatz::core::for_each") / tag("fn:ansatz::core::jvp") /
+      "the slopes of the pressure at all points"_test = [] {
+    const core::Context context;
+    std::vector<double> slopes(2);
+    expect(static_cast<bool>(pressure_slopes(context, {40, 50}, {300, 900}, slopes)));
+    expect(approx(slopes[0], 40 * R, 1e-9));
+    expect(approx(slopes[1], 50 * R, 1e-9));
   };
 
   tag("fn:ansatz::core::jvp") / "the heat capacity is the constant of the model"_test = [] {

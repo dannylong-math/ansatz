@@ -10,9 +10,9 @@
 #   ansatz_test(solve_tests.cpp DERIVATIVES LIBRARIES ansatz::solve)
 #
 # Enzyme relies on the optimizer and can crash the compiler without it, so such a file is
-# only built if ANSATZ_DERIVATIVE_TESTS is on, as in the presets release, checked and coverage. It
-# also gets the CTest label "derivatives" and links to ansatz::derivatives. Tests of the
-# same code that need no derivatives go in a file of their own, so that they run in every
+# only built if ANSATZ_DERIVATIVE_TESTS is on, as in the presets release, checked and coverage.
+# The preset tsan builds one of them, which uses threads. It also gets the CTest label
+# "derivatives" and links to ansatz::derivatives. Tests of the same code that need no derivatives go in a file of their own, so that they run in every
 # preset.
 #
 # A file whose tests run on several MPI ranks lists how many:
@@ -203,6 +203,13 @@ if(ANSATZ_DERIVATIVE_TESTS)
 endif()
 ansatz_test(derivatives_in_loops_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::core misaligned_malloc)
+block()
+  if(CPP_CHECKS STREQUAL "tsan") # the only derivatives there, with the optimizer that they need
+    set(ANSATZ_DERIVATIVE_TESTS ON)
+    set_source_files_properties(derivatives_in_threads_tests.cpp PROPERTIES COMPILE_OPTIONS -O2)
+  endif()
+  ansatz_test(derivatives_in_threads_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
+endblock()
 ansatz_test(derivatives_native_tests.cpp DERIVATIVES LIBRARIES ansatz::core misaligned_malloc)
 ansatz_test(ideal_gas_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::core misaligned_malloc)
