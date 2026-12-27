@@ -1,10 +1,12 @@
 #include <boost/ut.hpp>
+#include <ansatz/core/math.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/tensor/point_evaluator.hpp>
 #include <ansatz/tensor/point_fields.hpp>
 
 #include "../allocation_counter.hpp"
+#include "../child_process.hpp"
 #include "cell_support.hpp"
 
 #include <algorithm>
@@ -96,6 +98,47 @@ double difference(const List& got, const List& want) {
   return largest > 0 ? error / largest : error;
 }
 
+// Checks (u, E^T W s) = (E u, W s), where E evaluates the targets at scattered points and W holds
+// their weights.
+template <class C, eval::TargetSet auto targets>
+void check_transpose(const char* name) {
+  using Real = C::Real;
+  using Fields = Evaluator<C, 7>::template Fields<targets>;
+  const auto points = Points<C>::scattered();
+  const auto evaluator = points.template evaluator<7>();
+  const auto u = polynomial_at_nodes<C>();
+  const Fields evaluated = evaluator.evaluate(targets, u);
+  Fields stored;
+  Real at_points{};
+  Real size{};
+  for (std::size_t q = 0; q < 7; ++q) {
+    typename Fields::Output out;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      out[i] = static_cast<float>((5 * q + 3 * i) % 11) - 4.5F;
+      Real volume = points.weights[q];
+      for (std::size_t d = 0; d < C::dimension; ++d) {
+        for (int l = 0; l < lanes<Real>; ++l) {
+          set_lane(volume, l, lane(volume, l) * C::length(d, l));
+        }
+      }
+      const Real term = volume * out[i] * evaluated.read(q)[i];
+      at_points += term;
+      size += ansatz::core::abs(term);
+    }
+    stored.store(q, out);
+  }
+  typename C::Evaluator::CellValues integrated{};
+  evaluator.integrate(targets, stored, integrated);
+  Real at_nodes{};
+  for (std::size_t i = 0; i < u.size(); ++i) { at_nodes += u[i] * integrated[i]; }
+  for (int l = 0; l < lanes<Real>; ++l) {
+    // The size is 0 for the gradient of a constant.
+    expect(approx(lane(at_nodes, l), lane(at_points, l),
+                  10 * tolerance<Real> * (lane(size, l) + 1e-3)))
+        << name << "lane=" << l;
+  }
+}
+
 // The memory is that of the largest number of points, for 3 components and 4 lanes of double.
 using Example = Evaluator<Cell<MorePoints, 3, 3, Simd<double, 4>>, 10>;
 static_assert(Example::scratch_bytes<eval::value, eval::divergence> == (3 + 1) * 10 * 4 * 8);
@@ -126,6 +169,12 @@ const suite<"point evaluator"> point_evaluator_suite = [] {
                  tolerance<Real>);
         }
         expect(that % difference(got_numbers, want_numbers) < tolerance<Real>) << "evaluate";
+
+        typename C::Evaluator::CellValues got_integrals{};
+        typename C::Evaluator::CellValues want_integrals{};
+        anywhere.integrate(both, got, got_integrals);
+        on_grid.integrate(both, want, want_integrals);
+        expect(that % difference(got_integrals, want_integrals) < tolerance<Real>) << "integrate";
       } |
       all_cells{};
 
@@ -160,8 +209,19 @@ const suite<"point evaluator"> point_evaluator_suite = [] {
       } |
       all_cells{};
 
-  tag("fn:ansatz::tensor::PointEvaluator::evaluate") / "adds up the divergence"_test =
+  tag("fn:ansatz::tensor::PointEvaluator::integrate") / "is the transpose of evaluate"_test =
       []<class C>() {
+        check_transpose<C, eval::value>("value");
+        check_transpose<C, eval::gradient>("gradient");
+        check_transpose<C, eval::value + eval::gradient>("both");
+      } |
+      all_cells{};
+
+  tag("fn:ansatz::tensor::PointEvaluator::integrate") /
+      tag("fn:ansatz::tensor::PointEvaluator::evaluate") / "handles the divergence"_test =
+      []<class C>() {
+        check_transpose<C, eval::divergence>("divergence");
+        check_transpose<C, eval::divergence + eval::gradient + eval::value>("all");
         const auto points = Points<C>::scattered();
         const auto evaluator = points.template evaluator<7>();
         const auto u = polynomial_at_nodes<C>();
@@ -178,13 +238,116 @@ const suite<"point evaluator"> point_evaluator_suite = [] {
       } |
       cells_with_divergence{};
 
+  tag("fn:ansatz::tensor::PointEvaluator::sum") /
+      tag("fn:ansatz::tensor::PointEvaluator::for_each_point") / "take each point once"_test = [] {
+    using C = Cell<MorePoints, 3, 1, double>;
+    const auto points = Points<C>::scattered();
+    const auto evaluator = points.evaluator<9>();
+    std::array<int, 9> calls{};
+    expect(that % evaluator.sum([](std::size_t q) { return static_cast<int>(q) + 1; }) == 28);
+    evaluator.for_each_point([&](std::size_t q) { ++calls[q]; });
+    expect(that % calls == std::array{1, 1, 1, 1, 1, 1, 1, 0, 0});
+    using Vector = SmallVector<double, 2>;
+    const Vector several = evaluator.sum([](std::size_t q) { return Vector(1, 2.0 * q); });
+    expect(that % several[0] == 7.0);
+    expect(that % several[1] == 42.0);
+  };
+
+  tag("fn:ansatz::tensor::PointEvaluator::for_each_point") /
+      "replaces what was evaluated at every point"_test = [] {
+    using C = Cell<MorePoints, 2, 2, Simd<double, 4>>;
+    const auto points = Points<C>::scattered();
+    const auto evaluator = points.evaluator<9>();
+    auto fields = evaluator.evaluate(eval::value, polynomial_at_nodes<C>());
+    const auto before = fields;
+    using Fields = decltype(fields);
+    evaluator.for_each_point(fields, [](const Fields::Input& in) {
+      Fields::Output out;
+      out.set_source(3 * in.value());
+      return out;
+    });
+    evaluator.for_each_point([&](std::size_t q) {
+      expect(ansatz::core::all_of(fields.value(q)[0] == 3 * before.value(q)[0])) << q;
+      expect(ansatz::core::all_of(fields.value(q)[1] == 3 * before.value(q)[1])) << q;
+    });
+  };
+
+  tag("fn:ansatz::tensor::PointEvaluator") / "rejects more points than it has room for"_test = [] {
+    expect_asserts("max_point_count", [] {
+      const auto points = Points<Cell<MorePoints, 2, 1, double>>::scattered();
+      static_cast<void>(points.evaluator<6>());
+    });
+  };
+
+  // The part of each cell with x < cut, which differs between lanes: a third point is only needed
+  // in the last lane, and gets the weight 0 in the others. The first lane has no part at all.
+  tag("fn:ansatz::tensor::PointEvaluator") / "integrates over other parts in each lane"_test = [] {
+    using Real = Simd<double, 4>;
+    using C = Cell<LagrangeBasis<Lobatto, 3, Gauss, 3>, 1, 1, Real>;
+    constexpr std::array cuts{0.0, 1.0, 0.375, 0.75};
+    Points<C> points{.places = std::vector<SmallVector<Real, 1>>(3),
+                     .weights = std::vector<Real>(3)};
+    for (int l = 0; l < 4; ++l) {
+      const double cut = cuts[static_cast<std::size_t>(l)];
+      const auto two = Gauss::quadrature<2>();
+      const auto three = Gauss::quadrature<3>();
+      for (std::size_t q = 0; q < 3; ++q) {
+        const bool used = l == 3 or q < 2;
+        const double x = l == 3 ? three.nodes[q] : two.nodes[used ? q : 0];
+        const double weight = l == 3 ? three.weights[q] : two.weights[used ? q : 0];
+        set_lane(points.places[q][0], l, cut > 0 ? cut * x : 0.5);
+        set_lane(points.weights[q], l, used ? cut * weight : 0.0);
+      }
+    }
+    const auto evaluator = points.evaluator<8>();
+    const C::Evaluator::CellValues squares{0, 0.25, 1};  // x^2
+    auto fields = evaluator.evaluate(eval::value, squares);
+    const Real sum =
+        evaluator.sum([&](std::size_t q) { return evaluator.weight(q) * fields.value(q)[0]; });
+    C::Evaluator::CellValues out{100, 0, 0};
+    evaluator.integrate(eval::value, fields, out);
+    for (int l = 0; l < 4; ++l) {
+      const double cut = cuts[static_cast<std::size_t>(l)];
+      const double want = C::length(0, l) * cut * cut * cut / 3;
+      expect(approx(lane(sum, l), want, 1e-14)) << l;
+      expect(approx(lane(out[0] + out[1] + out[2], l), 100 + want, 1e-12)) << l << "is added";
+    }
+  };
+
+  tag("fn:ansatz::tensor::PointEvaluator") / "a cell may have no points"_test = [] {
+    using C = Cell<MorePoints, 2, 2, Simd<double, 4>>;
+    const Points<C> none;
+    const auto evaluator = none.evaluator<5>();
+    expect(that % evaluator.point_count() == 0U);
+    const auto u = polynomial_at_nodes<C>();
+    constexpr auto all = eval::value + eval::gradient + eval::divergence;
+    auto fields = evaluator.evaluate(all, u);
+    int calls = 0;
+    evaluator.for_each_point([&](std::size_t /*q*/) { ++calls; });
+    evaluator.for_each_point(fields, [&](const decltype(fields)::Input& /*in*/) {
+      ++calls;
+      return decltype(fields)::Output();
+    });
+    const auto sum = evaluator.sum([&](std::size_t q) {
+      ++calls;
+      return evaluator.weight(q);
+    });
+    expect(that % calls == 0);
+    expect(ansatz::core::all_of(sum == Simd<double, 4>(0)));
+    auto out = u;
+    evaluator.integrate(all, fields, out);
+    expect(that % difference(out, u) == 0.0);
+  };
+
   tag("fn:ansatz::tensor::PointEvaluator") / "allocates nothing"_test = [] {
     using C = Cell<MorePoints, 3, 3, Simd<double, 4>>;
     const auto points = Points<C>::scattered();
     const auto u = polynomial_at_nodes<C>();
+    auto out = u;
     expect(that % count_allocations([&] {
       const auto evaluator = points.evaluator<7>();
-      static_cast<void>(evaluator.evaluate(eval::value + eval::gradient, u));
+      const auto fields = evaluator.evaluate(eval::value + eval::gradient, u);
+      evaluator.integrate(eval::value + eval::gradient, fields, out);
     }) == 0);
   };
 };

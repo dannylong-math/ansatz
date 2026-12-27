@@ -36,14 +36,22 @@ consteval std::array<T, Nodes> node_scales(const linalg::SmallVector<double, Nod
 
 } // namespace detail
 
-/// Turns the values of a field at the nodes of a cell into values, gradients and the divergence at
-/// points that are given while the program runs.
+/// Does what `ansatz::tensor::CellEvaluator` does, at points that are given while the program runs.
 ///
 /// The points need not form a grid. For example, those in the part of a cell on one side of a
-/// curved wall do not.
+/// curved wall do not. The members have the same names and meanings as those of `CellEvaluator`, so
+/// a kernel with the evaluator as a template parameter works with both:
+///
+/// ```cpp
+/// using InCells = tensor::CellEvaluator<Basis, 3, 1, Real>;
+/// using InCutCells = tensor::PointEvaluator<Basis, 3, 1, Real, 200>;
+/// const Laplace<InCells> in_cells{InCells(lengths)};
+/// // Usually in a loop, as each batch of cells has points of its own.
+/// const Laplace<InCutCells> in_cut_cells{InCutCells(lengths, places, weights)};
+/// ```
 ///
 /// The largest number of points is fixed at compile time, as it gives the size of the scratch
-/// memory. The number of points can be anything up to it, also 0.
+/// memory. The number of points can be anything up to it, also 0: integrals and sums are then 0.
 ///
 /// With `Simd`, each lane has places and weights of its own, but the number of points is the same.
 /// A lane with fewer points than others gets more with the weight 0. The functions of a kernel are
@@ -160,6 +168,43 @@ public:
     }
   }
 
+  /// Calls a function for each point.
+  ///
+  /// @param function Called as `function(q)` with the number of the point. It may only change
+  ///   results of its own point.
+  template <std::invocable<std::size_t> Function>
+  ANSATZ_FUNCTION void for_each_point(const Function& function) const {
+    for (std::size_t q = 0; q < point_count(); ++q) function(q);
+  }
+
+  /// Replaces what was evaluated at each point by what a function makes of it.
+  ///
+  /// @param[in,out] fields What was evaluated, then what to integrate.
+  /// @param function Called as `function(in)` with a `Fields::Input`. Returns a `Fields::Output`.
+  template <auto Read, auto Write, class Function>
+    requires std::same_as<
+        std::invoke_result_t<const Function&, const typename Fields<Read, Write>::Input&>,
+        typename Fields<Read, Write>::Output>
+  ANSATZ_FUNCTION void for_each_point(Fields<Read, Write>& fields,
+                                      const Function& function) const {
+    for (std::size_t q = 0; q < point_count(); ++q) fields.store(q, function(fields.read(q)));
+  }
+
+  /// Adds what a function returns for each point.
+  ///
+  /// @param function Called as `function(q)` with the number of the point, also for points whose
+  ///   weight is 0. It returns a number, or something else with `+=` whose default is 0, such as a
+  ///   `linalg::SmallVector`.
+  /// @return The sum, without any weights but those that the function includes. 0 without points.
+  template <std::invocable<std::size_t> Function>
+    requires detail::Summable<std::invoke_result_t<const Function&, std::size_t>> &&
+             std::default_initializable<std::invoke_result_t<const Function&, std::size_t>>
+  [[nodiscard]] ANSATZ_FUNCTION auto sum(const Function& function) const {
+    std::invoke_result_t<const Function&, std::size_t> total{};
+    for (std::size_t q = 0; q < point_count(); ++q) total += function(q);
+    return total;
+  }
+
   /// The weight of a point in an integral over the cell.
   ///
   /// @param q Number of the point.
@@ -168,6 +213,29 @@ public:
   [[nodiscard]] ANSATZ_FUNCTION Real weight(std::size_t q) const {
     assert(q < point_count());
     return weights_[q] * volume_;
+  }
+
+  /// Integrates what was stored at the points, multiplied with each test function.
+  ///
+  /// This is the transpose of `evaluate`, as for a `CellEvaluator`.
+  ///
+  /// @param targets What the result is tested with, a sum of tags. It may be a part of what can be
+  ///   stored.
+  /// @param fields What was stored.
+  /// @param[in,out] out The integrals are added to these numbers, one for each value at the nodes.
+  /// @pre At each point, something was stored for each of the targets.
+  template <eval::TargetSet Targets, auto Read, auto Write>
+    requires(Write.contains(Targets{}))
+  ANSATZ_FUNCTION void integrate([[maybe_unused]] Targets targets,
+                                 const Fields<Read, Write>& fields, CellValues& out) const {
+    for (std::size_t q = 0; q < point_count(); ++q) {
+      const Functions functions = functions_at(q);
+      for (std::size_t c = 0; c < component_count; ++c) {
+        integrate_from<0, values, Targets{}>(
+            functions, fields, q, c,
+            std::span(out).subspan(c * node_count).template first<node_count>());
+      }
+    }
   }
 
 private:
@@ -269,6 +337,53 @@ private:
           go_on(std::integral_constant<std::size_t, Axis>(), functions.derivatives[Axis]);
         }
         if (!detail::needs_values_after<dimension>(targets, Axis, c)) return;
+      }
+      go_on(std::integral_constant<std::size_t, Part>(), functions.values[Axis]);
+    }
+  }
+
+  /// Integrates at one point along the directions from `Axis` on. The reverse of `evaluate_from`.
+  ///
+  /// @tparam Axis The first of these directions.
+  /// @tparam Part What `out` is multiplied with later: derivatives along an earlier direction, or
+  ///   `values`.
+  /// @tparam Targets What to integrate.
+  /// @param functions The functions of the basis at the point.
+  /// @param fields What is stored at the points.
+  /// @param q The point.
+  /// @param c The component.
+  /// @param[in,out] out The results are added to it.
+  template <std::size_t Axis, std::size_t Part, auto Targets, class PointResults>
+  ANSATZ_FUNCTION void integrate_from(const Functions& functions, const PointResults& fields,
+                                      std::size_t q, std::size_t c,
+                                      std::span<Real, rest_count<Axis>> out) const {
+    if constexpr (Axis == dimension) {
+      if constexpr (Part == values) {
+        if constexpr (Targets.contains(eval::value)) out[0] += fields.values(c)[q] * weight(q);
+      } else {
+        if constexpr (Targets.contains(eval::gradient)) {
+          out[0] += fields.derivatives(c, Part)[q] * weight(q);
+        }
+        if constexpr (Targets.contains(eval::divergence)) {
+          if (c == Part) out[0] += fields.divergences()[q] * weight(q);
+        }
+      }
+    } else {
+      const auto go_on = [&]<std::size_t Next>(std::integral_constant<std::size_t, Next> /*part*/,
+                                               const Line& line) {
+        std::array<Real, rest_count<Axis + 1>> in{};
+        integrate_from<Axis + 1, Next, Targets>(functions, fields, q, c, in);
+        for (std::size_t rest = 0; rest < in.size(); ++rest) {
+          for (std::size_t i = 0; i < line_nodes; ++i) {
+            out[rest * line_nodes + i] += line[i] * in[rest];
+          }
+        }
+      };
+      if constexpr (Part == values) {
+        if (detail::needs<dimension>(Targets, Axis, c)) {
+          go_on(std::integral_constant<std::size_t, Axis>(), functions.derivatives[Axis]);
+        }
+        if (!detail::needs_values_after<dimension>(Targets, Axis, c)) return;
       }
       go_on(std::integral_constant<std::size_t, Part>(), functions.values[Axis]);
     }
