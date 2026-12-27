@@ -57,6 +57,9 @@ struct CompressibleFlowParameters {
 /// phys::CellResidual residual(physics, space, layout);
 /// ```
 ///
+/// For implicit steps in units in which the unknowns differ in size, such as SI units, give the time
+/// stepper `FlowErrorWeights`.
+///
 /// A residual fails with `core::EvaluationError::invalid_state` if the fluid cannot be in the state
 /// at a quadrature point, such as one with a negative density.
 ///
