@@ -50,6 +50,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -171,20 +172,32 @@ struct StepStatistics {
   /// The shift of the step, which is 1 / `dt`, as a fraction of the one at the last update of the
   /// preconditioner. 1 before the first update.
   double shift_ratio_since_update = 1;
+  /// What an old state of the preconditioner costs: the linear iterations in all steps since the
+  /// last `update_state`, without those that would have been enough at the rate of the first solve
+  /// after it. The rate is the number of linear iterations for each nonlinear one. Solves that fail
+  /// do not count. Can be negative.
+  double extra_linear_iterations = 0;
 };
 
 /// The default schedule for `update_state` of a preconditioner: the state is updated when its data
-/// have a certain age. See `TimeStepper::add_preconditioner`.
+/// have a certain age, or when they have cost too many linear iterations. See
+/// `TimeStepper::add_preconditioner`.
 struct UpdateStateIfOutdated {
   /// Largest number of steps with the same data. The default is that of SUNDIALS.
   std::size_t max_age = 51;
+  /// Largest number of linear iterations that old data may cost before an update, see
+  /// `StepStatistics::extra_linear_iterations`. An update should take about as long as this many
+  /// iterations, so choose more if it is expensive.
+  // TODO(benchmarks): measure with real preconditioners.
+  double max_extra_iterations = 50;
 
-  /// Whether the data are too old for the next step.
+  /// Whether the data are too old for the next step, or too expensive to keep.
   ///
   /// @param statistics The progress of the time stepper.
   /// @return Whether an update is due.
   [[nodiscard]] bool is_due(const StepStatistics& statistics) const {
-    return statistics.steps_since_state_update >= max_age;
+    return statistics.steps_since_state_update >= max_age ||
+           statistics.extra_linear_iterations >= max_extra_iterations;
   }
 };
 
@@ -436,6 +449,10 @@ public:
   /// The solver has no part in this, so a schedule of its own, such as that of
   /// `ansatz::nonlin::NewtonSolver::set_refresh_schedule`, does not matter here.
   ///
+  /// By default, a state is kept until it has cost about 50 linear iterations more than a new one,
+  /// see `UpdateStateIfOutdated`. If an update takes much longer than that, or much less, change
+  /// this.
+  ///
   /// The schedules get the statistics with the size of the step to come. All ranks have to get the
   /// same answers.
   ///
@@ -667,6 +684,9 @@ private:
     bool is_missing = true; ///< Whether both are due, whatever the schedules say.
     double last_shift = 0;  ///< The shift of the last update.
     double last_time = 0;   ///< The time of the last update of the state.
+    /// Linear iterations for each nonlinear one in the first solve after the last update of the
+    /// state. Empty before it.
+    std::optional<double> new_rate;
     /// Whether a solve of this step failed with an old preconditioner.
     bool is_suspect = false;
   };
@@ -1053,8 +1073,21 @@ private:
     updates_.last_shift = shift;
     if (updates_state) updates_.last_time = planned.time;
     statistics_.shift_ratio_since_update = 1;
-    if (updates_state) statistics_.steps_since_state_update = 0;
+    if (updates_state) {
+      statistics_.steps_since_state_update = 0;
+      statistics_.extra_linear_iterations = 0;
+      updates_.new_rate.reset();
+    }
     return core::ok();
+  }
+
+  /// Adds up what the last solve, which succeeded, took longer than one with a new preconditioner.
+  void count_extra_iterations() {
+    const auto nonlinear = static_cast<double>(statistics_.nonlinear_iterations_last_step);
+    const auto linear = static_cast<double>(statistics_.linear_iterations_last_step);
+    if (!updates_.state || nonlinear == 0) return;
+    if (!updates_.new_rate) updates_.new_rate = linear / nonlinear;
+    statistics_.extra_linear_iterations += linear - *updates_.new_rate * nonlinear;
   }
 
   /// Tries a step with `Method::backward_euler`.
@@ -1087,6 +1120,7 @@ private:
       solved = solve_step(u, planned);
     }
     if (!solved) return solved;
+    count_extra_iterations();
     return finish_step(planned.time, next, u);
   }
 
