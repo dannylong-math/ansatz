@@ -24,14 +24,15 @@ namespace ansatz::linalg::detail {
 // How the iterations between two computed residuals ended.
 struct CycleEnd {
   // Why the method cannot continue, as the end of a sentence that starts with its name. Empty if it
-  // can. If the cycle made progress, another one is tried nevertheless.
+  // can. If the cycle made progress, another one is tried nevertheless, unless this is final.
   std::string_view obstacle;
+  bool is_final = false;
   // Whether the limit of the iterations came too early to expect progress.
   bool is_cut_short = false;
 };
 
-// A solve that runs in cycles. Each one iterates with an estimate of the residual, then the residual
-// is computed from the new solution. Only that decides whether the system is solved.
+// A solve that runs in cycles. Each one iterates with an estimate of the residual, then the
+// residual is computed from the new solution. Only that decides whether the system is solved.
 //
 // All ranks do the same with the same numbers.
 template <core::DistributedVector V>
@@ -83,7 +84,7 @@ public:
       if (norm <= tolerance) break;
       const CycleEnd& end = ended.value();
       const bool is_out_of_iterations = statistics.step == max_iterations_;
-      if (!has_progress && !end.obstacle.empty()) {
+      if (!end.obstacle.empty() && (end.is_final || !has_progress)) {
         return failure(LinearSolveError::breakdown, end.obstacle, tolerance);
       }
       if (!has_progress && !(is_out_of_iterations && end.is_cut_short)) {
