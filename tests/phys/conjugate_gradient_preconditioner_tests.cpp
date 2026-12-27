@@ -26,7 +26,7 @@ using namespace boost::ut;
 using namespace implicit_simulation;
 
 using Line = Simulation<1, 1>;
-using Preconditioner = phys::ConjugateGradientPreconditioner<Line::Residual>;
+using Preconditioner = phys::ConjugateGradientPreconditioner<Line::Diffusion>;
 static_assert(ode::Preconditioner<Preconditioner, Line::Vector>);
 static_assert(ode::HasStateUpdate<Preconditioner, Line::Vector>);
 static_assert(ode::HasShiftUpdate<Preconditioner>);

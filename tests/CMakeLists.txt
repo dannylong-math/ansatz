@@ -135,7 +135,9 @@ function(ansatz_test source)
   if(arg_RANKS)
     if(arg_NDEBUG) # not with a main that has assertions, as both hold the same inline functions
       target_sources(${name} PRIVATE mpi_main.cpp)
-      target_link_libraries(${name} PRIVATE test_main ansatz::core_mpi ${arg_LIBRARIES})
+      # Not test_main itself: for an inline function in its file, the linker may take its main too.
+      target_link_libraries(${name} PRIVATE
+        $<COMPILE_ONLY:test_main> Boost::ut ansatz::core_mpi ${arg_LIBRARIES})
     else()
       target_link_libraries(${name} PRIVATE test_main_mpi ${arg_LIBRARIES})
     endif()
@@ -421,11 +423,19 @@ ansatz_test(phys/conjugate_gradient_preconditioner_tests.cpp DERIVATIVES
 ansatz_test(phys/failures_mpi_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::phys)
 ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
+ansatz_test(phys/flux_jacobian_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/flux_jacobian_tests.cpp DERIVATIVES
             LIBRARIES ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/implicit_advection_diffusion_runs_tests.cpp DERIVATIVES
             LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
                       ansatz::tensor)
+ansatz_test(phys/implicit_steps_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
+                      ansatz::phys)
+ansatz_test(phys/implicit_steps_mpi_tests.cpp DERIVATIVES NDEBUG RANKS 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
+                      ansatz::phys)
 ansatz_test(phys/implicit_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/jacobian_products_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/lumped_mass_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
