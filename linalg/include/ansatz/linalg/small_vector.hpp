@@ -210,9 +210,11 @@ public:
   [[nodiscard]] ANSATZ_FUNCTION T weighted_max_norm(const SmallVector& weights) const {
     T largest = 0;
     for (std::size_t i = 0; i < N; ++i) {
-      const T scaled = core::abs(values_[i] * weights.values_[i]);
+      // Enzyme marks derivatives as never NaN. Both comparisons need a number without that mark, or
+      // Clang 23 replaces a NaN in `largest` by the next value.
+      const T scaled = core::detail::with_unknown_origin(core::abs(values_[i] * weights[i]));
       // A comparison with NaN is false, so core::max would lose one.
-      largest = core::select(scaled > largest || core::is_nan(scaled), scaled, largest);
+      largest = core::select(scaled > largest || scaled != scaled, scaled, largest);
     }
     return largest;
   }
