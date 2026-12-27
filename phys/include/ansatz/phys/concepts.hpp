@@ -96,6 +96,14 @@ struct ImplicitList {
     return physics.implicit_residual_steps(t);
   }
 };
+struct JvpList {
+  static auto get(auto& physics) -> decltype(physics.jvp_steps()) {
+    return physics.jvp_steps();
+  }
+  static auto get(auto& physics, double t) -> decltype(physics.jvp_steps(t)) {
+    return physics.jvp_steps(t);
+  }
+};
 
 template <class P, class List>
 concept HasStepsInTime = requires(const P& physics, double t) {
@@ -131,6 +139,8 @@ concept HasStepsOrNone =
 /// - `implicit_residual_steps()` returns those that compute \f$F(t, u, \dot u)\f$, for implicit
 ///   time stepping. A method has at least one of the two lists. With both, the same object serves
 ///   explicit and implicit runs.
+/// - `jvp_steps()` returns the steps for a product of the Jacobian of the implicit residual with a
+///   vector, which implicit time stepping needs.
 /// - `setup_steps()` is optional. It returns steps that run once before the first residual, and
 ///   again after a change of the size. They compute auxiliary fields that do not depend on the
 ///   state, such as a mass matrix, and can use no other fields.
@@ -148,6 +158,7 @@ concept CellPhysics = core::RealNumber<typename P::value_type> && requires(const
 } && (detail::HasSteps<P, detail::ExplicitList> || detail::HasSteps<P, detail::ImplicitList>) &&
                       detail::HasStepsOrNone<P, detail::SetupList> &&
                       detail::HasStepsOrNone<P, detail::ExplicitList> &&
-                      detail::HasStepsOrNone<P, detail::ImplicitList>;
+                      detail::HasStepsOrNone<P, detail::ImplicitList> &&
+                      detail::HasStepsOrNone<P, detail::JvpList>;
 
 } // namespace ansatz::phys

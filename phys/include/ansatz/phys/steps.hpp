@@ -24,10 +24,11 @@ namespace ansatz::phys {
 /// Names of the fields that `ansatz::phys::CellResidual` provides. Each name is a type, with a
 /// constant for calls.
 ///
-/// | Steps | `state` | `time_derivative` | `output` |
-/// | --- | --- | --- | --- |
-/// | `explicit_residual_steps` | \f$u\f$ | | \f$\dot u\f$ |
-/// | `implicit_residual_steps` | \f$u\f$ | \f$\dot u\f$ | \f$F(t, u, \dot u)\f$ |
+/// | Steps | `state` | `time_derivative` | `state_change` | `time_derivative_change` | `output` |
+/// | --- | --- | --- | --- | --- | --- |
+/// | `explicit_residual_steps` | \f$u\f$ | | | | \f$\dot u\f$ |
+/// | `implicit_residual_steps` | \f$u\f$ | \f$\dot u\f$ | | | \f$F(t, u, \dot u)\f$ |
+/// | `jvp_steps` | \f$u\f$ | \f$\dot u\f$ | \f$v\f$ | \f$\dot v\f$ | \f$\frac{\partial F}{\partial u} v + \frac{\partial F}{\partial \dot u} \dot v\f$ |
 namespace field {
 
 /// Type of `state`.
@@ -39,6 +40,16 @@ inline constexpr State state;
 struct TimeDerivative {};
 /// The time derivative of the state in an implicit residual, where it is an input.
 inline constexpr TimeDerivative time_derivative;
+
+/// Type of `state_change`.
+struct StateChange {};
+/// The direction in which a product with the Jacobian changes the state.
+inline constexpr StateChange state_change;
+
+/// Type of `time_derivative_change`.
+struct TimeDerivativeChange {};
+/// The change of the time derivative that belongs to `state_change`.
+inline constexpr TimeDerivativeChange time_derivative_change;
 
 /// Type of `output`.
 struct Output {};

@@ -39,6 +39,17 @@ struct ResidualKernel {
   }
 };
 
+struct ProductKernel {
+  double time;
+  EvaluationError operator()(const auto& /*batch*/, const auto& in, auto& out) const {
+    const auto& [u, v, v_dot] = in;
+    const auto flux = time * ((2.0 * u[1] + 1.0) * v[1] - (2.0 * u[0] + 1.0) * v[0]);
+    out[0] = 0.5 * v_dot[0] - flux;
+    out[1] = 0.5 * v_dot[1] + flux;
+    return EvaluationError::none;
+  }
+};
+
 struct Method {
   using value_type = double;
   static constexpr int component_count = 1;
@@ -48,6 +59,13 @@ struct Method {
   [[nodiscard]] static auto implicit_residual_steps(double t) {
     return std::tuple(phys::cell_pass<core::Combine::add>(
         ResidualKernel{t}, phys::reads(phys::field::state, phys::field::time_derivative),
+        phys::field::output));
+  }
+  [[nodiscard]] static auto jvp_steps(double t) {
+    return std::tuple(phys::cell_pass<core::Combine::add>(
+        ProductKernel{t},
+        phys::reads(phys::field::state, phys::field::state_change,
+                    phys::field::time_derivative_change),
         phys::field::output));
   }
 };
@@ -63,6 +81,19 @@ inline std::vector<double> residual(double t, const std::vector<double>& u,
   for (std::size_t i = 0; i < u.size(); ++i) {
     out[i] = u_dot[i] + second_difference(i, u.size(), [&](std::size_t j) {
                return t * (u[j] * u[j] + u[j]);
+             });
+  }
+  return out;
+}
+
+// The derivative of `residual` along the direction (v, v_dot).
+inline std::vector<double> product(double t, const std::vector<double>& u,
+                                   const std::vector<double>& v,
+                                   const std::vector<double>& v_dot) {
+  std::vector<double> out(u.size());
+  for (std::size_t i = 0; i < u.size(); ++i) {
+    out[i] = v_dot[i] + second_difference(i, u.size(), [&](std::size_t j) {
+               return t * (2 * u[j] + 1) * v[j];
              });
   }
   return out;
