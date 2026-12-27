@@ -109,7 +109,7 @@ const suite<"values in place"> in_place_suite = [] {
 
   tag("fn:ansatz::linalg::Vector::ghost_places") / "a neighbor may only receive"_test = [] {
     // Each rank sends its only entry to the next one, so the first has a neighbor but no ghosts.
-    core::Context context(core::backend::Serial(), PretendedNodes(1));
+    core::Context context(Ring::Backend(), PretendedNodes(1));
     const int rank = context.communication().rank();
     const bool has_next = rank + 1 < context.communication().size();
     const core::LocalIndex ghosts = rank > 0 ? 1 : 0;
@@ -187,6 +187,31 @@ const suite<"values in place"> in_place_suite = [] {
     check([&] { expect(static_cast<bool>(cells.combine_neighbors(1, 1, ones, u))); }, __LINE__);
     // Two passes that read it before it changes.
     check([&] { expect(static_cast<bool>(cells.combine_neighbors(1, 100, u, out))); u.zero(); }, __LINE__);
+  } | setups_without_empty_ranks;
+
+  tag("fn:ansatz::linalg::Vector::start_reading") /
+      "its end waits for the loops that read"_test = [](const Setup& setup) {
+    const Ring ring(false, setup.options, setup.nodes);
+    auto u = ring.create_vector<double>();
+    fill_owned(ring, u);
+    const auto ghosts = Ring::components * ring.ghosts(ring.rank()).size();
+    std::vector<double> got(ghosts);
+    {
+      auto reading = u.start_reading();
+      reading.wait();
+      ring.backend().for_each({.begin = 0, .end = static_cast<core::LocalIndex>(ghosts)},
+                              [to = got.data(), from = std::as_const(u).values().data(),
+                               places = u.ghost_places()](core::LocalIndex i) {
+                                to[i] = from[places[static_cast<std::size_t>(i)]];
+                              });
+    }
+    for (double& value : u.owned_values()) { value = -1; }
+    u.refresh_ghosts();  // now all ranks have changed their values
+    ring.backend().wait();
+    std::size_t i = 0;
+    for (const int entry : ring.ghosts(ring.rank())) {
+      for (int c = 0; c < Ring::components; ++c) { expect(that % got[i++] == number(entry, c)); }
+    }
   } | setups_without_empty_ranks;
 
   // The ranks outgrow their memory by different amounts, so their values move away from each other.

@@ -323,6 +323,8 @@ private:
     std::unique_ptr<core::detail::SharedCopy> copy{};
     /// Who may read the vector where it is. Null if ghost values are copied.
     core::detail::ArrayReaders* readers = nullptr;
+    /// Returns once no loop of this rank reads the vector anymore. Only used with `readers`.
+    std::function<void()> wait_for_loops{};
     /// Orders reads and writes without copies. Null if ghost values are copied.
     std::unique_ptr<core::detail::SharedRead> reading{};
     std::uint64_t checksum_at_start = 0; ///< Of what others read. Unused without assertions.
@@ -481,6 +483,7 @@ std::uint64_t GhostExchange<T, C>::Work::checksum_of_read_values() const {
 }
 
 template <core::RealNumber T, core::Communication C> void GhostExchange<T, C>::Work::end_reading() {
+  wait_for_loops(); // the owners may change their values from now on
   reading->end();
   *is_exchanging = false;
   is_exchanging.reset();

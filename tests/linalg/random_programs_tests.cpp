@@ -241,7 +241,7 @@ class Program {
   Random& own_;
   RingCells cells_{ring_};
   std::vector<std::unique_ptr<Ring::Vector<double>>> got_;
-  linalg::Basis<double, Ring::Serial, Ring::Mpi> basis_{ring_.layout().create_basis<double>(2)};
+  linalg::Basis<double, Ring::Backend, Ring::Mpi> basis_{ring_.layout().create_basis<double>(2)};
   std::vector<Values> want_;
   std::vector<std::optional<Exchange>> exchanges_;
 };

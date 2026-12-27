@@ -12,6 +12,7 @@
 #include <ansatz/linalg/vector.hpp>
 
 #include "../pretended_nodes.hpp"
+#include "../tested_backend.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -20,11 +21,11 @@
 
 class Ring {
  public:
-  using Serial = ansatz::core::backend::Serial;
+  using Backend = TestedBackend;
   using Mpi = PretendedNodes;
-  using Layout = ansatz::linalg::Layout<Serial, Mpi>;
+  using Layout = ansatz::linalg::Layout<Backend, Mpi>;
   template <class T>
-  using Vector = ansatz::linalg::Vector<T, Serial, Mpi>;
+  using Vector = ansatz::linalg::Vector<T, Backend, Mpi>;
 
   static constexpr int entries = 12;
   static constexpr int components = 2;
@@ -33,7 +34,7 @@ class Ring {
   // computers the ranks seem to be.
   explicit Ring(bool some_ranks_empty,
                 const ansatz::core::LayoutOptions& options = {}, int nodes = 1)
-      : context_(Serial(), Mpi(nodes)), options_(options), step_(some_ranks_empty ? 2 : 1),
+      : context_(Backend(), Mpi(nodes)), options_(options), step_(some_ranks_empty ? 2 : 1),
         parts_((size() + step_ - 1) / step_) {
     registry_.allocate();
   }
@@ -63,6 +64,9 @@ class Ring {
                      []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
     layout_.replace_neighbors(neighbors());
   }
+
+  // Where the passes over its vectors run.
+  [[nodiscard]] const Backend& backend() const { return context_.backend(); }
 
   // Lets a solver create its vectors.
   template <class Client>
@@ -110,11 +114,11 @@ class Ring {
     return result;
   }
 
-  ansatz::core::Context<Serial, Mpi> context_;
+  ansatz::core::Context<Backend, Mpi> context_;
   ansatz::core::LayoutOptions options_;
   int step_;   // from one rank with entries to the next one
   int parts_;  // how many ranks have entries
-  ansatz::core::MemoryRegistry<Serial, Mpi> registry_{context_};
+  ansatz::core::MemoryRegistry<Backend, Mpi> registry_{context_};
   Layout layout_{registry_.create_layout(
                      {.owned = static_cast<ansatz::core::LocalIndex>(owned(rank()).size()),
                       .ghost = static_cast<ansatz::core::LocalIndex>(ghosts(rank()).size()),
