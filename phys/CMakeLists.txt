@@ -3,4 +3,4 @@
 add_library(ansatz_phys INTERFACE)
 add_library(ansatz::phys ALIAS ansatz_phys)
 target_include_directories(ansatz_phys INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(ansatz_phys INTERFACE ansatz::linalg)
+target_link_libraries(ansatz_phys INTERFACE ansatz::linalg ansatz::tensor)
