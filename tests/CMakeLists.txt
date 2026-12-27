@@ -57,8 +57,6 @@
 #   ctest --test-dir build -L mpi                     only the tests on several ranks
 #   UT_TAGS='fn:a::*;!slow' ctest --test-dir build    select by tag, see runner.hpp
 
-option(ANSATZ_DERIVATIVE_TESTS "Build the tests that use Enzyme; needs an optimized build" OFF)
-
 # Tests use #include, not import. Scanning them for modules makes CMake 4.5 build
 # the std module with the options below, which fails.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
@@ -325,6 +323,20 @@ ansatz_test(eos/valid_states_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/van_der_waals_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(exchange_counters_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(examples/settings_tests.cpp LIBRARIES ansatz::core)
+# Starts the program in examples/, which is only built with derivatives. With MPI, on 4 ranks.
+if(TARGET flow)
+  ansatz_test(examples/flow_tests.cpp LIBRARIES ansatz::core)
+  set(flow_command $<TARGET_FILE:flow>)
+  if(ANSATZ_MPI)
+    set_mpi_properties(examples_flow_tests 4)
+    list(JOIN MPIEXEC_PREFLAGS " " flags)
+    string(PREPEND flow_command "${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 ${flags} ")
+  endif()
+  set_property(TEST examples_flow_tests APPEND PROPERTY ENVIRONMENT "FLOW_COMMAND=${flow_command}")
+else()
+  set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests examples/flow_tests.cpp)
+endif()
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(ideal_gas_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)

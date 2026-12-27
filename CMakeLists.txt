@@ -74,7 +74,12 @@ target_link_libraries(ansatz INTERFACE
 
 if(PROJECT_IS_TOP_LEVEL)
   option(ANSATZ_BENCHMARKS "Build benchmarks, which downloads the libraries they compare with" OFF)
+  option(ANSATZ_DERIVATIVE_TESTS
+    "Build the examples and the tests that use Enzyme; needs an optimized build" OFF)
   enable_testing()
+  if(ANSATZ_DERIVATIVE_TESTS)
+    add_subdirectory(examples)
+  endif()
   add_subdirectory(tests)
   if(ANSATZ_BENCHMARKS)
     add_subdirectory(benchmarks)
