@@ -133,7 +133,8 @@ struct GatherLoop {
     // Decided once for the batch, as the comparison in at() keeps the lookups from being vectorized.
     if (ghost_places.empty()) {
       return gather(batch, [this] ANSATZ_FUNCTION(std::size_t place) {
-        assert(place < values.size() && "a map leads outside of a field that a pass reads");
+        assert(place < values.size() && "a map leads outside of a field that a pass reads, "
+                                        "or to a ghost value in an interior batch");
         return values[place];
       });
     }
@@ -260,7 +261,33 @@ template <class... Fields>
   }(std::index_sequence_for<Fields...>());
 }
 
+// How many batches at the start of a list read no ghost values, as far as the list knows.
+template <CellBatchList Batches>
+[[nodiscard]] LocalIndex count_interior(const Batches& batches) {
+  if constexpr (InteriorFirstBatchList<Batches>) {
+    const LocalIndex interior = batches.interior_size();
+    assert(interior >= 0 && interior <= batches.size());
+    return interior;
+  } else {
+    return 0;
+  }
+}
+
 } // namespace detail
+
+/// How a pass runs. It has no influence on the results.
+struct PassOptions {
+  /// Compute the interior batches of an `InteriorFirstBatchList` while the ghost values are on
+  /// their way, instead of waiting first. Other lists do not tell which batches these are.
+  ///
+  /// What it gains depends on how much moves in the meantime. Many MPI libraries only move large
+  /// messages on while the program calls them, and copies between ranks that share memory are made
+  /// when the pass waits. So other ranks may wait for one that is busy with its interior batches. If
+  /// it has many more of them than they have, the pass can take up to twice as long.
+  // TODO(benchmarks): find out where it helps, also if the ranks have different shares of interior
+  // cells, and whether to call MPI between batches.
+  bool compute_while_waiting = true;
+};
 
 /// A field that a pass reads, and where each cell finds its values. `gather_from` creates it.
 ///
@@ -291,6 +318,19 @@ public:
     std::span<const LocalIndex> ghost_places;
     if constexpr (InPlaceField<Field>) ghost_places = field_->ghost_places();
     return {.values = std::span(field_->values()), .ghost_places = ghost_places, .map = map_};
+  }
+
+  /// The same for batches that read no ghost values. It needs no look-up of their places, and
+  /// builds with assertions check that no ghost value is read.
+  ///
+  /// @return A function that takes a batch and returns its values.
+  [[nodiscard]] detail::GatherLoop<value_type, Map> interior_loop() const {
+    const detail::GatherLoop<value_type, Map> all = loop();
+    std::size_t owned = all.values.size() - all.ghost_places.size();
+    if constexpr (requires { std::span(field_->owned_values()); }) {
+      owned = std::span(field_->owned_values()).size();
+    }
+    return {.values = all.values.first(owned), .ghost_places = {}, .map = map_};
   }
 
 private:
@@ -394,7 +434,8 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 /// runs several at once needs atomic operations here, or an order in which batches that run
 /// together share no values. Neither maps nor kernels have to change for that.
 ///
-/// Sums depend on the order of the batches in their last digits. It is the same in every run.
+/// Sums depend on the order of the batches in their last digits. It is that of the list in every
+/// run, also if some batches are computed before the ghost values are there.
 ///
 /// With several ranks, all of them run the same pass, each with its own cells or none. The pass
 /// takes care of ghost values:
@@ -402,6 +443,8 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 /// - Those of a `RefreshableField` get the values of their owners before the kernel reads them.
 ///   Those of an `InPlaceField` may instead be read where their owners have them. Then the field
 ///   does not get them, so a loop of your own has to refresh them itself.
+/// - The first batches of an `InteriorFirstBatchList` read no ghost values. By default, they are
+///   computed while those are on their way, see `PassOptions`.
 /// - Results for the ghost entries of a `CombinableField` are combined into the values of their
 ///   owners, in the order of the ranks, so each run gives the same result. What they held
 ///   before does not count.
@@ -423,19 +466,21 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 /// @param reads A `std::tuple` of what `gather_from` returns, for each field that the kernel
 ///   reads. It may be empty.
 /// @param write The field for the results, from `scatter_into`.
+/// @param options How the pass runs.
 /// @param where Where the result was created. Leave it out to use the place of the call.
 /// @return A success, or a failure with the code of the first failing batch and a message that
 ///   names the batch and its cells, by their numbers on this rank, and the rank if there are
 ///   several.
-/// @pre `kernel` does not throw, the field that is written shares no numbers with those that are
-///   read, and none of the fields is in an exchange of ghost values that was started before.
+/// @pre `kernel` does not throw or communicate with other ranks, the field that is written shares
+///   no numbers with those that are read, and none of the fields is in an exchange of ghost values
+///   that was started before.
 template <Backend B, Communication C, CellBatchList Batches, std::copy_constructible Kernel,
           class... Fields, CellMap... Maps, Combine combine, WritableCellField Output,
           CellMap OutputMap>
 Result<void, EvaluationError>
 run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& kernel,
          const std::tuple<Gather<Fields, Maps>...>& reads,
-         const Scatter<combine, Output, OutputMap>& write,
+         const Scatter<combine, Output, OutputMap>& write, PassOptions options = {},
          std::source_location where = std::source_location::current()) {
   static_assert(!RefreshableField<Output> || CombinableField<Output>,
                 "The field that a pass writes has ghost values, but no functions to combine them");
@@ -452,25 +497,38 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
       },
       gathers);
 
-  const auto compute_batch = [kernel, batches, gathers, scatter] ANSATZ_FUNCTION(LocalIndex i) {
-    const CellBatch auto batch = batches[i];
-    const auto in =
-        std::apply([&](const auto&... gather) { return std::tuple(gather(batch)...); }, gathers);
-    auto out = scatter.template neutral<decltype(batch)::lanes>();
-    const std::same_as<EvaluationError> auto failure = kernel(batch, in, out);
-    if (failure == EvaluationError::none) scatter(batch, out);
-    return failure;
+  // Fails with the first failing batch of a part, or with none.
+  const auto compute = [&](IndexRange part, const auto& gather_batch) {
+    return detail::find_first_failure(
+        context.backend(), part,
+        [kernel, batches, gather_batch, scatter] ANSATZ_FUNCTION(LocalIndex i) {
+          const CellBatch auto batch = batches[i];
+          const auto in = std::apply(
+              [&](const auto&... gather) { return std::tuple(gather(batch)...); }, gather_batch);
+          auto out = scatter.template neutral<decltype(batch)::lanes>();
+          const std::same_as<EvaluationError> auto failure = kernel(batch, in, out);
+          if (failure == EvaluationError::none) scatter(batch, out);
+          return failure;
+        });
   };
   const auto [index, error] = [&] {
-    // They end after the loop, which tells the owners that nobody reads the values anymore. This
+    // They end after the loops, which tells the owners that nobody reads the values anymore. This
     // matters for fields whose ghost values are not copies.
     auto refreshes = std::apply(
         [](const auto&... read) { return detail::start_refreshes(read.field()...); }, reads);
     if constexpr (CombinableField<Output>) write.field().reset_ghosts(combine);
-    // TODO: compute the batches that read no ghost values before waiting.
+    // Two parts of the same list, so neither the order nor the numbers of the batches change.
+    const LocalIndex interior =
+        options.compute_while_waiting ? detail::count_interior(batches) : 0;
+    detail::FirstFailure first{.index = 0, .error = EvaluationError::none};
+    if (interior > 0) {
+      const auto interior_gathers = std::apply(
+          [](const auto&... read) { return std::tuple(read.interior_loop()...); }, reads);
+      first = compute({.begin = 0, .end = interior}, interior_gathers);
+    }
     std::apply([](auto&... refresh) { ((refresh ? refresh->wait() : void()), ...); }, refreshes);
-    return detail::find_first_failure(context.backend(), {.begin = 0, .end = batches.size()},
-                                      compute_batch);
+    const auto rest = compute({.begin = interior, .end = batches.size()}, gathers);
+    return first.error != EvaluationError::none ? first : rest;
   }();
   // Also after a failure, as the other ranks count on it.
   if constexpr (CombinableField<Output>) write.field().start_combine_ghosts(combine).wait();
@@ -499,12 +557,14 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
 /// @param reads A `std::tuple` of what `gather_from` returns, for each field that the kernel
 ///   reads. It may be empty.
 /// @param write The field for the results, from `scatter_into`.
+/// @param options How the pass runs.
 /// @param where Where the result was created. Leave it out to use the place of the call.
 /// @return A success, or a failure with the code of the first failing batch and a message that
 ///   names the batch and its cells, by their numbers on this rank, and the rank if there are
 ///   several.
-/// @pre `kernel` does not throw, the field that is written shares no numbers with those that are
-///   read, no other pass is using `scratch`, and `MemoryRegistry::allocate` was called.
+/// @pre `kernel` does not throw or communicate with other ranks, the field that is written shares
+///   no numbers with those that are read, no other pass is using `scratch`, and
+///   `MemoryRegistry::allocate` was called.
 template <Backend B, Communication C, CellBatchList Batches, KernelWithScratch Kernel,
           class... Fields, CellMap... Maps, Combine combine, WritableCellField Output,
           CellMap OutputMap>
@@ -512,14 +572,14 @@ template <Backend B, Communication C, CellBatchList Batches, KernelWithScratch K
 Result<void, EvaluationError>
 run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& kernel,
          KernelScratch<Kernel, B, C>& scratch, const std::tuple<Gather<Fields, Maps>...>& reads,
-         const Scatter<combine, Output, OutputMap>& write,
+         const Scatter<combine, Output, OutputMap>& write, PassOptions options = {},
          std::source_location where = std::source_location::current()) {
   const auto memory = scratch.start_pass();
   return run_pass(
       context, batches,
       [kernel, memory = memory.get()] ANSATZ_FUNCTION(
           const auto& batch, const auto& in, auto& out) { return kernel(batch, in, *memory, out); },
-      reads, write, where);
+      reads, write, options, where);
 }
 
 } // namespace ansatz::core
