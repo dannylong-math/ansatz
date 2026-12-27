@@ -1,9 +1,11 @@
 // Random programs with random delays, compared with a program that computes them on one rank.
 //
 // All ranks draw the same steps, but each pauses, waits for exchanges, and gets values to change
-// them at places of its own. All numbers are whole, so sums do not depend on their order.
+// them at places of its own. All numbers are whole, so sums do not depend on their order. Loops that
+// the program does not wait for set new values.
 #include <boost/ut.hpp>
 #include <ansatz/core/combine.hpp>
+#include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/run_pass.hpp>
 #include <ansatz/linalg/basis.hpp>
@@ -138,6 +140,7 @@ class Program {
   }
 
   void check(std::size_t k, const std::string& when) const {
+    ring_.backend().wait();
     const auto owned = std::as_const(*got_[k]).owned_values();
     Values want;
     for (const std::size_t place : places(ring_.owned(ring_.rank()))) {
@@ -163,11 +166,16 @@ class Program {
   void write(std::size_t k, Random& all) {
     wait(k);
     for (double& value : want_[k]) { value = draw(all, -100, 100); }
-    std::size_t i = 0;
-    const auto values = got_[k]->owned_values();
+    Values numbers;
     for (const std::size_t place : places(ring_.owned(ring_.rank()))) {
-      values[i++] = want_[k][place];
+      numbers.push_back(want_[k][place]);
     }
+    // Nobody waits for this loop, so what comes next has to.
+    ring_.backend().for_each(
+        {.begin = 0, .end = static_cast<core::LocalIndex>(numbers.size())},
+        [numbers, to = got_[k]->owned_values().data()](core::LocalIndex i) {
+          to[i] = numbers[static_cast<std::size_t>(i)];
+        });
   }
 
   void add(double a, std::size_t from, double b, std::size_t to) {

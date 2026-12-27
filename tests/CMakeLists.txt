@@ -359,9 +359,13 @@ ansatz_test(linalg/pass_ranks_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(linalg/pass_ranks_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
+ansatz_test(linalg/pass_ranks_tests.cpp ALPAKA RANKS 1 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(linalg/random_programs_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/random_programs_tests.cpp NDEBUG RANKS 2 4
+            LIBRARIES ansatz::linalg ansatz::core_mpi)
+ansatz_test(linalg/random_programs_tests.cpp ALPAKA NDEBUG RANKS 2 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/random_resizes_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
@@ -438,6 +442,8 @@ ansatz_test(phys/auxiliary_fields_tests.cpp LIBRARIES ansatz::mesh ansatz::phys 
 ansatz_test(phys/cell_residual_mpi_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/cell_residual_mpi_tests.cpp NDEBUG RANKS 2 4
+            LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::ode ansatz::phys)
+ansatz_test(phys/cell_residual_mpi_tests.cpp ALPAKA RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/cell_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/compressible_flow_runs_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)

@@ -5,6 +5,7 @@
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/mpi.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/cartesian.hpp>
 #include <ansatz/mesh/function_space.hpp>
@@ -19,6 +20,7 @@
 #include "../mesh/function_space_checks.hpp"
 #include "../mesh/ranks_checks.hpp"
 #include "../pretended_nodes.hpp"
+#include "../tested_backend.hpp"
 #include "continuous_viscosity.hpp"
 
 #include <algorithm>
@@ -49,11 +51,10 @@ struct Results {
   std::size_t messages = 0;   // that the communication counted during the residual
 };
 
-template <class Space, int D, core::Communication C>
+template <class Space, core::Backend B = TestedBackend, int D, core::Communication C>
 Results solve(const mesh::CartesianBox<D>& box, int order, const core::LayoutOptions& options,
               C communication, const auto& create_method, const auto& first_state, int steps = 0) {
-  const core::Context<core::backend::Serial, C> context(core::backend::Serial(),
-                                                        std::move(communication));
+  const core::Context<B, C> context(B(), std::move(communication));
   const mesh::CartesianMesh<D> cells(context.communication(), box);
   const Space space(cells);
   core::MemoryRegistry registry(context);
@@ -105,8 +106,20 @@ struct Case {
   static constexpr int order = Order;
 };
 
+// Sizes of boxes. The last ones leave some ranks without cells, or have a neighbor on both sides.
+using Sizes = std::array<core::GlobalIndex, 3>;
+#ifdef ON_ALPAKA  // each loop takes longer there on a busy machine, and the kernels are the same
+using Cases = std::tuple<Case<2, 2>>;
+constexpr std::array<Sizes, 1> boxes{Sizes{7, 5, 3}};
+constexpr std::array<core::GlobalIndex, 1> lines{7};
+#else
+using Cases = std::tuple<Case<1, 1>, Case<1, 4>, Case<2, 2>, Case<3, 1>, Case<3, 2>>;
+constexpr std::array boxes{Sizes{7, 5, 3}, Sizes{2, 2, 2}, Sizes{1, 2, 1}};
+constexpr std::array<core::GlobalIndex, 5> lines{1, 2, 3, 7, 11};
+#endif
+
 // The residual, followed by the state after two steps.
-template <class Case, core::Communication C>
+template <class Case, core::Backend B = TestedBackend, core::Communication C>
 std::vector<double> advection_diffusion(const mesh::CartesianBox<Case::dimension>& box,
                                         const core::LayoutOptions& options, C communication) {
   constexpr int D = Case::dimension;
@@ -116,7 +129,7 @@ std::vector<double> advection_diffusion(const mesh::CartesianBox<Case::dimension
   for (std::size_t d = 0; d < parameters.velocity.size(); ++d) {
     parameters.velocity[d] = 1.0 - (0.7 * static_cast<double>(d));
   }
-  Results results = solve<Space>(
+  Results results = solve<Space, B>(
       box, Case::order, options, std::move(communication),
       [&](const auto& cells) { return Method(parameters, cells.cell_size()); },
       [](std::size_t i) { return std::sin(1.7 * static_cast<double>(i)); }, 2);
@@ -146,9 +159,7 @@ const suite<"cell residual on several ranks"> cell_residual_mpi_suite = [] {
   tag("fn:ansatz::phys::CellResidual") / tag("fn:ansatz::phys::AdvectionDiffusion") /
       "advection and diffusion agree with one rank"_test = []<class Case>() {
         constexpr int D = Case::dimension;
-        // The last boxes leave some ranks without cells, or have a neighbor on both sides.
-        for (const std::array<core::GlobalIndex, 3>& sizes :
-             {std::array<core::GlobalIndex, 3>{7, 5, 3}, {2, 2, 2}, {1, 2, 1}}) {
+        for (const Sizes& sizes : boxes) {
           mesh::CartesianBox<D> box{};
           std::copy_n(sizes.begin(), D, box.cells.begin());
           const std::vector<double> want =
@@ -158,6 +169,10 @@ const suite<"cell residual on several ranks"> cell_residual_mpi_suite = [] {
                 return advection_diffusion<Case>(box, options, std::move(communication));
               },
               describe(box));
+          // Also with other loops than those of the serial backend.
+          using Serial = core::backend::Serial;
+          expect(got == advection_diffusion<Case, Serial>(box, {}, core::comm::Mpi()))
+              << describe(box);
           expect(that % got.size() == want.size()) << fatal;
           double largest = 1;
           for (const double value : want) { largest = std::max(largest, std::abs(value)); }
@@ -167,11 +182,11 @@ const suite<"cell residual on several ranks"> cell_residual_mpi_suite = [] {
             expect(approx(got[i], want[i], tolerance)) << describe(box) << "value" << i;
           }
         }
-      } | std::tuple<Case<1, 1>, Case<1, 4>, Case<2, 2>, Case<3, 1>, Case<3, 2>>{};
+      } | Cases{};
 
   tag("fn:ansatz::phys::CellResidual") / tag("fn:ansatz::phys::auxiliary_field") /
       "auxiliary fields on another space have ghosts as well"_test = [] {
-        for (const core::GlobalIndex cells : {1, 2, 3, 7, 11}) {
+        for (const core::GlobalIndex cells : lines) {
           const std::vector<double> got = run_with_every_sharing(
               [&](const core::LayoutOptions& options, auto communication) {
                 return viscous_residual(cells, options, std::move(communication)).rate;
