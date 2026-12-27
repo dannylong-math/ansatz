@@ -147,6 +147,39 @@ however many iterations it takes. It is used in the same way:
 - On many ranks, `.single_message = true` sends one message in each iteration instead of two. For a
   condition number above about 1e6, it needs noticeably more iterations.
 
+### Little memory
+
+GMRES stores one vector for each iteration before a restart, or two with a preconditioner that may
+change. If that is too much, `ansatz::linalg::Idr` solves the same systems with a fixed number of
+vectors, `3 s + 4`:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="idr" />
+
+- It often takes a few more iterations than GMRES without a restart. After a restart, GMRES has forgotten
+  most of what it found, and IDR(s) is often ahead.
+- A larger `.s` helps for hard systems. 4 is a good start, and more than 8 rarely pays off.
+- A preconditioner may change from one iteration to the next, which takes no more memory. But the more
+  it changes, the more iterations are needed. If it is an iterative method, solve to a tolerance of
+  about 0.01. If it is an `Idr` as well, give the two different numbers as `.seed`.
+- The method uses random numbers, which are the same in every run on the same ranks. On another number
+  of ranks, it can take a few iterations more or less. With `float`, a solve very rarely ends with a
+  breakdown by chance. Another `.seed` then helps.
+- Each iteration sends one message, and a second one when the end is near.
+- The residual can grow for a while, as with conjugate gradients.
+
+### Which solver
+
+| The matrix | Solver |
+| --- | --- |
+| is symmetric and positive definite | `ansatz::linalg::ConjugateGradient` |
+| is any other, and up to about 30 iterations are enough | `ansatz::linalg::Gmres` |
+| is any other, and GMRES needs restarts or too much memory | `ansatz::linalg::Idr` |
+| is any other, and the preconditioner changes a lot | `ansatz::linalg::Gmres` |
+| is close to skew-symmetric, as for transport without diffusion | `ansatz::linalg::Gmres` with a large `.restart` |
+
+If you are not sure, start with GMRES. All of them take the same arguments, so it is easy to compare
+them on your own system.
+
 ## Operators made of others
 
 In an implicit time step, the matrix is often a sum. Here, one part is the heat that the cells store,
