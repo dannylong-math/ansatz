@@ -70,9 +70,10 @@ struct DiagonalSolver {
 // Takes two steps from (3.5, -7.5) with functions that `add(stepper)` adds. Steps of 0.4 would leave a
 // short one, so both have the size 0.25. The solver keeps the scales of the second one.
 struct Step {
-  explicit Step(auto add) {
+  explicit Step(auto add) : Step(add, decay) {}
+  Step(auto add, auto residual) {
     ode::TimeStepper stepper({.end_time = 0.5, .time_step = 0.4, .method = backward_euler}, s.layout);
-    stepper.add_implicit_residual(decay).add_jvp(decay_jvp).add_nonlinear_solver(solver);
+    stepper.add_implicit_residual(residual).add_jvp(decay_jvp).add_nonlinear_solver(solver);
     add(stepper);
     s.start_from(stepper, 3.5, -7.5);
     message = failed_run(stepper, s.u).message;
@@ -89,6 +90,23 @@ const auto own_weights = [](const Vector& u, Vector& weights) -> ode::Evaluation
   weights.owned_values()[0] += 2;
   weights.owned_values()[1] += 2 * std::abs(u.owned_values()[1]);
   return core::ok();
+};
+
+// A scale that adds `factor` times the weights to its output.
+auto scale_by(const double& factor) {
+  return [&factor](double, const Vector&, const Vector& weights, Vector& scale) -> ode::EvaluationResult {
+    scale += factor * weights;
+    return core::ok();
+  };
+}
+
+// The same equation, by an object that knows its scale, which refers to the object.
+struct ScaledDecay {
+  double factor = 10;
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot, Vector& out) const {
+    return decay(t, u, u_dot, out);
+  }
+  [[nodiscard]] auto residual_scale() { return scale_by(factor); }
 };
 
 const suite<"implicit steps"> implicit_steps_suite = [] {
@@ -146,6 +164,48 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
     expect(that % step.solver.unknowns == std::vector{2.0, 7.5});
     expect(that % step.solver.residual_scale == std::vector{20.0, 75.0});
     expect(that % starts == std::vector{3.5, 1.75});
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_implicit_residual") / "takes the scale from a residual that knows it"_test = [] {
+    const auto weights = [](auto& stepper) { stepper.add_error_weights(own_weights); };
+    const Step copied(weights, ScaledDecay());
+    expect(that % copied.message == ""sv);
+    expect(that % copied.solver.residual_scale == std::vector{20.0, 75.0});
+
+    ScaledDecay residual;
+    const Step referred(
+        [&](auto& stepper) {
+          weights(stepper);
+          residual.factor = 100;
+        },
+        std::ref(residual));
+    expect(that % referred.solver.residual_scale == std::vector{200.0, 750.0}) << "the object is not copied";
+
+    const Step hidden(weights, [&](double t, const Vector& u, const Vector& u_dot, Vector& out) {
+      return residual(t, u, u_dot, out);
+    });
+    expect(that % hidden.solver.residual_scale == std::vector{0.5, 1.875}) << "a lambda has no scale";
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_residual_scale") / "replaces the scale of the residual itself"_test = [] {
+    const double factor = 3;
+    const Step after(
+        [&](auto& stepper) { stepper.add_error_weights(own_weights).add_residual_scale(scale_by(factor)); },
+        ScaledDecay());
+    expect(that % after.solver.residual_scale == std::vector{6.0, 22.5});
+
+    Setup<double> s;
+    const auto create = [&] { return s.layout.create_vector<double>(core::Lifetime::scratch); };
+    DiagonalSolver solver{.ones = create(), .slope = create(), .step = create()};
+    ode::TimeStepper stepper({.end_time = 0.25, .time_step = 0.25, .method = backward_euler}, s.layout);
+    stepper.add_error_weights(own_weights)
+        .add_residual_scale(scale_by(factor))
+        .add_implicit_residual(ScaledDecay())
+        .add_jvp(decay_jvp)
+        .add_nonlinear_solver(solver);
+    s.start_from(stepper, 3.5, -7.5);
+    expect(static_cast<bool>(stepper.solve(s.u)));
+    expect(that % solver.residual_scale == std::vector{6.0, 45.0}) << "added before the residual";
   };
 
   tag("fn:ansatz::ode::TimeStepper::add_error_weights") / tag("fn:ansatz::ode::TimeStepper::add_residual_scale") /

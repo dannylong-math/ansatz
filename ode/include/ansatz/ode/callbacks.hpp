@@ -351,6 +351,9 @@ concept ErrorWeights =
 /// - For an equation without a time derivative, such as \f$0 = z - g(t)\f$, it is `weights`
 ///   divided by the derivative of the equation with respect to its unknown, without `dt`.
 ///
+/// The object of a residual can have it as the result of a member function `residual_scale()`. Then
+/// `TimeStepper::add_implicit_residual` finds it.
+///
 /// @tparam F Type of the function.
 /// @tparam V Type of the vectors.
 /// @tparam Time Type of the size of the step.
