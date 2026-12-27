@@ -146,7 +146,8 @@ enum class [[nodiscard]] SolveError : std::uint8_t {
   /// the step was. Or the settings allow no more steps of the largest length, or of those that a
   /// line search left too short.
   line_search_failed,
-  /// The last step was tiny, but the residual is still too large. The iteration makes no progress.
+  /// The last step was tiny and hardly made the residual smaller, which is still too large. The
+  /// iteration makes no progress.
   step_too_small,
   /// The linear solver did not reduce the linear residual at all, or missed its tolerance although
   /// the settings require it.
