@@ -98,7 +98,6 @@ Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_IND
 | `ANSATZ_ALPAKA` | `OFF` | Provide `ansatz::core_alpaka`, which downloads alpaka |
 | `ANSATZ_MPI` | `OFF` | Provide `ansatz::core_mpi`, for runs on several processes |
 | `ANSATZ_LONG_TESTS` | `OFF` | Build the tests that take minutes, with the label `long`. Needs an optimized preset, such as `release`: `ctest --preset release -L long -V` |
-| `ANSATZ_LONG_TESTS` | `OFF` | Build the tests that take minutes, with the label `long`. Needs an optimized preset, such as `release`: `ctest --preset release -L long -V` |
 | `ANSATZ_BENCHMARKS` | `OFF` | Build the benchmarks. Needs `ANSATZ_ALPAKA`, and downloads the libraries they compare with |
 
 ## Benchmarks
@@ -168,7 +167,7 @@ npm run build    # write the site to dist/, and fail on links that lead nowhere
 ```
 
 Guides are in `website/src/content/docs/guides/`, one per namespace. The code they show comes
-from `tests/guides/`, where it is compiled and run as a test.
+from `tests/guides/` or `examples/`, where it is compiled and run as a test.
 
 ## Reference data from KINSOL
 
