@@ -52,6 +52,8 @@ applies one *transfer* to every persistent vector over it, also to those inside 
 
 <CppSnippet file="guides/linalg_tests.cpp" tag="resize" />
 
+During a time integration, do this in a resize event, see [`ode`](/ansatz/guides/ode/).
+
 - The transfer gets the values that this rank owns. The new ones are 0 before. Exchange the ghost
   values afterwards.
 - The transfer must not use other vectors over the same layout, not even as work space, as their
