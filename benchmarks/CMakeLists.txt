@@ -66,12 +66,13 @@ endfunction()
 ansatz_benchmark(simd simd.cpp LIBRARIES ansatz::core ansatz::linalg comparison_libraries)
 ansatz_benchmark(reaction reaction.cpp LIBRARIES ansatz::derivatives ansatz::linalg comparison_libraries)
 ansatz_benchmark(temperature temperature.cpp LIBRARIES ansatz::eos)
-# The vector functions of glibc, for the exp and log of Clang. Without them, it calls the usual
-# functions for each lane.
+# With the vector functions of glibc for the exp and log of core::Simd. In the other programs, Clang
+# calls the usual functions for each lane.
 find_library(ANSATZ_LIBMVEC mvec)
 if(ANSATZ_LIBMVEC AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-  foreach(program IN ITEMS reaction_O2 reaction_O3 reaction_O2_native reaction_O3_native)
-    target_compile_options(${program} PRIVATE -fveclib=libmvec)
-    target_link_libraries(${program} PRIVATE "${ANSATZ_LIBMVEC}")
+  ansatz_benchmark(reaction_libmvec reaction.cpp
+                   LIBRARIES ansatz::derivatives ansatz::linalg comparison_libraries "${ANSATZ_LIBMVEC}")
+  foreach(options IN ITEMS O2 O3 O2_native O3_native)
+    target_compile_options(reaction_libmvec_${options} PRIVATE -fveclib=libmvec)
   endforeach()
 endif()
