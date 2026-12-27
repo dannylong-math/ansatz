@@ -143,6 +143,9 @@ inline constexpr bool is_written_by<Name, std::tuple<Steps...>> =
 /// The solver of the steps works on all nodes of a time slab. A program that creates it includes
 /// `<ansatz/linalg/block_basis.hpp>` too, see `ansatz::ode::TimeStepper::slab_layout`.
 ///
+/// If the physics takes its products from `ansatz::core::jvp`, as `AdvectionDiffusion` does, a
+/// program that uses `jvp()` links to the CMake target `ansatz::derivatives`.
+///
 /// The registry and the time stepper refer to this object, so it stays at its place in memory: it
 /// can be neither copied nor moved.
 ///

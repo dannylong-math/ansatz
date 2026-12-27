@@ -15,15 +15,24 @@
 /// - If some states are impossible, `flux(in, is_valid)` also sets a `bool` that says whether the
 ///   state is possible in all lanes. Residuals then fail with
 ///   `ansatz::core::EvaluationError::invalid_state`.
+/// - If it has a member `static constexpr bool is_linear = true`, the flux is a linear function of
+///   the state and its gradient. Products with the Jacobian then do not read the state.
+///
+/// The derivative of the flux comes from `ansatz::core::jvp`. Only a program that computes products
+/// with the Jacobian has to link to the CMake target `ansatz::derivatives`.
 #pragma once
 
 #include <ansatz/core/annotations.hpp>
+#include <ansatz/core/combine.hpp>
+#include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/phys/steps.hpp>
 #include <ansatz/tensor/point_fields.hpp>
 
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <tuple>
 
 namespace ansatz::phys {
 
@@ -47,6 +56,15 @@ ANSATZ_FUNCTION core::EvaluationError store_fluxes(const Evaluator& evaluator, c
     return core::EvaluationError::none;
   }
 }
+
+template <class Flux>
+inline constexpr bool is_linear_flux = [] {
+  if constexpr (requires { Flux::is_linear; }) {
+    return Flux::is_linear;
+  } else {
+    return false;
+  }
+}();
 
 } // namespace detail
 
@@ -125,5 +143,73 @@ template <class Evaluator, class Flux> struct ImplicitFluxKernel {
     return error;
   }
 };
+
+/// Adds the derivative of what `ImplicitFluxKernel` computes, along a direction \f$(v, \dot v)\f$:
+/// \f$\int \dot v \, \varphi - f'(u, \nabla u)(v, \nabla v) \cdot \nabla \varphi\f$ for each test
+/// function \f$\varphi\f$. `flux_jvp_pass` creates the step that runs it.
+///
+/// It does not check whether the state is possible, as the residual at the same state does.
+///
+/// @tparam Evaluator Type of the `ansatz::tensor::CellEvaluator` for the state.
+/// @tparam Flux Type of the flux at a point.
+template <class Evaluator, class Flux> struct FluxJvpKernel {
+  /// What the kernel has at the points.
+  struct Scratch {
+    FluxKernel<Evaluator, Flux>::Scratch state; ///< The state.
+    /// The change of the state, which is replaced by that of the flux.
+    FluxKernel<Evaluator, Flux>::Scratch change;
+    /// The change of the time derivative.
+    Evaluator::template Fields<tensor::eval::value> time_derivative;
+  };
+
+  Evaluator evaluator; ///< For the state.
+  Flux flux;           ///< The flux at a point.
+
+  /// Computes a batch of cells.
+  ///
+  /// @param batch The cells.
+  /// @param in The changes of the state and of its time derivative, then the state unless the flux
+  ///   is linear.
+  /// @param scratch Scratch memory.
+  /// @param[in,out] out The integrals are added to it.
+  /// @return No failure.
+  ANSATZ_FUNCTION core::EvaluationError operator()([[maybe_unused]] const auto& batch,
+                                                   const auto& in, Scratch& scratch,
+                                                   auto& out) const {
+    evaluator.evaluate(std::get<1>(in), scratch.time_derivative);
+    evaluator.integrate(tensor::eval::value, scratch.time_derivative, out);
+
+    if constexpr (!detail::is_linear_flux<Flux>) evaluator.evaluate(std::get<2>(in), scratch.state);
+    evaluator.evaluate(std::get<0>(in), scratch.change);
+    evaluator.for_each_point([&](std::size_t q) {
+      typename Flux::Input at_point{};
+      if constexpr (!detail::is_linear_flux<Flux>) at_point = scratch.state.read(q);
+      typename Flux::Output change =
+          core::jvp(flux, at_point, scratch.change.read(q)).derivative;
+      for (std::size_t i = 0; i < change.size(); ++i) change[i] = -change[i];
+      scratch.change.store(q, change);
+    });
+    evaluator.integrate(tensor::eval::gradient, scratch.change, out);
+    return core::EvaluationError::none;
+  }
+};
+
+/// The step that multiplies with the Jacobian of `ImplicitFluxKernel`, for `jvp_steps` of a method.
+///
+/// @param evaluator The evaluator of the state.
+/// @param flux The flux at a point.
+/// @return The step.
+template <class Evaluator, class Flux>
+[[nodiscard]] auto flux_jvp_pass(const Evaluator& evaluator, const Flux& flux) {
+  const FluxJvpKernel<Evaluator, Flux> kernel{evaluator, flux};
+  if constexpr (detail::is_linear_flux<Flux>) {
+    return cell_pass<core::Combine::add>(
+        kernel, reads(field::state_change, field::time_derivative_change), field::output);
+  } else {
+    return cell_pass<core::Combine::add>(
+        kernel, reads(field::state_change, field::time_derivative_change, field::state),
+        field::output);
+  }
+}
 
 } // namespace ansatz::phys
