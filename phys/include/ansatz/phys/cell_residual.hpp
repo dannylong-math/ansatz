@@ -49,6 +49,22 @@ template <class Name, class... Fields>
   return std::get<place>(fields);
 }
 
+// An auxiliary field and its values.
+template <class Field, class Vector>
+struct StoredField {
+  using name = Field::name;
+  Field field;
+  Vector vector;
+};
+
+// The same for each field of a method.
+template <class Fields, class Vector>
+struct StoredFields;
+template <class... Fields, class Vector>
+struct StoredFields<std::tuple<Fields...>, Vector> {
+  using type = std::tuple<StoredField<Fields, Vector>...>;
+};
+
 // The scratch memory of a step, if it needs any.
 template <class Step, class Registry>
 struct StepScratch {
@@ -113,9 +129,19 @@ public:
   /// @param space Where the values of each cell are in the state. It has to live longer than this
   ///   object.
   /// @param layout The layout of the state.
-  /// @pre The space has the components of the physics, and the layout the size of the space.
+  /// @throws core::FatalError if the space does not fit the layout or the physics.
   CellResidual(Physics physics, const Space& space, layout_type layout)
-      : physics_(std::move(physics)), space_(&space), layout_(std::move(layout)) {}
+      : physics_(std::move(physics)), space_(&space), layout_(std::move(layout)) {
+    const core::Shape expected = space.shape();
+    const core::Shape& shape = layout_.shape();
+    if (expected.owned != shape.owned || expected.ghost != shape.ghost ||
+        expected.components != shape.components) {
+      core::fatal("the layout of the state does not have the size of its function space");
+    }
+    if (expected.components != Physics::component_count) {
+      core::fatal("the function space has another number of components than the physics");
+    }
+  }
 
   /// Not possible, as the space would end at once.
   CellResidual(Physics physics, const Space&& space, layout_type layout) = delete;
@@ -128,8 +154,13 @@ public:
   /// @param registry Allocates them.
   void create_storage(core::MemoryRegistry<B, C>& registry) {
     // One after the other, as all ranks have to create their arrays in the same order.
+    StoredFields auxiliary = std::apply(
+        [&](const auto&... field) {
+          return StoredFields{detail::StoredField{field, create_vector(registry, *field.space)}...};
+        },
+        physics_.auxiliary_fields());
     auto explicit_scratch = ExplicitScratch::create(registry);
-    storage_ = std::make_unique<Storage>(std::move(explicit_scratch));
+    storage_ = std::make_unique<Storage>(std::move(auxiliary), std::move(explicit_scratch));
   }
 
   /// Computes the time derivative of the state. This is an `ansatz::ode::ExplicitResidual`.
@@ -146,8 +177,9 @@ public:
   result_type operator()([[maybe_unused]] double t, const vector_type& u, vector_type& u_dot) {
     assert(storage_ != nullptr && "a CellResidual was used before MemoryRegistry::connect");
     return run(physics_.explicit_residual_steps(), storage_->explicit_scratch,
-               std::tuple(name_field<field::State>(u, space_->index_map()),
-                          name_field<field::Output>(u_dot, space_->index_map())));
+               std::tuple_cat(std::tuple(name_field<field::State>(u, space_->index_map()),
+                                         name_field<field::Output>(u_dot, space_->index_map())),
+                              name_auxiliary_fields()));
   }
 
 private:
@@ -156,10 +188,40 @@ private:
   /// The scratch memory of their kernels.
   using ExplicitScratch = detail::ScratchOf<ExplicitSteps, core::MemoryRegistry<B, C>>;
 
+  /// The auxiliary fields with their values, as a `std::tuple`.
+  using StoredFields =
+      detail::StoredFields<decltype(std::declval<const Physics&>().auxiliary_fields()),
+                           vector_type>::type;
+
   /// Everything that takes memory from the registry.
   struct Storage {
+    StoredFields auxiliary; ///< The auxiliary fields.
     ExplicitScratch::type explicit_scratch; ///< For each step of the explicit residual.
   };
+
+  /// Creates a vector for an auxiliary field.
+  ///
+  /// @param registry Allocates it.
+  /// @param space Its unknowns.
+  /// @return The vector.
+  // TODO: with several ranks, the layout needs the neighbors and the sharing of that of the state.
+  [[nodiscard]] static vector_type create_vector(core::MemoryRegistry<B, C>& registry,
+                                                 const FunctionSpace auto& space) {
+    const layout_type layout(registry.create_layout(space.shape()));
+    return layout.template create_vector<value_type>(core::Lifetime::scratch);
+  }
+
+  /// Lets steps find the auxiliary fields.
+  ///
+  /// @return A `std::tuple` of what `name_field` returns.
+  [[nodiscard]] auto name_auxiliary_fields() {
+    return std::apply(
+        [](auto&... stored) {
+          return std::tuple(name_field<typename std::remove_cvref_t<decltype(stored)>::name>(
+              stored.vector, stored.field.space->index_map())...);
+        },
+        storage_->auxiliary);
+  }
 
   /// Lets steps find a vector by a name.
   ///

@@ -65,11 +65,13 @@ concept FunctionSpace = requires(const S& space) {
 /// Governing equations together with the numerical method that solves them, as
 /// `ansatz::phys::CellResidual` needs them.
 ///
-/// It knows what happens in a cell, but no mesh and no vectors.
+/// It knows what happens in a cell, but no vectors and not how cells are arranged.
 ///
 /// - `value_type` is the type of the numbers in its fields.
 /// - `component_count` is the number of components of the state.
 /// - `lanes` is how many cells its kernels compute at once.
+/// - `auxiliary_fields()` declares the fields that it needs for intermediate results. The
+///   `std::tuple` can be empty.
 /// - `explicit_residual_steps()` returns the steps that compute the time derivative of the state.
 ///   They are created anew for each residual.
 ///
@@ -77,6 +79,7 @@ concept FunctionSpace = requires(const S& space) {
 template <class P>
 concept CellPhysics = core::RealNumber<typename P::value_type> && requires(const P& physics) {
   typename std::bool_constant<(P::component_count >= 1 && P::lanes >= 1)>;
+  { physics.auxiliary_fields() } -> AuxiliaryFieldList;
   { physics.explicit_residual_steps() } -> StepList;
 };
 
