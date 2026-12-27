@@ -158,6 +158,16 @@ const suite<"CG preconditioner"> preconditioner_suite = [] {
         }
       };
 
+  tag("fn:ansatz::phys::ConjugateGradientPreconditioner::update_state") /
+      "stops if it was not connected to the registry"_test = [] {
+        Line line({.cells = {5}}, {.velocity = {0}, .diffusivity = 1}, implicit_steps(0, 1, 1));
+        Preconditioner preconditioner({}, line.diffusion, line.layout);
+        line.registry.allocate();
+        std::ranges::fill(line.u.values(), 1.0);
+        expect(throws<core::FatalError>(
+            [&] { static_cast<void>(preconditioner.update_state(0.0, line.u, line.u)); }));
+      };
+
   // One step is 640,000 times the square of the size of a cell over the diffusivity. The residual
   // of CG grows at first, so a solve that is cut short looks worse than none.
   tag("fn:ansatz::phys::ConjugateGradientPreconditionerSettings::max_iterations") /
