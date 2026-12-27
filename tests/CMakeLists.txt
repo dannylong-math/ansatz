@@ -265,6 +265,13 @@ ansatz_test(chem/equation_tests.cpp LIBRARIES ansatz::chem)
 ansatz_test(chem/equilibrium_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/kinetics_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/mechanism_tests.cpp LIBRARIES ansatz::chem)
+ansatz_test(chem/rate_derivatives_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::chem misaligned_malloc)
+set_source_files_properties(chem/rate_derivatives_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+# With the least optimization that is supported, see linalg/small_derivatives_tests.cpp.
+ansatz_test(chem/rate_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
+set_source_files_properties(chem/rate_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(communication_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(conformance_tests.cpp LIBRARIES ansatz::eos ansatz::linalg ansatz::mesh ansatz::phys)
 ansatz_test(cell_batches_tests.cpp LIBRARIES ansatz::core)
