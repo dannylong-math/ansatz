@@ -318,6 +318,7 @@ set_source_files_properties(eos/nasa_properties_tests.cpp PROPERTIES COMPILE_OPT
 ansatz_test(eos/nasa_temperature_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(eos/needed_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(eos/peng_robinson_tests.cpp LIBRARIES ansatz::eos)
+ansatz_test(eos/potentials_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(eos/properties_tests.cpp LIBRARIES ansatz::eos)
 # With counters for coverage, Enzyme fails on this file. The next one runs the same code.
 if(NOT CPP_CHECKS STREQUAL "coverage")
