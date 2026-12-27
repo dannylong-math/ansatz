@@ -1,11 +1,10 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/alpaka.hpp>
 #include <ansatz/core/memory.hpp>
-#include <ansatz/linalg/basis.hpp>
-#include <ansatz/linalg/vector.hpp>
 
 #include "backend_checks.hpp"
 #include "child_process.hpp"
+#include "held_alpaka.hpp"
 #include "pass_checks.hpp"
 
 #include <algorithm>
@@ -17,15 +16,16 @@
 #include <functional>
 #include <limits>
 #include <semaphore>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
-namespace linalg = ansatz::linalg;
 using core::EvaluationError;
 using core::LocalIndex;
 using core::backend::Alpaka;
@@ -35,6 +35,7 @@ using Early = Alpaka<alpaka::queueKind::NonBlocking>;
 
 static_assert(core::Backend<Alpaka<>>);
 static_assert(core::Backend<Early>);
+static_assert(core::Backend<HeldAlpaka>);
 
 constexpr LocalIndex size = 1000;
 
@@ -102,6 +103,7 @@ const suite<"alpaka"> alpaka_suite = [] {
   add_backend_tests<Serial>("ansatz::core::backend::Serial");
   add_backend_tests<Alpaka<>>("ansatz::core::backend::Alpaka");
   add_backend_tests<Early>("ansatz::core::backend::Alpaka");
+  add_backend_tests<HeldAlpaka>("ansatz::core::backend::Alpaka");
   add_loop_tests<Serial, Alpaka<>, Early>();
   add_pass_tests<Alpaka<>, Early>();
 
@@ -165,21 +167,53 @@ const suite<"alpaka"> alpaka_suite = [] {
     expect(output.contains("thrown by a body")) << output;
   } | std::tuple<Alpaka<>, Early>{};
 
-  tag("fn:ansatz::linalg::Basis") / "a basis works on alpaka"_test = []<class B>() {
-    const core::Context context{B()};
+  tag("fn:ansatz::core::backend::Alpaka::available_memory") /
+      "arrays that need more memory than there is are refused"_test = [] {
+    if (not Serial::available_memory()) {
+      expect(true) << "it is not known on this system";
+      return;
+    }
+    const core::Context context{Alpaka()};
     core::MemoryRegistry registry(context);
-    const linalg::Layout layout(registry.create_layout({.owned = 2500}));
-    linalg::Basis basis = layout.template create_basis<float>(5);
-    auto x = layout.template create_vector<double>(core::Lifetime::scratch);
+    const core::Layout layout =
+        registry.create_layout({.owned = std::numeric_limits<LocalIndex>::max()});
+    const std::vector arrays = layout.create_block<double>(1000);  // 16 TB
+    std::string message;
+    try {
+      registry.allocate();
+    } catch (const core::FatalError& error) {
+      message = error.message();
+    }
+    expect(message.contains(" available. ")) << message;
+  };
+
+  tag("fn:ansatz::core::Array") / "an array ends after the loops that read it"_test = [] {
+    const core::Context context{HeldAlpaka()};
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1000});
+    double sum = 0;
+    const auto start_to_add = [&](const auto& array) {
+      context.backend().for_each(
+          {.begin = 0, .end = 1000},
+          [x = array.values().data(), to = &sum](LocalIndex i) { *to += x[i]; });
+    };
+    auto array = layout.create_array<double>(core::Lifetime::scratch);
+    auto other = layout.create_array<double>(core::Lifetime::scratch);
     registry.allocate();
-    std::ranges::fill(x.owned_values(), 1.0);
-    for (int j = 0; j < 5; ++j) { basis.set(j, j + 1, x); }
-    std::vector<double> products(5);
-    basis.multi_dot(x, products);
-    expect(that % products == std::vector{2500.0, 5000.0, 7500.0, 10000.0, 12500.0});
-    x.add_scaled_basis(products, basis);
-    expect(std::ranges::count(x.owned_values(), 137501.0) == 2500) << "1 + 2500 (1 + 4 + 9 + 16 + 25)";
-  } | std::tuple<Alpaka<>, Early>{};
+    std::ranges::fill(array.values(), 1.0);
+    start_to_add(std::as_const(array));
+    array = std::move(other);  // releases the memory of the first one
+    expect(that % sum == 1000.0);
+
+    std::ranges::fill(array.values(), 1.0);
+    try {
+      const auto local = std::move(array);
+      start_to_add(local);
+      throw std::runtime_error("");
+    } catch (const std::runtime_error&) {
+      expect(that % sum == 2000.0) << "after an exception";
+    }
+  };
 
   tag("fn:ansatz::core::backend::Alpaka::allocate") / "too much memory is a fatal error"_test = [] {
     expect(throws<core::FatalError>([] {
