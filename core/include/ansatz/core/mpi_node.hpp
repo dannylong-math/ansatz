@@ -10,7 +10,6 @@
 #include <mpi.h>
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -70,8 +69,25 @@ private:
   void* start_ = nullptr;
 };
 
-// Copies values between ranks with two barriers. The first one completes once all ranks have
-// started, so all values are written. The second completes once all have copied, so the values may
+// How ranks wait for each other in one copy, or in one read. The start says that this rank has written
+// its values.
+class SharedTurns {
+public:
+  SharedTurns() = default;
+  SharedTurns(const SharedTurns&) = delete;
+  SharedTurns& operator=(const SharedTurns&) = delete;
+  virtual ~SharedTurns() = default;
+
+  // Returns once this rank can read the values of others.
+  virtual void wait_for_writers() = 0;
+  // Says that this rank has read them. Returns at once.
+  virtual void tell_writers() = 0;
+  // Returns once this rank can write its own values again.
+  virtual void wait_for_readers() = 0;
+};
+
+// Lets all ranks wait for all with two barriers. The first one completes once all ranks have
+// started, so all values are written. The second completes once all have read, so the values may
 // change again.
 //
 // Why no rank reads a value too early, or one that is written too late:
@@ -79,7 +95,7 @@ private:
 // - In MPI, a write to a window and a read of it by another process are ordered if there is a
 //   MPI_Win_sync after the write, then something that lets the reader wait for the writer, and
 //   then a MPI_Win_sync before the read (MPI 3.0, sections 11.4 and 11.7). This is the order here:
-//   write, sync, first barrier, sync, copy, sync, second barrier, sync, write. A barrier alone
+//   write, sync, first barrier, sync, read, sync, second barrier, sync, write. A barrier alone
 //   is not enough, as it only promises something about messages. All of it is in an epoch of
 //   MPI_Win_lock_all. The windows have the unified memory model, as all shared ones do on machines
 //   with coherent caches, so there is no second copy of the values that would need an update.
@@ -93,10 +109,43 @@ private:
 //   values, and without the third one, this rank could still read values after it has told the
 //   others that it is done. MPI libraries use an instruction such as `dmb ish` in MPI_Win_sync.
 //
-// The second barrier is started after the copy, so in a function that waits. MPI matches barriers
-// by their order, so a process makes its copies in the order in which they were started, whichever
-// it waits for. Both kinds of barriers need a communicator of their own, as a rank can start another
-// copy before or after it has made this one.
+// MPI matches barriers by their order. So the second barriers of copies and those of reads have
+// communicators of their own, apart from the first ones: a rank can start another copy before or
+// after it has made this one.
+class MpiBarriers final : public SharedTurns {
+public:
+  MpiBarriers(MPI_Comm started, MPI_Comm finished, std::shared_ptr<const MpiSharedMemory> memory)
+      : memory_(std::move(memory)), finished_(finished) {
+    memory_->sync();
+    MPI_Ibarrier(started, &request_);
+  }
+
+  void wait_for_writers() override {
+    MPI_Wait(&request_, MPI_STATUS_IGNORE);
+    memory_->sync();
+  }
+
+  void tell_writers() override {
+    memory_->sync();
+    MPI_Ibarrier(finished_, &request_);
+  }
+
+  void wait_for_readers() override {
+    MPI_Wait(&request_, MPI_STATUS_IGNORE);
+    memory_->sync();
+  }
+
+private:
+  std::shared_ptr<const MpiSharedMemory> memory_;
+  MPI_Comm finished_;
+  MPI_Request request_ = MPI_REQUEST_NULL; // the first barrier, and then the second
+};
+
+// Copies values between ranks. What it waits for is up to its SharedTurns.
+//
+// This rank only says that it has made a copy after that, so in a function that waits. Others take it
+// to be done with all earlier copies as well. So a process makes its copies in the order in which they
+// were started, whichever it waits for.
 //
 // Ranks may wait in different orders, also one of them for a copy and another one in a sum. For
 // that, make_started_copies() comes before everything that waits for other ranks. It cannot end
@@ -128,12 +177,10 @@ private:
 // copies for all of its groups.
 class MpiSharedCopy final : public SharedCopy {
 public:
-  MpiSharedCopy(MPI_Comm started, MPI_Comm copied, std::shared_ptr<const MpiSharedMemory> memory,
-                std::function<void()> copy)
-      : memory_(std::move(memory)), copy_(std::move(copy)), copied_(copied) {
+  // `turns` has just started.
+  MpiSharedCopy(std::unique_ptr<SharedTurns> turns, std::function<void()> copy)
+      : turns_(std::move(turns)), copy_(std::move(copy)) {
     waiting().push_back(this);
-    memory_->sync();
-    MPI_Ibarrier(started, &request_);
   }
   MpiSharedCopy(const MpiSharedCopy&) = delete;
   MpiSharedCopy& operator=(const MpiSharedCopy&) = delete;
@@ -142,8 +189,7 @@ public:
   void wait() override {
     if (is_done_) return;
     while (!has_copied_) make_first();
-    MPI_Wait(&request_, MPI_STATUS_IGNORE);
-    memory_->sync();
+    turns_->wait_for_readers();
     is_done_ = true;
   }
 
@@ -177,40 +223,32 @@ private:
 
   void make() {
     has_copied_ = true; // first, so that an exception does not let the destructor wait forever
-    std::array started{std::exchange(request_, MPI_REQUEST_NULL)};
-    MPI_Waitall(1, started.data(), MPI_STATUSES_IGNORE);
-    memory_->sync();
+    turns_->wait_for_writers();
     copy_();
-    memory_->sync();
-    MPI_Ibarrier(copied_, &request_);
+    turns_->tell_writers();
   }
 
-  std::shared_ptr<const MpiSharedMemory> memory_;
+  std::unique_ptr<SharedTurns> turns_;
   std::function<void()> copy_;
-  MPI_Comm copied_;
-  MPI_Request request_ = MPI_REQUEST_NULL; // the first barrier, and then the second
   bool has_copied_ = false;
   bool is_done_ = false;
 };
 
 inline void make_started_copies() { MpiSharedCopy::make_all(); }
 
-// Reads values of other ranks where they are. It has the two barriers of MpiSharedCopy, and the
-// same order: write, sync, first barrier, sync, read, sync, second barrier, sync, write. But the
-// second barrier starts in end(), which returns at once. Only wait_for_readers() waits for it, which
-// a rank calls before it writes again. So no rank waits because another one reads for longer, unless
-// it has to write.
+// Reads values of other ranks where they are. It takes the same turns as MpiSharedCopy, but says in
+// end() that this rank has read, and returns at once. Only wait_for_readers() waits for the others,
+// which a rank calls before it writes again. So no rank waits because another one reads for longer,
+// unless it has to write.
 //
-// The second barriers have a communicator of their own, so that their order does not depend on when
-// this rank makes its copies. They start in the order in which the reads were started, whichever ends
-// first. MpiSharedCopy explains why ranks never wait in a circle.
+// This does not count as the end of a copy, so that the order does not depend on when this rank makes
+// its copies. Reads end for the others in the order in which they were started, whichever ends first.
+// MpiSharedCopy explains why ranks never wait in a circle.
 class MpiSharedRead final : public SharedRead {
 public:
-  MpiSharedRead(MPI_Comm started, MPI_Comm ended, std::shared_ptr<const MpiSharedMemory> memory)
-      : memory_(std::move(memory)), ended_(ended) {
+  // `turns` has just started.
+  explicit MpiSharedRead(std::unique_ptr<SharedTurns> turns) : turns_(std::move(turns)) {
     going_on().push_back(this);
-    memory_->sync();
-    MPI_Ibarrier(started, &request_);
   }
   MpiSharedRead(const MpiSharedRead&) = delete;
   MpiSharedRead& operator=(const MpiSharedRead&) = delete;
@@ -225,8 +263,7 @@ public:
   void wait() override {
     if (can_read_) return;
     make_started_copies();
-    MPI_Wait(&request_, MPI_STATUS_IGNORE);
-    memory_->sync();
+    turns_->wait_for_writers();
     can_read_ = true;
   }
 
@@ -244,27 +281,23 @@ public:
     if (is_done_) return;
     assert(has_told_others_ && "this rank waits for the end of reads that it has not ended itself");
     make_started_copies();
-    MPI_Wait(&request_, MPI_STATUS_IGNORE);
-    memory_->sync();
+    turns_->wait_for_readers();
     is_done_ = true;
   }
 
 private:
-  // Those of this process whose second barrier has not started, in the order of their start.
+  // Those of this process whose end the others do not know yet, in the order of their start.
   [[nodiscard]] static std::deque<MpiSharedRead*>& going_on() {
     static std::deque<MpiSharedRead*> reads;
     return reads;
   }
 
   void tell_others() {
-    memory_->sync();
-    MPI_Ibarrier(ended_, &request_);
+    turns_->tell_writers();
     has_told_others_ = true;
   }
 
-  std::shared_ptr<const MpiSharedMemory> memory_;
-  MPI_Comm ended_;
-  MPI_Request request_ = MPI_REQUEST_NULL; // the first barrier, and then the second
+  std::unique_ptr<SharedTurns> turns_;
   bool can_read_ = false;
   bool has_ended_ = false;
   bool has_told_others_ = false;
@@ -327,18 +360,23 @@ public:
   [[nodiscard]] std::unique_ptr<SharedCopy>
   start_copy(std::shared_ptr<const SharedMemory> memory,
              std::function<void()> copy) const override {
-    return std::make_unique<MpiSharedCopy>(
-        ranks_, copied_, std::static_pointer_cast<const MpiSharedMemory>(std::move(memory)),
-        std::move(copy));
+    return std::make_unique<MpiSharedCopy>(start_turns(copied_, std::move(memory)),
+                                           std::move(copy));
   }
 
   [[nodiscard]] std::unique_ptr<SharedRead>
   start_read(std::shared_ptr<const SharedMemory> memory) const override {
-    return std::make_unique<MpiSharedRead>(
-        ranks_, ended_, std::static_pointer_cast<const MpiSharedMemory>(std::move(memory)));
+    return std::make_unique<MpiSharedRead>(start_turns(ended_, std::move(memory)));
   }
 
 private:
+  // `finished` is the communicator for what comes after the reads.
+  [[nodiscard]] std::unique_ptr<SharedTurns>
+  start_turns(MPI_Comm finished, std::shared_ptr<const SharedMemory> memory) const {
+    return std::make_unique<MpiBarriers>(
+        ranks_, finished, std::static_pointer_cast<const MpiSharedMemory>(std::move(memory)));
+  }
+
   std::shared_ptr<const void> keep_alive_;
   MPI_Comm ranks_;                   // its barriers mean that a copy or a read was started
   MPI_Comm copied_ = MPI_COMM_NULL;  // these that a copy was made
