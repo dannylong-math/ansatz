@@ -3,7 +3,7 @@
 //
 // The source comes from the equations in another form than that of the library, with material
 // derivatives of the velocity and the temperature. It was compared with the one that a computer
-// algebra system derives from the form with fluxes.
+// algebra system derives from the form with fluxes, in 2D and in 3D.
 #pragma once
 
 #include <ansatz/core/combine.hpp>
@@ -38,34 +38,45 @@ constexpr test_fluids::PerfectGas gas;
 constexpr double viscosity = 0.02;
 constexpr double conductivity = 0.03;
 
-using Point = std::array<double, 2>;
-using State = std::array<double, 4>;  // density, momentum and total energy
+template <int D>
+using Point = std::array<double, std::size_t{D}>;
+template <int D>
+using State = std::array<double, std::size_t{D + 2}>;  // density, momentum and total energy
 
 // A number and its derivatives at a point.
+template <int D>
 struct Local {
   double value;
-  double rate;                  // by the time
-  Point slope;                  // by the position
-  std::array<Point, 2> second;  // twice by the position
+  double rate;                                   // by the time
+  Point<D> slope;                                // by the position
+  std::array<Point<D>, std::size_t{D}> second;  // twice by the position
+
+  [[nodiscard]] double laplacian() const {
+    double sum = 0;
+    for (std::size_t i = 0; i < slope.size(); ++i) { sum += second[i][i]; }
+    return sum;
+  }
 };
 
+template <int D>
 struct Wave {
   double mean;
   double amplitude;
-  std::array<int, 2> direction;
+  std::array<int, std::size_t{D}> direction;
   double frequency;
   double phase;
 
-  [[nodiscard]] Local at(const Point& x, double t) const {
+  [[nodiscard]] Local<D> at(const Point<D>& x, double t) const {
     constexpr double k = 2 * std::numbers::pi;
-    const double angle =
-        k * (direction[0] * x[0] + direction[1] * x[1] - frequency * t) + phase;
+    double turns = -frequency * t;
+    for (std::size_t i = 0; i < x.size(); ++i) { turns += direction[i] * x[i]; }
+    const double angle = k * turns + phase;
     const double wave = amplitude * std::sin(angle);
     const double slope = amplitude * k * std::cos(angle);
-    Local local{.value = mean + wave, .rate = -frequency * slope, .slope = {}, .second = {}};
-    for (std::size_t i = 0; i < 2; ++i) {
+    Local<D> local{.value = mean + wave, .rate = -frequency * slope, .slope = {}, .second = {}};
+    for (std::size_t i = 0; i < x.size(); ++i) {
       local.slope[i] = direction[i] * slope;
-      for (std::size_t j = 0; j < 2; ++j) {
+      for (std::size_t j = 0; j < x.size(); ++j) {
         local.second[i][j] = -k * k * direction[i] * direction[j] * wave;
       }
     }
@@ -73,61 +84,92 @@ struct Wave {
   }
 };
 
-constexpr Wave density{1, 0.1, {1, 1}, 1, 0};
-constexpr std::array<Wave, 2> velocity{{{0.4, 0.1, {0, 1}, -0.5, 1}, {-0.3, 0.1, {1, -1}, 1, 2}}};
-constexpr Wave temperature{1, 0.1, {1, 0}, 0.5, 3};
+template <int D>
+struct Solution {
+  Wave<D> density;
+  std::array<Wave<D>, std::size_t{D}> velocity;
+  Wave<D> temperature;
 
-inline State exact(const Point& x, double t) {
-  const double rho = density.at(x, t).value;
-  const double u = velocity[0].at(x, t).value;
-  const double v = velocity[1].at(x, t).value;
-  const double T = temperature.at(x, t).value;
-  return {rho, rho * u, rho * v, rho * (gas.heat_capacity * T + (u * u + v * v) / 2)};
-}
-
-// What has to be added to the time derivative of each component.
-inline State source(const Point& x, double t) {
-  const Local rho = density.at(x, t);
-  const std::array<Local, 2> u{velocity[0].at(x, t), velocity[1].at(x, t)};
-  const Local T = temperature.at(x, t);
-  // The rate of change for somebody who moves with the flow.
-  const auto material = [&](const Local& f) {
-    return f.rate + u[0].value * f.slope[0] + u[1].value * f.slope[1];
-  };
-  const double divergence = u[0].slope[0] + u[1].slope[1];
-  const double R = (gas.gamma - 1) * gas.heat_capacity;
-
-  const double mass = material(rho) + rho.value * divergence;
-  State result{mass, 0, 0, 0};
-  const double kinetic = (u[0].value * u[0].value + u[1].value * u[1].value) / 2;
-  double heating = rho.value * gas.heat_capacity * material(T) +
-                   R * rho.value * T.value * divergence -
-                   conductivity * (T.second[0][0] + T.second[1][1]);
-  for (std::size_t i = 0; i < 2; ++i) {
-    const double pressure_slope = R * (rho.slope[i] * T.value + rho.value * T.slope[i]);
-    const double divergence_slope = u[0].second[0][i] + u[1].second[1][i];
-    const double friction =
-        viscosity * (u[i].second[0][0] + u[i].second[1][1] + divergence_slope / 3);
-    const double force = rho.value * material(u[i]) + pressure_slope - friction;
-    result[1 + i] = mass * u[i].value + force;
-    result[3] += force * u[i].value;
-    for (std::size_t j = 0; j < 2; ++j) {
-      const double stress = viscosity * (u[i].slope[j] + u[j].slope[i] -
-                                         (i == j ? 2.0 / 3 * divergence : 0));
-      heating -= stress * u[i].slope[j];
+  [[nodiscard]] State<D> exact(const Point<D>& x, double t) const {
+    const double rho = density.at(x, t).value;
+    State<D> state{rho};
+    double energy = gas.heat_capacity * temperature.at(x, t).value;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double u = velocity[i].at(x, t).value;
+      state[1 + i] = rho * u;
+      energy += u * u / 2;
     }
+    state.back() = rho * energy;
+    return state;
   }
-  result[3] += mass * (gas.heat_capacity * T.value + kinetic) + heating;
-  return result;
-}
+
+  // What has to be added to the time derivative of each component.
+  [[nodiscard]] State<D> source(const Point<D>& x, double t) const {
+    const Local<D> rho = density.at(x, t);
+    const Local<D> T = temperature.at(x, t);
+    std::array<Local<D>, std::size_t{D}> u;
+    double divergence = 0;
+    double kinetic = 0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      u[i] = velocity[i].at(x, t);
+      divergence += u[i].slope[i];
+      kinetic += u[i].value * u[i].value / 2;
+    }
+    // The rate of change for somebody who moves with the flow.
+    const auto material = [&](const Local<D>& f) {
+      double rate = f.rate;
+      for (std::size_t i = 0; i < x.size(); ++i) { rate += u[i].value * f.slope[i]; }
+      return rate;
+    };
+    const double R = (gas.gamma - 1) * gas.heat_capacity;
+
+    const double mass = material(rho) + rho.value * divergence;
+    State<D> result{mass};
+    double heating = rho.value * gas.heat_capacity * material(T) +
+                     R * rho.value * T.value * divergence - conductivity * T.laplacian();
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double pressure_slope = R * (rho.slope[i] * T.value + rho.value * T.slope[i]);
+      double divergence_slope = 0;
+      for (std::size_t j = 0; j < x.size(); ++j) { divergence_slope += u[j].second[j][i]; }
+      const double friction = viscosity * (u[i].laplacian() + divergence_slope / 3);
+      const double force = rho.value * material(u[i]) + pressure_slope - friction;
+      result[1 + i] = mass * u[i].value + force;
+      result.back() += force * u[i].value;
+      for (std::size_t j = 0; j < x.size(); ++j) {
+        const double stress = viscosity * (u[i].slope[j] + u[j].slope[i] -
+                                           (i == j ? 2.0 / 3 * divergence : 0));
+        heating -= stress * u[i].slope[j];
+      }
+    }
+    result.back() += mass * (gas.heat_capacity * T.value + kinetic) + heating;
+    return result;
+  }
+};
+
+template <int D>
+constexpr Solution<D> solution = {};
+template <>
+constexpr Solution<2> solution<2>{
+    .density = {1, 0.1, {1, 1}, 1, 0},
+    .velocity = {{{0.4, 0.1, {0, 1}, -0.5, 1}, {-0.3, 0.1, {1, -1}, 1, 2}}},
+    .temperature = {1, 0.1, {1, 0}, 0.5, 3}};
+// Each number depends on more than one direction, and none on the same as another.
+template <>
+constexpr Solution<3> solution<3>{
+    .density = {1, 0.1, {1, 1, 0}, 1, 0},
+    .velocity = {{{0.4, 0.1, {0, 1, 1}, -0.5, 1},
+                  {-0.3, 0.1, {1, 0, -1}, 1, 2},
+                  {0.2, 0.1, {1, -1, 0}, 0.5, 4}}},
+    .temperature = {1, 0.1, {1, 0, 1}, 0.5, 3}};
 
 // Integrates the source with each test function, times a factor.
-template <class Evaluator, class PointRule, int LinePoints>
+template <int D, class Evaluator, class PointRule, int LinePoints>
 struct SourceKernel {
   using Scratch = Evaluator::template Fields<tensor::eval::value>;
 
   Evaluator evaluator;
-  const ansatz::mesh::CartesianMesh<2>* cells;
+  const ansatz::mesh::CartesianMesh<D>* cells;
+  Solution<D> solution;
   double time;
   double factor = 1;
 
@@ -136,15 +178,18 @@ struct SourceKernel {
     using Real = std::remove_cvref_t<decltype(out[0])>;
     constexpr auto points = PointRule::template quadrature<LinePoints>().nodes;
     evaluator.for_each_point([&](std::size_t q) {
-      std::array<State, std::size_t{Real::size}> sources;
+      std::array<State<D>, std::size_t{Real::size}> sources;
       for (int lane = 0; lane < Real::size; ++lane) {
-        Point x = cells->lower_corner(batch[lane]);
-        x[0] += points[q % LinePoints] * cells->cell_size()[0];
-        x[1] += points[q / LinePoints] * cells->cell_size()[1];
-        sources[static_cast<std::size_t>(lane)] = source(x, time);
+        Point<D> x = cells->lower_corner(batch[lane]);
+        std::size_t rest = q;
+        for (std::size_t d = 0; d < x.size(); ++d) {
+          x[d] += points[rest % LinePoints] * cells->cell_size()[d];
+          rest /= LinePoints;
+        }
+        sources[static_cast<std::size_t>(lane)] = solution.source(x, time);
       }
-      ansatz::linalg::SmallVector<Real, 4> all;
-      for (std::size_t c = 0; c < 4; ++c) {
+      ansatz::linalg::SmallVector<Real, D + 2> all;
+      for (std::size_t c = 0; c < std::size_t{D + 2}; ++c) {
         all[c] = Real([&](int lane) { return factor * sources[static_cast<std::size_t>(lane)][c]; });
       }
       fields.set_source(q, all);
@@ -179,19 +224,24 @@ struct WithSource : Flow {
 };
 
 // The method of an order, with as many quadrature points as nodes.
-template <int Order, class PointRule = ansatz::sbp::Lobatto>
+template <int Order, class PointRule = ansatz::sbp::Lobatto, int D = 2>
 struct Method {
+  static constexpr int dimension = D;
   static constexpr int order = Order;
   static constexpr int line_nodes = Order + 1;
   using Basis =
       tensor::LagrangeBasis<ansatz::sbp::Lobatto, line_nodes, PointRule, line_nodes>;
-  using Flow = phys::CompressibleFlow<Basis, 2, test_fluids::PerfectGas>;
-  using Evaluator = tensor::CellEvaluator<Basis, 2, 4, core::Simd<double, Flow::lanes>>;
-  using Physics = WithSource<Flow, SourceKernel<Evaluator, PointRule, line_nodes>>;
+  using Flow = phys::CompressibleFlow<Basis, D, test_fluids::PerfectGas>;
+  using Evaluator = tensor::CellEvaluator<Basis, D, D + 2, core::Simd<double, Flow::lanes>>;
+  using Physics = WithSource<Flow, SourceKernel<D, Evaluator, PointRule, line_nodes>>;
 
-  static Physics create(const ansatz::mesh::CartesianMesh<2>& cells) {
+  static Physics create(const ansatz::mesh::CartesianMesh<D>& cells,
+                        const Solution<D>& solution = manufactured_flow::solution<D>) {
     return {Flow(gas, {.viscosity = viscosity, .conductivity = conductivity}, cells.cell_size()),
-            {.evaluator = Evaluator(cells.cell_size()), .cells = &cells, .time = 0}};
+            {.evaluator = Evaluator(cells.cell_size()),
+             .cells = &cells,
+             .solution = solution,
+             .time = 0}};
   }
 };
 

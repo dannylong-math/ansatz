@@ -22,6 +22,12 @@
 #
 #   ansatz_test(run_tests.cpp DERIVATIVES FAST_COVERAGE LIBRARIES ansatz::phys)
 #
+# LONG is for tests that take minutes. They are only built if ANSATZ_LONG_TESTS is on, which no preset
+# sets, and get the label "long". Run them before a release and after changes to what they test:
+#
+#   cmake --preset release -DANSATZ_LONG_TESTS=ON && cmake --build --preset release
+#   ctest --preset release -L long -V
+#
 # A file whose tests run on several MPI ranks lists how many:
 #
 #   ansatz_test(ghost_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
@@ -56,6 +62,8 @@
 #   ctest --test-dir build -L derivatives             only the derivative tests
 #   ctest --test-dir build -L mpi                     only the tests on several ranks
 #   UT_TAGS='fn:a::*;!slow' ctest --test-dir build    select by tag, see runner.hpp
+
+option(ANSATZ_LONG_TESTS "Build the tests that take minutes" OFF)
 
 # Tests use #include, not import. Scanning them for modules makes CMake 4.5 build
 # the std module with the options below, which fails.
@@ -121,15 +129,19 @@ function(set_mpi_properties name ranks)
     ENVIRONMENT "${mpi_environment}")
 endfunction()
 
-# ansatz_test(<file> [DERIVATIVES] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
+# ansatz_test(<file> [DERIVATIVES] [LONG] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
 function(ansatz_test source)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;FAST_COVERAGE;NDEBUG;ALPAKA" "" "RANKS;LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;LONG;FAST_COVERAGE;NDEBUG;ALPAKA" "" "RANKS;LIBRARIES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_LIBRARIES)
-    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...)")
+    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [LONG] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...)")
   endif()
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests "${source}")
   if(arg_DERIVATIVES AND NOT ANSATZ_DERIVATIVE_TESTS)
     message(STATUS "Leaving out ${source}, as ANSATZ_DERIVATIVE_TESTS is off")
+    return()
+  endif()
+  if(arg_LONG AND NOT ANSATZ_LONG_TESTS)
+    message(STATUS "Leaving out ${source}, as ANSATZ_LONG_TESTS is off")
     return()
   endif()
   if(arg_RANKS AND NOT ANSATZ_MPI)
@@ -185,6 +197,9 @@ function(ansatz_test source)
   if(arg_DERIVATIVES)
     target_link_libraries(${name} PRIVATE ansatz::derivatives)
     set_property(TEST ${tests} APPEND PROPERTY LABELS derivatives)
+  endif()
+  if(arg_LONG)
+    set_property(TEST ${tests} APPEND PROPERTY LABELS long)
   endif()
   if(arg_FAST_COVERAGE AND CPP_CHECKS STREQUAL "coverage")
     target_compile_options(${name} PRIVATE -fprofile-update=single)
@@ -504,6 +519,9 @@ ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/flow_error_weights_tests.cpp LIBRARIES ansatz::linalg ansatz::ode ansatz::phys)
 ansatz_test(phys/flow_jacobian_tests.cpp DERIVATIVES
             LIBRARIES ansatz::eos ansatz::linalg ansatz::mesh ansatz::phys ansatz::tensor)
+ansatz_test(phys/flow_orders_3d_tests.cpp DERIVATIVES LONG
+            LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
+                      ansatz::tensor)
 ansatz_test(phys/flux_jacobian_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/flux_jacobian_tests.cpp DERIVATIVES

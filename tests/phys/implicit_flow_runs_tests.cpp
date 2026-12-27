@@ -54,7 +54,7 @@ template <class M>
 class Manufactured {
 public:
   explicit Manufactured(int cells) : mesh_(flow_on_box::box<2>(cells)) {
-    flow.set([](const Point<2>& x) { return manufactured_flow::exact(x, 0); });
+    flow.set([](const Point<2>& x) { return manufactured_flow::solution<2>.exact(x, 0); });
   }
 
 private:
@@ -88,7 +88,7 @@ const suite<"implicit flow runs"> implicit_flow_runs_suite = [] {
           implicit_flow::Stepper(run.flow, implicit_flow::steps(3, end_time, end_time / steps))
               .run();
           errors.push_back(length(run.flow.error(
-              [](const Point<2>& x) { return manufactured_flow::exact(x, end_time); })));
+              [](const Point<2>& x) { return manufactured_flow::solution<2>.exact(x, end_time); })));
         }
         const double expected = p % 2 == 0 ? p : p + 1;
         expect(that % order_between(errors[0], errors[1]) > expected - 0.4);
