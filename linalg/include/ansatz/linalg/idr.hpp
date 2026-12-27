@@ -6,13 +6,15 @@
 /// registry.connect(solver); // the solver creates its vectors
 /// registry.allocate();
 ///
-/// auto result = solver.solve(a, b, x, 1e-8 * b.norm()); // a x = b
+/// auto result = solver.solve(a, b, x, 1e-8 * b.norm());                // a x = b
+/// result = solver.solve(a, preconditioner, b, x, 1e-8 * b.norm());
 /// ```
 #pragma once
 
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/iterative_solve.hpp>
 #include <ansatz/linalg/linear_solver.hpp>
@@ -20,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -40,7 +43,12 @@ struct IdrSettings {
   /// is about the same as BiCGSTAB. More than 8 rarely pays off.
   int s = 4;
   int max_iterations = 1000; ///< Most iterations in one solve.
-  /// Where the random vectors start.
+  /// Whether `x` is set to 0 first. Otherwise it is the initial guess, whose residual takes one
+  /// more application of the operator.
+  bool start_from_zero = false;
+  /// Where the random vectors start. If one `Idr` is the preconditioner of another one, give them
+  /// different seeds. The residuals of a solver are orthogonal to its own random vectors, so with
+  /// the same ones, the inner solver can end with `LinearSolveError::breakdown`.
   std::uint64_t seed = 0;
 };
 
@@ -58,11 +66,19 @@ struct IdrSettings {
 /// `LinearSolveError::breakdown`. A large \f$s\f$ can help, or `Gmres`. A singular matrix also ends
 /// with a breakdown, unless the system has a solution that is found before.
 ///
+/// A *preconditioner* \f$P^{-1}\f$ is an operator that roughly solves \f$P z = r\f$ for a \f$P\f$
+/// close to \f$A\f$. It is applied from the right, once in each iteration, so the residual stays
+/// that of the system itself. It can be a different one each time, for example another iterative
+/// method. Unlike for `Gmres`, this needs no setting, as it takes no more memory. But the more the
+/// preconditioner changes, the more iterations it takes, often many more than with `Gmres`. So
+/// solve such an inner system to a tolerance of about 0.01.
+///
 /// The random vectors are the same in each solve and in each run on the same ranks, see
 /// `Vector::set_random`, and so is the result. If the entries are divided among the ranks in
 /// another way, the number of iterations can change a little.
 ///
-/// Apart from those of the operator, each iteration sends two messages.
+/// Apart from those of the operator and the preconditioner, each iteration sends two
+/// messages.
 ///
 /// This is the variant with biorthogonal vectors of van Gijzen and Sonneveld, "Algorithm 913: An
 /// elegant IDR(s) variant that efficiently exploits biorthogonality properties", 2011.
@@ -90,6 +106,20 @@ public:
         s_(static_cast<std::size_t>(settings.s)), sums_(2 * s_ + 3), matrix_(s_ * s_),
         projections_(s_), coefficients_(s_) {}
 
+  /// Adds a function that is called with the statistics at the start and after each iteration.
+  ///
+  /// @param monitor The function, of which the solver keeps a copy. All ranks call it.
+  /// @param schedule When to call it, such as `core::EverySteps(10)`. Leave it out for every
+  ///   iteration.
+  /// @return This solver, to add more.
+  /// @throws core::FatalError if the function is an empty `std::function` or a null pointer.
+  template <class F, core::Schedule<LinearSolveStatistics> S = core::Always>
+    requires std::invocable<F&, const LinearSolveStatistics&>
+  Idr& add_monitor(F monitor, S schedule = {}) {
+    solve_.monitors.add(std::move(monitor), std::move(schedule));
+    return *this;
+  }
+
   /// Creates the vectors that the method needs. Programs call `registry.connect(solver)` instead,
   /// which calls this.
   ///
@@ -110,7 +140,7 @@ public:
                                                  .correction = create()});
   }
 
-  /// Solves \f$A x = b\f$. All ranks call it together.
+  /// Solves \f$A x = b\f$ without a preconditioner. All ranks call it together.
   ///
   /// @param a The operator \f$A\f$.
   /// @param b The right-hand side.
@@ -119,15 +149,42 @@ public:
   ///   `last_statistics()` has its residual.
   /// @param tolerance Largest norm of the residual \f$b - A x\f$ that counts as solved. It is
   ///   absolute, so multiply by the norm of `b` for a relative one. The same on all ranks.
+  /// @param scale What each entry of the residual is multiplied by before its norm is taken, or
+  ///   null. The method then works with the scaled residual. Use it if the equations have
+  ///   different units.
   /// @return A success if the residual of `x` is within the tolerance. It is computed from `x`, not
   ///   only estimated. All ranks return the same error code.
   /// @throws core::FatalError if the tolerance is negative or NaN, or if the solver was not
   ///   connected to the registry.
-  /// @pre `b` and `x` are different vectors with the layout of the solver.
-  ///   `ansatz::core::MemoryRegistry::allocate` was called.
+  /// @pre `b` and `x` are different vectors with the layout of the solver, which `scale` has as
+  ///   well, and it has no entry that is 0. `ansatz::core::MemoryRegistry::allocate` was called.
   template <LinearOperator<V> A>
-  core::Result<void, LinearSolveError> solve(A&& a, const V& b, V& x, double tolerance) {
-    return run(Problem<A>{a, b}, x, tolerance);
+  core::Result<void, LinearSolveError> solve(A&& a, const V& b, V& x, double tolerance,
+                                             const V* scale = nullptr) {
+    detail::NoPreconditioner none;
+    return run(Problem<A, detail::NoPreconditioner>{a, none, b, scale}, x, tolerance);
+  }
+
+  /// Solves \f$A x = b\f$ with a preconditioner. All ranks call it together.
+  ///
+  /// @param a The operator \f$A\f$.
+  /// @param p The preconditioner. `p.apply(r, z)` sets `z` to \f$P^{-1} r\f$.
+  /// @param b The right-hand side.
+  /// @param[in,out] x The initial guess, which becomes the solution, or after a failure the last
+  ///   one whose residual was computed, if it is better than the guess.
+  /// @param tolerance Largest norm of the residual \f$b - A x\f$ that counts as solved. The
+  ///   preconditioner does not change this norm.
+  /// @param scale What each entry of the residual is multiplied by before its norm is taken, or
+  ///   null. The preconditioner gets vectors without this scale.
+  /// @return A success if the residual of `x` is within the tolerance.
+  /// @throws core::FatalError if the tolerance is negative or NaN, or if the solver was not
+  ///   connected to the registry.
+  /// @pre `b` and `x` are different vectors with the layout of the solver, which `scale` has as
+  ///   well, and it has no entry that is 0. `ansatz::core::MemoryRegistry::allocate` was called.
+  template <LinearOperator<V> A, LinearOperator<V> P>
+  core::Result<void, LinearSolveError> solve(A&& a, P&& p, const V& b, V& x, double tolerance,
+                                             const V* scale = nullptr) {
+    return run(Problem<A, P>{a, p, b, scale}, x, tolerance);
   }
 
   /// What happened in the last solve, also if it failed.
@@ -145,20 +202,23 @@ private:
                              .template create_basis<typename V::value_type>(1));
 
   /// What to solve.
-  template <class A> struct Problem {
+  template <class A, class P> struct Problem {
     std::remove_reference_t<A>& a; ///< The operator.
+    std::remove_reference_t<P>& p; ///< The preconditioner, or `detail::NoPreconditioner`.
     const V& b;                    ///< The right-hand side.
+    const V* scale;                ///< What each entry of the residual is multiplied by, or null.
   };
 
   /// Vectors to work with.
   struct Storage {
     Basis shadows;    ///< Random vectors. In each round, the residual becomes orthogonal to them.
-    Basis directions; ///< The last steps, up to their lengths.
-    /// The operator applied to each direction. Vector `k` is orthogonal to the first `k` shadows.
+    Basis directions; ///< The last steps, up to their lengths. These are not scaled.
+    /// The operator applied to each direction, and scaled. Vector `k` is orthogonal to the first
+    /// `k` shadows.
     Basis images;
-    V residual;   ///< The residual, computed at the start of a cycle, then updated.
+    V residual;   ///< The scaled residual, computed at the start of a cycle, then updated.
     V direction;  ///< Where the next step goes.
-    V image;      ///< The operator applied to it.
+    V image;      ///< The operator applied to it, and scaled.
     V correction; ///< The sum of the steps. After a cycle, the new solution.
   };
 
@@ -187,14 +247,19 @@ private:
 
   /// Solves the system.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param x The initial guess, and the solution.
   /// @param tolerance Largest norm of the residual.
   /// @return Whether it was reached.
-  template <class A>
-  core::Result<void, LinearSolveError> run(const Problem<A>& problem, V& x, double tolerance) {
+  template <class A, class P>
+  core::Result<void, LinearSolveError> run(const Problem<A, P>& problem, V& x, double tolerance) {
     if (!storage_) core::fatal("IDR(s) has no memory: connect it to the registry before solve");
-    const auto start = [&] { return residual(problem, x); };
+    const auto start = [&] {
+      if (!settings_.start_from_zero) return residual(problem, x);
+      x.zero();
+      storage_->residual = problem.b;
+      return norm_of_residual(problem, core::ok());
+    };
     const auto cycle = [&](double norm) {
       create_shadows();
       return run_cycle(problem, norm, tolerance);
@@ -226,11 +291,12 @@ private:
   /// orthogonal to one more random vector each. The last one makes it smaller, which leads to the
   /// next of a sequence of spaces that lose \f$s\f$ dimensions in each round.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param norm Norm of the residual, which is in `storage_->residual`.
   /// @param tolerance Largest norm of the residual.
   /// @return How it ended, with the sum of all steps in `storage_->correction`.
-  template <class A> End run_cycle(const Problem<A>& problem, double norm, double tolerance) {
+  template <class A, class P>
+  End run_cycle(const Problem<A, P>& problem, double norm, double tolerance) {
     auto& [shadows, directions, images, r, v, w, correction] = *storage_;
     correction.zero();
     Progress progress{.tolerance = tolerance, .first = norm, .largest = norm, .norm = norm};
@@ -246,8 +312,10 @@ private:
       const bool is_last_of_round = k == s_;
       // The first round has no vectors of the one before.
       const std::size_t oldest = is_last_of_round || i < s_ ? s_ : k;
-      set_direction(is_last_of_round ? 1 : omega, oldest);
-      Evaluation evaluated = apply(problem, v, w);
+      Evaluation evaluated = set_direction(problem, is_last_of_round ? 1 : omega, oldest);
+      // Also after a failure, as the other ranks do not know of it yet.
+      evaluated = std::move(evaluated).and_also([&] { return apply(problem, v, w); });
+      if (problem.scale != nullptr) w.set_product(*problem.scale, w);
 
       std::ranges::fill(sums_, 0.0);
       shadows.local_multi_dot(w, products);
@@ -329,12 +397,15 @@ private:
 
   /// Sets `storage_->direction` to the vector that the operator is applied to.
   ///
-  /// It is the residual. If there are vectors of the round before, they are used to make the
-  /// residual orthogonal to all random vectors first.
+  /// It is the preconditioned residual. If there are vectors of the round before, they are used to
+  /// make the residual orthogonal to all random vectors first.
   ///
-  /// @param omega What the residual is multiplied by.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
+  /// @param omega What the preconditioned residual is multiplied by.
   /// @param k The first of the older vectors to use, or \f$s\f$ to use none.
-  void set_direction(double omega, std::size_t k) {
+  /// @return Whether the preconditioner succeeded on this rank.
+  template <class A, class P>
+  Evaluation set_direction(const Problem<A, P>& problem, double omega, std::size_t k) {
     auto& [shadows, directions, images, r, v, w, correction] = *storage_;
     w = r;
     if (k < s_) {
@@ -348,10 +419,27 @@ private:
       }
       w.add_scaled_basis(coefficients_, images);
     }
-    v = number(omega) * w;
+    if (problem.scale != nullptr) w.set_quotient(w, *problem.scale);
+    Evaluation evaluated = precondition(problem);
+    v *= number(omega);
     if (k < s_) {
       for (double& coefficient : coefficients_) coefficient = -coefficient;
       v.add_scaled_basis(coefficients_, directions);
+    }
+    return evaluated;
+  }
+
+  /// Applies the preconditioner to `storage_->image`. Without one, this is a copy.
+  ///
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
+  /// @return Whether it succeeded on this rank, with the result in `storage_->direction`.
+  template <class A, class P> Evaluation precondition(const Problem<A, P>& problem) {
+    if constexpr (detail::is_preconditioner<P>) {
+      ++solve_.statistics.preconditioner_applications;
+      return problem.p.apply(std::as_const(storage_->image), storage_->direction);
+    } else {
+      storage_->direction = storage_->image;
+      return core::ok();
     }
   }
 
@@ -416,25 +504,39 @@ private:
 
   /// Applies the operator.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param x The vector to apply it to.
   /// @param[out] y The result.
   /// @return Whether it succeeded on this rank.
-  template <class A> Evaluation apply(const Problem<A>& problem, const V& x, V& y) {
+  template <class A, class P>
+  Evaluation apply(const Problem<A, P>& problem, const V& x, V& y) {
     ++solve_.statistics.operator_applications;
     return problem.a.apply(x, y);
   }
 
-  /// Computes the residual \f$b - A x\f$, in `storage_->residual`.
+  /// Computes the scaled residual \f$b - A x\f$, in `storage_->residual`.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
   /// @param x The solution.
   /// @return The norm.
-  template <class A>
-  core::Result<double, LinearSolveError> residual(const Problem<A>& problem, const V& x) {
+  template <class A, class P>
+  core::Result<double, LinearSolveError> residual(const Problem<A, P>& problem, const V& x) {
     V& r = storage_->residual;
     Evaluation evaluated = apply(problem, x, r);
     r = problem.b - r;
+    return norm_of_residual(problem, std::move(evaluated));
+  }
+
+  /// Multiplies the residual by the scale, and computes its norm.
+  ///
+  /// @param problem The operator, the preconditioner, the right-hand side and the scale.
+  /// @param evaluated Whether this rank could compute the residual.
+  /// @return The norm, or why there is none.
+  template <class A, class P>
+  core::Result<double, LinearSolveError> norm_of_residual(const Problem<A, P>& problem,
+                                                          Evaluation evaluated) {
+    V& r = storage_->residual;
+    if (problem.scale != nullptr) r.set_product(*problem.scale, r);
     return solve_.norm_of_residual(local_squares(r), std::move(evaluated));
   }
 
