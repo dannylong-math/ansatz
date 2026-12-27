@@ -142,6 +142,36 @@ struct ThreeNodes : Residual {
   }
 };
 
+// Generic functions, which are meant for one node: u' = -4 u.
+const auto generic_residual = [](auto, const auto& u, const auto& u_dot, auto& out) -> ode::EvaluationResult {
+  out += u_dot + 4.0 * u;
+  return core::ok();
+};
+const auto generic_jvp = [](auto, const auto&, const auto&, const auto& v, const auto& v_dot,
+                            auto& out) -> ode::EvaluationResult {
+  out += v_dot + 4.0 * v;
+  return core::ok();
+};
+const auto generic_setup = [](auto, const auto& u, const auto&) -> ode::EvaluationResult {
+  expect(that % u.owned_values().size() == 2U);
+  return core::ok();
+};
+// Any time is right for this one, but not any vector, so its second form counts.
+struct AnyTime {
+  ode::EvaluationResult operator()(auto, const Vector& u, const Vector& u_dot, Vector& out) const {
+    return generic_residual(0, u, u_dot, out);
+  }
+  ode::EvaluationResult operator()(auto, In u, In u_dot, Out out) const {
+    return SlabResidual{{calls}}(std::vector<double>(u.size()), u, u_dot, out);
+  }
+  Calls* calls;
+};
+static_assert(not ode::SlabImplicitResidual<decltype(generic_residual), Vector>);
+static_assert(not ode::SlabImplicitResidual<decltype(generic_residual), Vector, double, 3>);
+static_assert(not ode::SlabJacobianVectorProduct<decltype(generic_jvp), Vector>);
+static_assert(not ode::SlabJacobianVectorProductSetup<decltype(generic_setup), Vector>);
+static_assert(ode::SlabImplicitResidual<AnyTime, Vector>);
+
 static_assert(ode::SlabImplicitResidual<SlabResidual, Vector>);
 static_assert(ode::SlabImplicitResidual<std::reference_wrapper<SlabResidual>, Vector>);
 static_assert(ode::SlabImplicitResidual<SlabResidual, Vector, double, 3>);
@@ -254,6 +284,21 @@ const suite<"functions for all nodes of a slab"> slab_callbacks_suite = [] {
       });
       expect((nodes == 3 ? calls.slab : calls.node) > 4) << "nodes=" << nodes;
       expect(that % (nodes == 3 ? calls.node : calls.slab) == 0) << "nodes=" << nodes;
+    }
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_implicit_residual") / tag("fn:ansatz::ode::TimeStepper::add_jvp") /
+      tag("fn:ansatz::ode::TimeStepper::add_jvp_setup") / "generic functions get one node at a time"_test = [] {
+    for (const ode::Method method : {ode::Method::backward_euler, radau_slab}) {
+      const Result a = run(method, 2, [](auto& stepper) {
+        stepper.add_implicit_residual(implicit_entrywise<double>([](double, double u, double u_dot) { return u_dot + 4 * u; }))
+            .add_jvp(jvp_entrywise<double>([](double, double, double v, double v_dot) { return v_dot + 4 * v; }));
+      });
+      const Result b = run(method, 2, [](auto& stepper) {
+        stepper.add_implicit_residual(generic_residual).add_jvp(generic_jvp).add_jvp_setup(generic_setup);
+      });
+      expect_same(a, b);
+      expect(that % b.statistics.jvp_setup_evaluations > 0U);
     }
   };
 
