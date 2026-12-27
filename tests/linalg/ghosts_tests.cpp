@@ -124,7 +124,8 @@ const suite<"ghosts"> ghosts_suite = [] {
   };
 
   tag("fn:ansatz::linalg::Vector::refresh_ghosts") /
-      "neighbors that no longer fit the size are caught"_test = [] {
+      tag("fn:ansatz::linalg::Layout::replace_neighbors") /
+      "neighbors from before a change of the size are caught until they are replaced"_test = [] {
     const core::Context context;
     core::MemoryRegistry registry(context);
     const core::Layout sizes = registry.create_layout({.owned = 2, .ghost = 1});
@@ -138,8 +139,67 @@ const suite<"ghosts"> ghosts_suite = [] {
     expect(throws<core::FatalError>([&] { v.refresh_ghosts(); })) << "another owned entry";
     registry.resize(sizes, {.owned = 2, .ghost = 2}, nothing_to_convert);
     expect(throws<core::FatalError>([&] { v.refresh_ghosts(); })) << "another ghost entry";
+    // Other ranks may have changed, so all have to agree that the neighbors are out of date.
     registry.resize(sizes, {.owned = 2, .ghost = 1}, nothing_to_convert);
-    expect(nothrow([&] { v.refresh_ghosts(); }));
+    expect(throws<core::FatalError>([&] { v.refresh_ghosts(); })) << "the same size";
+    expect(throws<core::FatalError>([&] { v.combine_ghosts(core::Combine::add); }));
+    // The vector was created before, and refers to the same layout.
+    layout.replace_neighbors({{.rank = 0, .send = {1}, .receive = {.begin = 2, .end = 3}}});
+    v.values()[1] = 7;
+    v.refresh_ghosts();
+    expect(that % v.values()[2] == 7.0);
+    expect(throws<core::FatalError>([&] { layout.replace_neighbors({}); })) << "a ghost from nowhere";
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / tag("fn:ansatz::linalg::Layout::replace_neighbors") /
+      "clients can replace the neighbors for those after them"_test = [] {
+    struct Mesh {
+      const linalg::Layout<>* layout;
+      void create_storage(core::MemoryRegistry<>& /*registry*/) {}
+      void after_resize() const {
+        layout->replace_neighbors({{.rank = 0, .send = {2}, .receive = {.begin = 3, .end = 4}}});
+      }
+    };
+    struct User {
+      linalg::Vector<double>* v;
+      void create_storage(core::MemoryRegistry<>& /*registry*/) {}
+      void after_resize() const {
+        v->owned_values().back() = 7;
+        v->refresh_ghosts();
+      }
+    };
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 2, .ghost = 1}),
+                                {{.rank = 0, .send = {0}, .receive = {.begin = 2, .end = 3}}});
+    auto v = layout.create_vector<double>(core::Lifetime::scratch);
+    Mesh mesh{&layout};
+    User user{&v};
+    registry.connect(mesh);
+    registry.connect(user);
+    registry.allocate();
+    registry.resize(layout, {.owned = 3, .ghost = 1}, []<class T>(std::span<const T>, std::span<T>) {});
+    expect(that % v.values().back() == 7.0) << "the ghost";
+  };
+
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "a resize during an exchange is caught"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 1, .ghost = 1}),
+                                {{.rank = 0, .send = {0}, .receive = {.begin = 1, .end = 2}}});
+    const linalg::Layout other(registry.create_layout({.owned = 1}));
+    auto v = layout.create_vector<double>(core::Lifetime::persistent);
+    registry.allocate();
+    const auto keep = []<class T>(std::span<const T> from, std::span<T> to) { to[0] = from[0]; };
+    v.values()[0] = 1;
+    v.values()[1] = 10;
+    auto exchange = v.start_combine_ghosts(core::Combine::add);
+    expect(throws<core::FatalError>([&] { registry.resize(layout, {.owned = 2, .ghost = 1}, keep); }));
+    expect(nothrow([&] { registry.resize(other, {.owned = 2}, keep); })) << "without a part in it";
+    exchange.wait();
+    expect(that % v.values()[0] == 11.0) << "nothing was lost";
+    expect(nothrow([&] { registry.resize(layout, {.owned = 2, .ghost = 1}, keep); }));
+    expect(that % v.values()[0] == 11.0);
   };
 
   tag("fn:ansatz::linalg::Vector::start_refresh_ghosts") /

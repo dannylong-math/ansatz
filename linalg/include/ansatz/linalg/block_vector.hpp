@@ -59,7 +59,8 @@ using BlockBasisOver = BasisOfBlocks<
 ///
 /// Like other layouts it is a handle: copies are cheap, so solvers keep one. To change the size of
 /// the vectors, give the layouts of the blocks another size with
-/// `ansatz::core::MemoryRegistry::resize`.
+/// `ansatz::core::MemoryRegistry::resize`, and new neighbors with `Layout::replace_neighbors` if
+/// they have ghost entries.
 ///
 /// @tparam L Type of the layout of a block, such as `Layout`.
 template <class L> class BlockLayout {

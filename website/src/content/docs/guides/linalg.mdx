@@ -261,6 +261,20 @@ ghost entries, `r.combine_ghosts(core::Combine::add)` adds them to the values of
 Both have a form that does not wait, so that you can work while the messages travel. See
 `start_refresh_ghosts` of `ansatz::linalg::Vector`.
 
+### Changing the size on several ranks
+
+All ranks call `resize` together, each with its own size. Afterwards, the ghost entries may belong to
+other cells, so all ranks also say anew where they come from:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="resize" />
+
+This holds for all vectors over the layout, also for those inside of solvers. A rank whose own size
+stays the same takes part as well, as the cells of its neighbors may have moved.
+
+A transfer can move cells to other ranks. For that, it sends the old values in messages, with
+`start_exchange` of the communication. It must not read the memory of other ranks, whatever the setting in
+the next section.
+
 ### Ranks on the same computer
 
 By default, ranks on the same computer send messages to each other, like all others. They can also

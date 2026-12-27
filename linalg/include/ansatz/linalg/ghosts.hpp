@@ -53,34 +53,31 @@ struct NeighborOnNode {
   core::LocalIndex first_ghost = 0;      // its first ghost entry that this rank owns
 };
 
-// Where a rank reads its ghost values if it does not copy them.
-struct GhostPlaces {
-  // What they depend on. A change of the size can change both.
-  std::vector<core::LocalIndex> begins; // see core::detail::NodeParts
-  core::LocalIndex components = 0;
-  // For each ghost value, how many values behind the first one of this rank it is. This is the same
-  // in all vectors over a layout, whatever their type, and in all those of a basis.
-  std::vector<core::LocalIndex> places;
-};
-
-// The neighbors of a layout, checked and in order of their rank.
+// The neighbors of a layout, checked and in order of their rank. Only for one size of the layout.
 struct GhostPattern {
   core::LocalIndex owned = 0; // sizes of the layout that it was made for
   core::LocalIndex ghost = 0;
   std::vector<GhostNeighbor> neighbors;
   std::vector<NeighborOnNode> on_node; // for each of the neighbors
-  mutable GhostPlaces in_place{};      // found when they are first needed
+  std::size_t resizes = 0; // how often the size of the layout had changed before
+  // Where a rank reads its ghost values if it does not copy them: for each, how many values behind
+  // the first one of this rank it is. This is the same in all vectors over a layout, whatever their
+  // type, and in all those of a basis. Found when it is first needed.
+  mutable std::optional<std::vector<core::LocalIndex>> places{};
 };
 
-// Finds the places of the ghost values, once after each change of the layout.
+// What all copies of a layout share, so that vectors notice new neighbors.
+struct LayoutGhosts {
+  std::shared_ptr<const GhostPattern> pattern{}; // null as long as there are no neighbors
+};
+
+// Finds the places of the ghost values, once for each pattern.
 [[nodiscard]] inline std::span<const core::LocalIndex>
 find_ghost_places(const GhostPattern& pattern, const core::detail::NodeParts& parts,
                   core::LocalIndex components) {
-  GhostPlaces& found = pattern.in_place;
-  if (found.components == components && found.begins == parts.begins) return found.places;
-  found = {.begins = parts.begins, .components = components, .places = {}};
-  found.places.resize(static_cast<std::size_t>(pattern.ghost) *
-                      static_cast<std::size_t>(components));
+  if (pattern.places) return *pattern.places;
+  std::vector<core::LocalIndex>& places = pattern.places.emplace(
+      static_cast<std::size_t>(pattern.ghost) * static_cast<std::size_t>(components));
   const core::LocalIndex here = parts.begins[static_cast<std::size_t>(parts.node->rank())];
   for (std::size_t i = 0; i < pattern.neighbors.size(); ++i) {
     const auto& [place, sources, first_ghost] = pattern.on_node[i];
@@ -89,14 +86,14 @@ find_ghost_places(const GhostPattern& pattern, const core::detail::NodeParts& pa
     const bool is_on_node = place >= 0;
     const core::LocalIndex begin =
         is_on_node ? parts.begins[static_cast<std::size_t>(place)] - here : 0;
-    auto next = found.places.begin() + std::ptrdiff_t{ghosts.begin - pattern.owned} * components;
+    auto next = places.begin() + std::ptrdiff_t{ghosts.begin - pattern.owned} * components;
     for (core::LocalIndex ghost = ghosts.begin; ghost < ghosts.end; ++ghost) {
       const core::LocalIndex entry =
           is_on_node ? sources[static_cast<std::size_t>(ghost - ghosts.begin)] : ghost;
       for (core::LocalIndex c = 0; c < components; ++c) *next++ = begin + entry * components + c;
     }
   }
-  return found.places;
+  return places;
 }
 
 inline void check_sent_entries(const GhostNeighbor& neighbor, core::LocalIndex owned) {
@@ -190,7 +187,7 @@ find_neighbors_on_node(const C& communication, const core::detail::NodeRanks* no
 
 template <core::Communication C>
 [[nodiscard]] std::shared_ptr<const GhostPattern>
-make_ghost_pattern(const core::Shape& shape, const C& communication,
+make_ghost_pattern(const core::Shape& shape, std::size_t resizes, const C& communication,
                    const core::detail::NodeRanks* node, std::vector<GhostNeighbor> neighbors) {
   // A rank without anything to exchange may be listed on one side only, and is not waited for.
   std::erase_if(neighbors, [](const GhostNeighbor& neighbor) {
@@ -206,7 +203,7 @@ make_ghost_pattern(const core::Shape& shape, const C& communication,
     core::fatal("rank " + std::to_string(twice->rank) + " is listed twice as a neighbor");
   }
   auto pattern = std::make_shared<GhostPattern>(shape.owned, shape.ghost, std::move(neighbors),
-                                                std::vector<NeighborOnNode>());
+                                                std::vector<NeighborOnNode>(), resizes);
   check_received_entries(*pattern);
 #ifndef NDEBUG
   check_both_sides(communication, pattern->neighbors);

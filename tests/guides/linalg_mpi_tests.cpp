@@ -5,7 +5,9 @@
 
 #include "../vector_archetypes.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <span>
 
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/mpi.hpp>
@@ -129,6 +131,30 @@ const suite<"linalg guide with several ranks"> linalg_mpi_guide_suite = [] {
         const double before_first = u.values()[100];
         //! [refresh]
         expect(that % before_first == (rank + size - 1) % size);
+      };
+
+  tag("fn:ansatz::linalg::Layout::replace_neighbors") / "the last cell of a rank is a new one"_test =
+      [] {
+        const core::Context context{core::backend::Serial(), core::comm::Mpi()};
+        core::MemoryRegistry registry(context);
+        const int rank = context.communication().rank();
+        const int size = context.communication().size();
+        const linalg::Layout layout(registry.create_layout({.owned = 100, .ghost = 1}),
+                                    neighbors_in_a_row(context.communication(), 100));
+        auto u = layout.create_vector<double>(core::Lifetime::persistent);
+        registry.allocate();
+        for (double& value : u.owned_values()) value = rank;
+        const auto transfer = []<class T>(std::span<const T> from, std::span<T> to) {
+          std::ranges::copy(from, to.begin());
+        };
+        //! [resize]
+        registry.resize(layout, {.owned = 101, .ghost = 1}, transfer);
+        layout.replace_neighbors(neighbors_in_a_row(context.communication(), 101));
+        //! [resize]
+        expect(that % u.values()[99] == rank);
+        u.values()[100] = rank + 10.0;
+        u.refresh_ghosts();
+        expect(that % u.values()[101] == ((rank + size - 1) % size) + 10.0);
       };
 
   tag("fn:ansatz::core::Sharing") / "ranks on one computer copy from shared memory"_test = [] {
