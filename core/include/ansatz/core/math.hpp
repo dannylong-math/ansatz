@@ -13,11 +13,25 @@
 #include <concepts>
 #include <type_traits>
 
-// TODO(benchmarks): replace the loops over the lanes by faster functions where it pays off.
-// `sqrt` comes first: the target has an instruction for all lanes, but the loop takes one lane
-// at a time, because `std::sqrt` may have to set `errno`.
-
 namespace ansatz::core {
+
+// `sqrt`, `exp` and `log` of a `Simd` call functions of Clang for whole registers. For `sqrt` that
+// is one instruction for all lanes. For `exp` and `log`, Clang calls those of the standard library
+// for each lane, so the results have the same bits as those of plain numbers. But as it knows that
+// these functions have no side effects, it can move them out of loops and leave out repeated ones.
+//
+// `__builtin_bit_cast` and not `std::bit_cast`, as passing a bare vector wider than a register to a
+// function gives a warning.
+//
+// TODO(benchmarks): calculate `exp` and `log` for all lanes at once. Not with -fveclib=libmvec:
+// Clang 22 gives wrong numbers with it if a `Simd` is wider than a register, such as 4 doubles
+// without AVX2.
+
+namespace detail {
+
+template <class T, int N> using Register = T __attribute__((ext_vector_type(N)));
+
+} // namespace detail
 
 /// Square root.
 /// @param x Number to take the root of.
@@ -28,7 +42,8 @@ template <std::floating_point T> ANSATZ_FUNCTION T sqrt(T x) { return std::sqrt(
 /// @param x Number to take the root of.
 /// @return Square root in each lane, or NaN where `x` is negative.
 template <class T, int N> Simd<T, N> sqrt(Simd<T, N> x) {
-  return Simd<T, N>([&](int lane) { return std::sqrt(x[lane]); });
+  return __builtin_bit_cast(
+      Simd<T, N>, __builtin_elementwise_sqrt(__builtin_bit_cast(detail::Register<T, N>, x)));
 }
 
 /// Exponential function \f$e^x\f$.
@@ -40,7 +55,8 @@ template <std::floating_point T> ANSATZ_FUNCTION T exp(T x) { return std::exp(x)
 /// @param x Exponent.
 /// @return Exponential in each lane.
 template <class T, int N> Simd<T, N> exp(Simd<T, N> x) {
-  return Simd<T, N>([&](int lane) { return std::exp(x[lane]); });
+  return __builtin_bit_cast(
+      Simd<T, N>, __builtin_elementwise_exp(__builtin_bit_cast(detail::Register<T, N>, x)));
 }
 
 /// Natural logarithm.
@@ -52,7 +68,8 @@ template <std::floating_point T> ANSATZ_FUNCTION T log(T x) { return std::log(x)
 /// @param x Number to take the logarithm of.
 /// @return Logarithm in each lane, or NaN where `x` is negative.
 template <class T, int N> Simd<T, N> log(Simd<T, N> x) {
-  return Simd<T, N>([&](int lane) { return std::log(x[lane]); });
+  return __builtin_bit_cast(
+      Simd<T, N>, __builtin_elementwise_log(__builtin_bit_cast(detail::Register<T, N>, x)));
 }
 
 /// Sine.
