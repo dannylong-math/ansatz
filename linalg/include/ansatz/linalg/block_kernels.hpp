@@ -112,6 +112,16 @@ void multiply_transposed(const B& backend, Block<const T> block, std::span<const
   }
 }
 
+// Sets each number of y to a multiple of that of x. It computes in `double`, and rounds once.
+template <core::Backend B, class S, class T>
+void set_multiple(const B& backend, double a, std::span<const S> x, std::span<T> y) {
+  backend.for_each({.begin = 0, .end = static_cast<core::LocalIndex>(x.size())},
+                   [a, from = x.data(), to = y.data()](core::LocalIndex i) {
+                     to[i] = static_cast<T>(a * static_cast<double>(from[i]));
+                   });
+  backend.wait();
+}
+
 // Adds multiples of the first vectors of a block to y, one for each coefficient, in one loop.
 // After each group of vectors, y is rounded to its own type.
 // TODO(blas): gemv. BLAS needs equal precisions.

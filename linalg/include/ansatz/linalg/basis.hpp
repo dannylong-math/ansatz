@@ -4,7 +4,6 @@
 
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
-#include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/linalg/block_kernels.hpp>
@@ -93,15 +92,9 @@ public:
   /// @param x The other vector. It may be one of this basis.
   /// @pre `j` is less than `size()`, and `x` has the same layout.
   template <core::RealNumber S> void set(int j, double a, const Vector<S, B, C>& x) {
-    T* const v = vectors_[place(j)].owned_values().data();
-    const std::span<const S> values = x.owned_values();
+    const std::span<T> v = vectors_[place(j)].owned_values();
     check_layout(x);
-    const B& backend = layout().context().backend();
-    backend.for_each({.begin = 0, .end = static_cast<core::LocalIndex>(values.size())},
-                     [v, a, from = values.data()](core::LocalIndex i) {
-                       v[i] = static_cast<T>(a * static_cast<double>(from[i]));
-                     });
-    backend.wait();
+    detail::set_multiple(layout().context().backend(), a, x.owned_values(), v);
   }
 
   /// The dot products of a vector with the first vectors of the basis.
@@ -152,6 +145,8 @@ private:
   friend class Layout<B, C>;
   template <core::RealNumber, core::Backend, core::Communication>
   friend class Vector;
+  template <core::RealNumber, core::Backend, core::Communication>
+  friend class BlockBasis; // takes the vectors of several bases
 
   /// Makes a basis of vectors that lie in one block.
   ///

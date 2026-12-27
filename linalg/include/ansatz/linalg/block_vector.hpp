@@ -9,14 +9,18 @@
 /// ```
 #pragma once
 
+#include <ansatz/core/backend.hpp>
 #include <ansatz/core/combine.hpp>
+#include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/max_over_ranks.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector.hpp>
 #include <ansatz/core/vector_operators.hpp>
+#include <ansatz/linalg/block_kernels.hpp>
 #include <ansatz/linalg/operator_parts.hpp>
+#include <ansatz/linalg/vector.hpp>
 
 #include <algorithm>
 #include <array>
@@ -34,6 +38,22 @@
 namespace ansatz::linalg {
 
 template <core::DistributedVector V> class BlockVector;
+
+template <core::RealNumber T, core::Backend B, core::Communication C> class BlockBasis;
+
+namespace detail {
+
+// The basis over several blocks that takes the place of a basis for each of them.
+template <class> struct BasisOfBlocks {};
+template <core::RealNumber T, core::Backend B, core::Communication C>
+struct BasisOfBlocks<Basis<T, B, C>> {
+  using type = BlockBasis<T, B, C>;
+};
+template <class L, class T>
+using BlockBasisOver = BasisOfBlocks<
+    decltype(std::declval<const L&>().template create_basis<T>(1))>::type;
+
+} // namespace detail
 
 /// The layouts of the blocks of a `BlockVector`, and the only way to create one.
 ///
@@ -92,6 +112,36 @@ public:
     vectors.reserve(blocks_->size());
     for (const L& block : *blocks_) vectors.push_back(block.template create_vector<T>(lifetime));
     return BlockVector<detail::VectorOver<L, T>>(*this, std::move(vectors));
+  }
+
+  /// Creates several scratch vectors, for Krylov methods. It needs the header
+  /// `ansatz/linalg/block_basis.hpp`, and blocks with a `Layout`.
+  ///
+  /// The registry counts them as one array for each block. All ranks create the same vectors and
+  /// bases in the same order.
+  ///
+  /// @tparam T Type of the numbers, which may be less precise than those of other vectors.
+  /// @param count How many vectors there are.
+  /// @return The basis. All values are 0 once it has memory.
+  /// @throws core::FatalError if it is allocated at once and there is not enough memory.
+  /// @pre `count` is at least 1.
+  template <core::RealNumber T>
+  [[nodiscard]] detail::BlockBasisOver<L, T> create_basis(int count) const {
+    std::vector<decltype(blocks_->front().template create_basis<T>(count))> bases;
+    bases.reserve(blocks_->size());
+    for (const L& block : *blocks_) bases.push_back(block.template create_basis<T>(count));
+    return detail::BlockBasisOver<L, T>(*this, std::move(bases));
+  }
+
+  /// Whether both have the same blocks.
+  ///
+  /// @param a A layout.
+  /// @param b Another one.
+  /// @return True if each block has the same layout in both.
+  [[nodiscard]] friend bool operator==(const BlockLayout& a, const BlockLayout& b)
+    requires std::equality_comparable<L>
+  {
+    return std::ranges::equal(a.blocks(), b.blocks());
   }
 
 private:
@@ -368,6 +418,26 @@ public:
     for_each_block([=](V& y, const V& x_k) { y.set_error_weights(x_k, relative, absolute); }, x);
   }
 
+  /// Adds a multiple of each of the first vectors of a basis: \f$y = y + \sum_j c_j v_j\f$.
+  ///
+  /// It is a single loop for each block. It needs the header `ansatz/linalg/block_basis.hpp`. See
+  /// `Vector::add_scaled_basis`.
+  ///
+  /// @tparam S Type of the numbers of the basis.
+  /// @param coefficients What each vector is multiplied by. Without any, nothing changes.
+  /// @param basis The basis.
+  /// @pre There are at most `basis.size()` coefficients, and the basis has the same layout.
+  template <core::RealNumber S, core::Backend B, core::Communication C>
+  void add_scaled_basis(std::span<const double> coefficients, const BlockBasis<S, B, C>& basis) {
+    basis.check_layout(*this);
+    assert(coefficients.size() <= basis.vectors_.size() &&
+           "there are more coefficients than vectors");
+    for (std::size_t k = 0; k < blocks_.size(); ++k) {
+      detail::add_multiplied(layout_.context().backend(), coefficients, basis.block(k),
+                             blocks_[k].owned_values());
+    }
+  }
+
   /// The sum of the products of all values, over all blocks and ranks.
   ///
   /// @param x The other vector. It may be this one.
@@ -462,6 +532,8 @@ public:
 
 private:
   friend class BlockLayout<typename V::layout_type>;
+  template <core::RealNumber, core::Backend, core::Communication>
+  friend class BlockBasis;
 
   /// Combines blocks that were created with a layout.
   ///
