@@ -257,6 +257,7 @@ set_source_files_properties(eos/temperature_from_energy_tests.cpp PROPERTIES COM
 ansatz_test(eos/valid_states_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/van_der_waals_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(exchange_counters_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(ideal_gas_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)
