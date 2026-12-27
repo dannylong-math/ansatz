@@ -1,0 +1,287 @@
+/// @file
+/// How fast reactions produce and consume each species at one point.
+#pragma once
+
+#include <ansatz/chem/arrhenius.hpp>
+#include <ansatz/chem/concepts.hpp>
+#include <ansatz/chem/equation.hpp>
+#include <ansatz/chem/mechanism.hpp>
+#include <ansatz/core/annotations.hpp>
+#include <ansatz/core/math.hpp>
+#include <ansatz/core/simd.hpp>
+#include <ansatz/eos/properties.hpp>
+#include <ansatz/linalg/small_vector.hpp>
+
+#include <array>
+#include <cstddef>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+
+namespace ansatz::chem {
+
+/// What the rates of reactions are proportional to.
+///
+/// Both forms are equal for an ideal gas. In a dense gas, they have the same equilibrium, but
+/// approach it at different speeds.
+namespace mass_action {
+
+/// Type of `concentration`.
+struct Concentration {};
+/// Type of `activity`.
+struct Activity {};
+
+/// Rates are proportional to the concentrations \f$\rho_i\f$ of the reactants.
+inline constexpr Concentration concentration;
+
+/// Rates are proportional to \f$\gamma_i \rho_i\f$ of the reactants, where
+/// \f$\gamma_i = \exp(\mu_i^\mathrm{res} / (R T))\f$ comes from the interactions of the molecules.
+/// This product is the fugacity divided by \f$R T\f$.
+inline constexpr Activity activity;
+
+} // namespace mass_action
+
+/// How often each reaction happens, separately for both directions.
+/// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
+/// @tparam R Number of reactions.
+template <core::Number Real, std::size_t R> struct ReactionRates {
+  linalg::SmallVector<Real, R> forward; ///< From left to right [mol/(m^3 s)].
+  linalg::SmallVector<Real, R> reverse; ///< From right to left [mol/(m^3 s)].
+};
+
+namespace detail {
+
+// Calls f(integral_constant<0>), ..., f(integral_constant<Count - 1>).
+template <std::size_t Count, class F>
+[[clang::always_inline]] ANSATZ_FUNCTION void for_each_index(const F& f) {
+  [&]<std::size_t... I>(std::index_sequence<I...>) {
+    (f(std::integral_constant<std::size_t, I>{}), ...);
+  }(std::make_index_sequence<Count>());
+}
+
+// The species of an equation whose number is not 0, so that no code is left for the others.
+struct Term {
+  std::size_t species;
+  int count;
+};
+template <std::size_t N> consteval std::size_t count_terms(const std::array<int, N>& counts) {
+  std::size_t terms = 0;
+  for (const int count : counts) terms += count != 0 ? 1 : 0;
+  return terms;
+}
+template <std::size_t Terms, std::size_t N>
+consteval std::array<Term, Terms> list_terms(const std::array<int, N>& counts) {
+  std::array<Term, Terms> terms{};
+  std::size_t next = 0;
+  for (std::size_t i = 0; i < N; ++i) {
+    if (counts[i] != 0) terms[next++] = {i, counts[i]};
+  }
+  return terms;
+}
+template <std::size_t N>
+consteval std::array<int, N> net_counts(const Side<N>& reactants, const Side<N>& products) {
+  std::array<int, N> net{};
+  for (std::size_t i = 0; i < N; ++i) net[i] = products.counts[i] - reactants.counts[i];
+  return net;
+}
+
+// The numbers of molecules in an equation. Each is a list of Term.
+template <Equation equation> struct Terms {
+  static constexpr auto net = net_counts(equation.reactants, equation.products);
+  static constexpr auto reactants =
+      list_terms<count_terms(equation.reactants.counts)>(equation.reactants.counts);
+  static constexpr auto products =
+      list_terms<count_terms(equation.products.counts)>(equation.products.counts);
+  static constexpr auto changes = list_terms<count_terms(net)>(net);
+};
+
+// Product of rho_i^count.
+template <const auto& terms, core::Number Real, std::size_t N>
+[[clang::always_inline]] ANSATZ_FUNCTION Real
+product_of_powers(const linalg::SmallVector<Real, N>& rho) {
+  Real product = 1;
+  for_each_index<terms.size()>([&](auto k) {
+    for_each_index<std::size_t(terms[k].count)>([&](auto) { product *= rho[terms[k].species]; });
+  });
+  return product;
+}
+
+// Sum of count x_i.
+template <const auto& terms, core::Number Real, std::size_t N>
+[[clang::always_inline]] ANSATZ_FUNCTION Real weighted_sum(const linalg::SmallVector<Real, N>& x) {
+  Real sum = 0;
+  for_each_index<terms.size()>([&](auto k) { sum += Real(terms[k].count) * x[terms[k].species]; });
+  return sum;
+}
+
+} // namespace detail
+
+/// The rates of the reactions in a mechanism, for any equation of state.
+///
+/// ```cpp
+/// const chem::Kinetics kinetics{mechanism};
+/// const linalg::SmallVector<Real, 7> omega = kinetics.production_rates(gas, rho, T);
+/// ```
+///
+/// A reaction \f$r\f$ with \f$\nu'_{ir}\f$ molecules of species \f$i\f$ on the left side of its
+/// equation and \f$\nu''_{ir}\f$ on the right has these rates from left to right and back:
+///
+/// \f[ q_r^f = k_r(T) \prod_i \rho_i^{\nu'_{ir}}, \qquad
+///     q_r^b = q_r^f \exp \frac{\sum_i (\nu''_{ir} - \nu'_{ir})\, \mu_i}{R T} \f]
+///
+/// With `M`, both are multiplied by `Reaction::third_body_concentration`, in both forms of
+/// `mass_action`: every positive factor of both directions keeps the equilibrium.
+///
+/// So the reverse rates come from the chemical potentials \f$\mu_i\f$ of the equation of state, and
+/// not from a table of equilibrium constants. Up to rounding, this holds for every one:
+///
+/// - All net rates vanish where the gas is in chemical equilibrium.
+/// - No reaction consumes entropy: \f$-(q_r^f - q_r^b) \sum_i (\nu''_{ir} - \nu'_{ir})\, \mu_i \ge
+///   0\f$.
+///   For an absent species, \f$\mu_i\f$ stands for minus infinity here. `ansatz::eos` returns a
+///   finite number instead, which can be too high at low temperatures.
+///
+/// The enthalpies and entropies of the species have to include their formation from the elements,
+/// as those of `ansatz::eos::Nasa7` and `ansatz::eos::Nasa9` do. The data of the equation of state
+/// also say to which pressure these entropies belong, usually 1 bar or 1 atm. There is no such
+/// pressure in the kinetics itself.
+///
+/// The logarithm in \f$\mu_i\f$ is not calculated, but cancelled with the concentrations. So rates
+/// and their derivatives are finite where species are absent, also for reactions that produce them.
+///
+/// @tparam ReactionList Type of the `Mechanism`.
+/// @tparam Form Type of a constant in `mass_action`.
+template <class ReactionList, class Form = mass_action::Concentration> class Kinetics {
+public:
+  /// Number of species.
+  static constexpr std::size_t species_count = ReactionList::species_count;
+  /// Number of reactions.
+  static constexpr std::size_t reaction_count = ReactionList::reaction_count;
+
+  /// Combines a mechanism with a form of the rates.
+  /// @param mechanism The reactions, of which this object keeps a copy.
+  /// @param form `mass_action::concentration` or `mass_action::activity`.
+  explicit Kinetics(const ReactionList& mechanism, [[maybe_unused]] Form form = Form())
+      : mechanism_(mechanism) {}
+
+  /// How much of each species all reactions together produce.
+  ///
+  /// This cannot fail for a valid state, so there is no error code. Check the state before, with
+  /// `ansatz::eos::EquationOfState::is_valid`. That rejects every negative concentration. The rates
+  /// of small ones are finite: with one negative reactant, a reaction runs backwards.
+  ///
+  /// `ansatz::core::jvp` and `ansatz::core::jacobian` can differentiate it.
+  ///
+  /// @tparam Gas Type of the equation of state.
+  /// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
+  /// @param gas The equation of state, with the species in the same order.
+  /// @param rho Molar concentration of each species. Some may be 0 [mol/m^3].
+  /// @param T Temperature [K].
+  /// @return Production of each species, negative if it is consumed [mol/(m^3 s)].
+  /// @pre `T` is positive.
+  template <ThermoModel Gas, core::Number Real>
+    requires(Gas::component_count == species_count)
+  [[nodiscard, clang::always_inline]] ANSATZ_FUNCTION linalg::SmallVector<Real, species_count>
+  production_rates(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
+                   const std::type_identity_t<Real>& T) const {
+    // Enzyme has to see that these are numbers, also for species that no reaction changes.
+    const Real zero = core::detail::with_unknown_origin(Real(0));
+    linalg::SmallVector<Real, species_count> production;
+    for (std::size_t i = 0; i < species_count; ++i) production[i] = zero;
+    for_each_reaction(gas, rho, T,
+                      [&]<class Terms>(std::size_t /*r*/, Terms /*unused*/, const Real& forward,
+                                       const Real& reverse) {
+                        const Real net = forward - reverse;
+                        detail::for_each_index<Terms::changes.size()>([&](auto k) {
+                          constexpr detail::Term change = Terms::changes[k];
+                          production[change.species] += Real(change.count) * net;
+                        });
+                      });
+    return production;
+  }
+
+  /// How often each reaction happens in both directions, for example to find the important ones.
+  /// The state is not checked, as in `production_rates`.
+  ///
+  /// @tparam Gas Type of the equation of state.
+  /// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
+  /// @param gas The equation of state, with the species in the same order.
+  /// @param rho Molar concentration of each species. Some may be 0 [mol/m^3].
+  /// @param T Temperature [K].
+  /// @return Rates of the reactions, in the order of the mechanism.
+  /// @pre `T` is positive.
+  template <ThermoModel Gas, core::Number Real>
+    requires(Gas::component_count == species_count)
+  [[nodiscard, clang::always_inline]] ANSATZ_FUNCTION ReactionRates<Real, reaction_count>
+  reaction_rates(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
+                 const std::type_identity_t<Real>& T) const {
+    ReactionRates<Real, reaction_count> rates;
+    for_each_reaction(gas, rho, T,
+                      [&](std::size_t r, auto, const Real& forward, const Real& reverse) {
+                        rates.forward[r] = forward;
+                        rates.reverse[r] = reverse;
+                      });
+    return rates;
+  }
+
+private:
+  static constexpr bool uses_activities = std::is_same_v<Form, mass_action::Activity>;
+  static_assert(uses_activities || std::is_same_v<Form, mass_action::Concentration>);
+
+  /// Calculates the rates of each reaction, one after the other.
+  /// @param gas The equation of state.
+  /// @param rho Molar concentration of each species [mol/m^3].
+  /// @param T Temperature [K].
+  /// @param use Called as `use(r, detail::Terms<equation>{}, forward, reverse)`, with the place of
+  ///   the reaction in the mechanism and its rates in mol/(m^3 s).
+  template <class Gas, class Real, class Use>
+  [[clang::always_inline]] ANSATZ_FUNCTION void
+  for_each_reaction(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
+                    const Real& T, const Use& use) const {
+    const RateConditions<Real> at(T);
+    // Chemical potentials divided by R T: without the logarithms, and of the residual part.
+    linalg::SmallVector<Real, species_count> potentials;
+    linalg::SmallVector<Real, species_count> residuals;
+    if constexpr (uses_activities) {
+      const auto fluid = gas.evaluate(eos::prop::chemical_potential_without_log +
+                                          eos::prop::residual_chemical_potential,
+                                      rho, T);
+      for (std::size_t i = 0; i < species_count; ++i) {
+        potentials[i] = fluid.chemical_potential_without_log()[i] * at.inverse_RT;
+        residuals[i] = fluid.residual_chemical_potential()[i] * at.inverse_RT;
+      }
+    } else {
+      const auto fluid = gas.evaluate(eos::prop::chemical_potential_without_log, rho, T);
+      for (std::size_t i = 0; i < species_count; ++i) {
+        potentials[i] = fluid.chemical_potential_without_log()[i] * at.inverse_RT;
+      }
+    }
+
+    detail::for_each_index<reaction_count>([&](auto r) {
+      const auto& reaction = std::get<r>(mechanism_.reactions());
+      constexpr auto equation = std::remove_cvref_t<decltype(reaction)>::equation;
+      using Terms = detail::Terms<equation>;
+
+      // Without the concentrations. One exponential for each direction, and none of a single
+      // chemical potential, which could overflow.
+      Real log_forward = reaction.rate().log_rate_constant(at);
+      if constexpr (uses_activities) {
+        log_forward += detail::weighted_sum<Terms::reactants>(residuals);
+      }
+      const Real log_reverse = log_forward + detail::weighted_sum<Terms::changes>(potentials);
+
+      Real forward = core::exp(log_forward) * detail::product_of_powers<Terms::reactants>(rho);
+      Real reverse = core::exp(log_reverse) * detail::product_of_powers<Terms::products>(rho);
+      if constexpr (equation.has_third_body) {
+        const Real colliders = reaction.third_body_concentration(rho);
+        forward *= colliders;
+        reverse *= colliders;
+      }
+      use(r, Terms{}, forward, reverse);
+    });
+  }
+
+  ReactionList mechanism_; ///< The reactions.
+};
+
+} // namespace ansatz::chem
