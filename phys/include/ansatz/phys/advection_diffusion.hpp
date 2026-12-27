@@ -9,6 +9,7 @@
 #include <ansatz/core/simd.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
+#include <ansatz/phys/flux_kernels.hpp>
 #include <ansatz/phys/lumped_mass.hpp>
 #include <ansatz/phys/steps.hpp>
 #include <ansatz/tensor/basis.hpp>
@@ -39,48 +40,47 @@ template <int Dimension> struct AdvectionDiffusionParameters {
   double diffusivity = std::numeric_limits<double>::quiet_NaN();
 };
 
-/// The flux \f$a u - \kappa \nabla u\f$, integrated with the gradient of each test function.
+/// The flux \f$a u - \kappa \nabla u\f$ at one point.
 ///
-/// @tparam Evaluator Type of the `ansatz::tensor::CellEvaluator`.
-/// @tparam Real Type of the numbers in the evaluator.
+/// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
 /// @tparam Dimension Number of directions.
-template <class Evaluator, core::Number Real, int Dimension> struct AdvectionDiffusionKernel {
-  /// The state and its gradient at the points, then the flux.
-  using Scratch = Evaluator::template Fields<tensor::eval::value + tensor::eval::gradient,
-                                             tensor::eval::gradient>;
+template <core::Number Real, int Dimension> struct AdvectionDiffusionFlux {
+  /// What the flux reads and gives at a point, as the fields of an evaluator with one point.
+  using Fields = tensor::PointFields<Real, Dimension, 1, 1,
+                                     tensor::eval::value + tensor::eval::gradient,
+                                     tensor::eval::gradient>;
+  /// The state and its gradient at a point.
+  using Input = Fields::Input;
+  /// The flux at a point.
+  using Output = Fields::Output;
 
-  Evaluator evaluator;                                                    ///< For the state.
   linalg::SmallVector<Real, static_cast<std::size_t>(Dimension)> velocity; ///< The velocity.
   Real diffusivity;                                                       ///< The diffusivity.
 
-  /// Computes a batch of cells.
+  /// The flux at a point.
   ///
-  /// @param batch The cells.
-  /// @param in The state.
-  /// @param fields Scratch memory.
-  /// @param[in,out] out The integrals are added to it.
-  /// @return No failure.
-  ANSATZ_FUNCTION core::EvaluationError operator()([[maybe_unused]] const auto& batch,
-                                                   const auto& in, Scratch& fields,
-                                                   auto& out) const {
-    const auto& [u] = in;
-    evaluator.evaluate(u, fields);
-    evaluator.for_each_point(fields, [this](const Scratch::Input& at_point) {
-      typename Scratch::Output result;
-      result.set_flux(outer(at_point.value(), velocity) - diffusivity * at_point.gradient());
-      return result;
-    });
-    evaluator.integrate(tensor::eval::gradient, fields, out);
-    return core::EvaluationError::none;
+  /// @param in The state and its gradient.
+  /// @return The flux.
+  [[nodiscard]] ANSATZ_FUNCTION Output operator()(const Input& in) const {
+    Output out;
+    out.set_flux(outer(in.value(), velocity) - diffusivity * in.gradient());
+    return out;
   }
 };
 
 /// Linear advection and diffusion of one quantity:
 /// \f$\partial_t u + \nabla \cdot (a u - \kappa \nabla u) = 0\f$.
 ///
-/// The method is a continuous Galerkin method with a diagonal mass matrix, for periodic domains. It
-/// has no stabilization, so the solution has to be smooth and well resolved. It keeps the total
-/// \f$\sum_i m_i u_i\f$ constant, where \f$m\f$ is the `LumpedMass`.
+/// The method is a continuous Galerkin method for periodic domains. It has no stabilization, so the
+/// solution has to be smooth and well resolved. It keeps the total \f$\sum_i m_i u_i\f$ constant,
+/// where \f$m\f$ is the `LumpedMass`.
+///
+/// Polynomials of degree \f$p\f$ give errors of order \f$p + 1\f$ on uniform meshes. Without
+/// diffusion, those of an even degree only give order \f$p\f$.
+///
+/// The same object serves explicit and implicit time stepping. The explicit residual divides by the
+/// diagonal `LumpedMass`. The implicit one is \f$M \dot u - r(u)\f$ with the full mass matrix
+/// \f$M\f$ of the quadrature. If the points of the basis are its nodes, both matrices are equal.
 ///
 /// ```cpp
 /// using Basis = sbp::PolynomialOperator<sbp::Lobatto, 3>; // order 2
@@ -115,7 +115,7 @@ public:
   /// @pre All lengths are positive.
   AdvectionDiffusion(const AdvectionDiffusionParameters<Dimension>& parameters,
                      const std::array<double, static_cast<std::size_t>(Dimension)>& cell_size)
-      : flux_{.evaluator = Evaluator(cell_size), .velocity = {}, .diffusivity = {}} {
+      : evaluator_(cell_size), flux_{} {
     // This is false for NaN.
     const auto is_finite = [](double x) { return std::abs(x) <= std::numeric_limits<T>::max(); };
     if (!std::ranges::all_of(parameters.velocity, is_finite)) {
@@ -139,14 +139,24 @@ public:
   /// The steps before the first residual.
   ///
   /// @return A pass that computes the mass matrix.
-  [[nodiscard]] auto setup_steps() const { return std::tuple(compute_lumped_mass(flux_.evaluator)); }
+  [[nodiscard]] auto setup_steps() const { return std::tuple(compute_lumped_mass(evaluator_)); }
 
   /// The steps that compute the time derivative of the state.
   ///
   /// @return One pass, and the division by the mass matrix.
   [[nodiscard]] auto explicit_residual_steps() const {
-    return std::tuple(cell_pass<core::Combine::add>(flux_, reads(field::state), field::output),
+    return std::tuple(cell_pass<core::Combine::add>(FluxKernel<Evaluator, Flux>{evaluator_, flux_},
+                                                    reads(field::state), field::output),
                       divide_by_lumped_mass());
+  }
+
+  /// The steps that compute the residual \f$M \dot u - r(u)\f$.
+  ///
+  /// @return One pass.
+  [[nodiscard]] auto implicit_residual_steps() const {
+    return std::tuple(
+        cell_pass<core::Combine::add>(ImplicitFluxKernel<Evaluator, Flux>{evaluator_, flux_},
+                                      reads(field::state, field::time_derivative), field::output));
   }
 
 private:
@@ -154,7 +164,10 @@ private:
   /// Evaluates the state at the points.
   using Evaluator = tensor::CellEvaluator<Basis, Dimension, component_count, Real>;
 
-  AdvectionDiffusionKernel<Evaluator, Real, Dimension> flux_; ///< The kernel of the pass.
+  using Flux = AdvectionDiffusionFlux<Real, Dimension>; ///< The flux at a point.
+
+  Evaluator evaluator_; ///< For the state.
+  Flux flux_;           ///< The flux at a point.
 };
 
 } // namespace ansatz::phys

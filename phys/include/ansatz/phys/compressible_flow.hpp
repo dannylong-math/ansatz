@@ -2,18 +2,17 @@
 /// Flow of a compressible fluid with constant viscosity and conductivity.
 #pragma once
 
-#include <ansatz/core/annotations.hpp>
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/phys/compressible_flux.hpp>
 #include <ansatz/phys/fluid.hpp>
+#include <ansatz/phys/flux_kernels.hpp>
 #include <ansatz/phys/lumped_mass.hpp>
 #include <ansatz/phys/steps.hpp>
 #include <ansatz/tensor/basis.hpp>
 #include <ansatz/tensor/cell_evaluator.hpp>
-#include <ansatz/tensor/point_fields.hpp>
 
 #include <array>
 #include <cstddef>
@@ -30,41 +29,6 @@ struct CompressibleFlowParameters {
   double viscosity = std::numeric_limits<double>::quiet_NaN();
   /// The thermal conductivity \f$\lambda\f$, at least 0.
   double conductivity = std::numeric_limits<double>::quiet_NaN();
-};
-
-/// The `CompressibleFlux`, integrated with the gradient of each test function.
-///
-/// @tparam Evaluator Type of the `ansatz::tensor::CellEvaluator`.
-/// @tparam Flux Type of the `CompressibleFlux`.
-template <class Evaluator, class Flux> struct CompressibleFlowKernel {
-  /// The state and its gradient at the points, then the flux.
-  using Scratch = Evaluator::template Fields<tensor::eval::value + tensor::eval::gradient,
-                                             tensor::eval::gradient>;
-
-  Evaluator evaluator; ///< For the state.
-  Flux flux;           ///< The flux at a point.
-
-  /// Computes a batch of cells.
-  ///
-  /// @param batch The cells.
-  /// @param in The state.
-  /// @param fields Scratch memory.
-  /// @param[in,out] out The integrals are added to it.
-  /// @return `invalid_state` if the fluid cannot be in the state of a point.
-  ANSATZ_FUNCTION core::EvaluationError operator()([[maybe_unused]] const auto& batch,
-                                                   const auto& in, Scratch& fields,
-                                                   auto& out) const {
-    const auto& [u] = in;
-    evaluator.evaluate(u, fields);
-    const int invalid_points = evaluator.sum([&](std::size_t q) {
-      bool is_valid = false;
-      fields.store(q, flux(fields.read(q), is_valid));
-      return is_valid ? 0 : 1;
-    });
-    evaluator.integrate(tensor::eval::gradient, fields, out);
-    return invalid_points == 0 ? core::EvaluationError::none
-                               : core::EvaluationError::invalid_state;
-  }
 };
 
 /// Flow of a compressible fluid: the equations of Navier and Stokes, with constant viscosity and
@@ -160,7 +124,7 @@ private:
                 " has to be finite, also as a number of the type of the state, and not negative");
   }
 
-  CompressibleFlowKernel<Evaluator, Flux> flux_; ///< The kernel of the pass.
+  FluxKernel<Evaluator, Flux> flux_; ///< The kernel of the pass.
 };
 
 } // namespace ansatz::phys
