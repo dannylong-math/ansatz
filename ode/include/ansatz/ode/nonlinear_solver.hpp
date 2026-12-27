@@ -13,7 +13,8 @@ namespace ansatz::ode {
 /// `ansatz::nonlin::NewtonSolver`.
 ///
 /// - `solver.solve(equation, u, {.unknowns = d, .residual = s, .max_step_length = l})` starts from the guess `u` and
-///   improves it. The equation has the functions of `ansatz::nonlin::NonlinearEquation`. `d` and
+///   improves it. The equation has the functions of `ansatz::nonlin::NonlinearEquation`. If the
+///   stepper has a preconditioner, it is also an `ansatz::nonlin::PreconditionedEquation`. `d` and
 ///   `s` point to vectors: the solver multiplies each entry of the unknowns, and each one of the
 ///   residual, by that of its vector before it takes a norm.
 ///   `l` is the longest step if the options of the solver set none. The stepper passes infinity, as
