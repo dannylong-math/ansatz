@@ -379,6 +379,9 @@ ansatz_test(phys/compressible_flux_tests.cpp LIBRARIES ansatz::phys)
 ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/lumped_mass_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/pure_fluid_tests.cpp DERIVATIVES LIBRARIES ansatz::eos ansatz::phys)
+ansatz_test(phys/real_gas_flux_tests.cpp DERIVATIVES LIBRARIES ansatz::eos ansatz::phys)
+ansatz_test(phys/real_gas_runs_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::eos ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/resize_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(phys/valid_states_tests.cpp LIBRARIES ansatz::linalg ansatz::ode ansatz::phys)
 ansatz_test(nonlin/point_newton_derivatives_native_tests.cpp DERIVATIVES
