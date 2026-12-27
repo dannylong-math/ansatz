@@ -337,7 +337,7 @@ template <Backend B, Communication C>
 struct LayoutState {
   MemoryRegistry<B, C>* registry;
   Shape shape;
-  double headroom;
+  LayoutOptions options;
   LocalIndex capacity; // in values, for each of its arrays
   NodeParts parts;
   bool reads_in_place; // passes read ghost values where their owners have them
@@ -680,6 +680,12 @@ public:
   /// @return The current shape.
   [[nodiscard]] const Shape& shape() const { return state().shape; }
 
+  /// The settings it was created with, such as for another layout whose ranks share memory in the
+  /// same way.
+  ///
+  /// @return The settings. They never change.
+  [[nodiscard]] const LayoutOptions& options() const { return state().options; }
+
   /// Where loops over the arrays run.
   ///
   /// @return The context of the registry.
@@ -819,7 +825,7 @@ public:
     auto parts = detail::divide_among_ranks(std::move(node), capacity, problem);
     if (parts.node != nullptr) fail_together(problem);
     const bool in_place = parts.node != nullptr && options.sharing == Sharing::in_place;
-    return Layout<B, C>(std::make_shared<LayoutState>(this, shape, options.headroom, capacity,
+    return Layout<B, C>(std::make_shared<LayoutState>(this, shape, options, capacity,
                                                       std::move(parts), in_place, uses_counters));
   }
 
@@ -972,7 +978,7 @@ public:
     });
     if (!has_values || !fits) {
       LocalIndex capacity = count_with_others(is_shared, problem, [&] {
-        return choose_capacity(shape, state.headroom, is_shared);
+        return choose_capacity(shape, state.options.headroom, is_shared);
       });
       // This rank may only take part because another one has to, and never gives memory back.
       if (is_shared) capacity = std::max(capacity, state.capacity);
