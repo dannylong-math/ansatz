@@ -113,9 +113,27 @@ class Mechanism:
         if not self.reactions:
             raise MechanismError("there are no reactions")
         compositions = {species.name: species.composition for species in self.species}
+        same = {}  # reactions between the same species
+        marked = {}  # those marked as duplicates, by what they change
         for i, reaction in enumerate(self.reactions):
             where = f'reaction {i + 1} "{reaction.equation}"'
             _check_reaction(reaction, compositions, where)
+            divisor = math.gcd(*reaction.reactants.values(), *reaction.products.values())
+            sides = [frozenset((name, count // divisor) for name, count in side.items())
+                     for side in (reaction.reactants, reaction.products)]
+            others = same.setdefault((frozenset(sides), reaction.third_body), [])
+            for other, other_sides, other_where in others:
+                if not (reaction.duplicate and other.duplicate) and _is_duplicate(
+                        reaction, other, sides == other_sides, names):
+                    raise MechanismError(f"{other_where} and {where} are the same. If this is no "
+                                         "mistake, mark both as duplicate")
+            others.append((reaction, sides, where))
+            if reaction.duplicate:
+                marked.setdefault(_net_change(reaction), []).append(where)
+        for partners in marked.values():
+            if len(partners) == 1:
+                raise MechanismError(f"{partners[0]} is marked as duplicate, but no other one makes "
+                                     "the same change and is marked too. Is a reaction missing?")
 
 
 def _check_numbers(values, where: str) -> None:
@@ -174,3 +192,27 @@ def _check_reaction(reaction: Reaction, compositions: dict, where: str) -> None:
     if any(float(part.A) <= 0 for part in rate.parts()):
         raise MechanismError(f"{where}: a factor A is negative or 0, which is not supported. It "
                              "would need a rate constant that is the sum of several ones")
+
+
+def _net_change(reaction: Reaction) -> tuple:
+    """The same for all multiples of an equation, and for the opposite direction."""
+    net = dict(reaction.products)
+    for name, count in reaction.reactants.items():
+        net[name] = net.get(name, 0) - count
+    changes = sorted((name, count) for name, count in net.items() if count != 0)
+    divisor = math.gcd(*(count for _, count in changes)) or 1
+    if changes and changes[0][1] < 0:
+        divisor = -divisor
+    return tuple((name, count // divisor) for name, count in changes)
+
+
+def _is_duplicate(a: Reaction, b: Reaction, same_direction: bool, names: set) -> bool:
+    if not (same_direction or a.reversible or b.reversible):
+        return False
+    if a.third_body == "none":
+        return True
+    colliders = [{n for n in names if r.efficiencies.get(n, 1) != 0} for r in (a, b)]
+    # A single collider may have a reaction of its own, next to that for M.
+    if (len(colliders[0]) == 1) != (len(colliders[1]) == 1):
+        return False
+    return bool(colliders[0] & colliders[1])
