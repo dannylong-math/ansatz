@@ -13,7 +13,9 @@ from fractions import Fraction
 import yaml
 
 from elements import WEIGHTS
-from mechanism import Mechanism, MechanismError, Polynomials, Species
+from equations import Equation, parse_equation
+from mechanism import (Arrhenius, ChemicallyActivated, Lindemann, Mechanism, MechanismError, Plog,
+                       Polynomials, Reaction, Species, Troe)
 from units import Units, number
 
 # What has no influence on the rates of an ideal gas. Everything else has to be known.
@@ -22,6 +24,20 @@ IGNORED_IN_FILE = {"description", "generator", "input-files", "cantera-version",
 IGNORED_IN_PHASE = {"elements", "transport", "state", "note"}
 IGNORED_IN_SPECIES = {"transport", "equation-of-state", "critical-parameters", "note"}
 IGNORED_IN_THERMO = {"note"}
+IGNORED_IN_REACTION = {"id", "note"}
+
+# The keywords that each type of reaction needs, and those that it can have.
+_COMMON = {"type", "duplicate", "negative-A", "units"}
+_COLLIDERS = {"efficiencies", "default-efficiency"}
+_LIMITS = {"low-P-rate-constant", "high-P-rate-constant"}
+_REACTION_TYPES = {
+    None: ({"rate-constant"}, _COLLIDERS),
+    "elementary": ({"rate-constant"}, set()),
+    "three-body": ({"rate-constant"}, _COLLIDERS),
+    "falloff": (_LIMITS, _COLLIDERS | {"Troe"}),
+    "chemically-activated": (_LIMITS, _COLLIDERS | {"Troe"}),
+    "pressure-dependent-Arrhenius": ({"rate-constants"}, set()),
+}
 
 
 class _Loader(yaml.BaseLoader):
@@ -61,6 +77,13 @@ def _named(where: str):
         raise MechanismError(f"{where}: {error}") from error
 
 
+def _as_bool(node: dict, keyword: str) -> bool:
+    value = node.get(keyword, "false")
+    if value not in ("true", "True", "TRUE", "false", "False", "FALSE"):
+        raise MechanismError(f'"{keyword}" has to be true or false, not "{value}"')
+    return value.lower() == "true"
+
+
 def _as_name(node, what: str) -> str:
     if not isinstance(node, str):
         raise MechanismError(f'"{node}" is not the name of {what}')
@@ -87,9 +110,10 @@ class _Reader:
         phase = self.phase(phase_name)
         self.check_sections()
         species = self.species(phase)
+        reactions = self.reactions(phase, [one.name for one in species])
         for (keyword, where), count in self.ignored.items():
             self.notices.append(f'ignored "{keyword}" of {where.format(count)}')
-        return Mechanism(self.source, species, self.notices)
+        return Mechanism(f"{self.source}, phase {phase['name']}", species, reactions, self.notices)
 
     def keywords(self, node, required: set, optional: set, ignored: set, where: str) -> None:
         """Stops at unknown and missing keywords, and counts those that are ignored."""
@@ -140,8 +164,8 @@ class _Reader:
                 raise MechanismError("it has no kinetics, so there are no reactions to convert")
             if phase["kinetics"] != "gas":
                 raise MechanismError(f'kinetics "{phase["kinetics"]}" is not supported, only gas')
-            self.keywords(phase, {"name", "thermo", "kinetics"}, {"species", "reactions", "units"},
-                          IGNORED_IN_PHASE, "the phase")
+            self.keywords(phase, {"name", "thermo", "kinetics"}, {"species", "reactions", "units",
+                          "skip-undeclared-third-bodies"}, IGNORED_IN_PHASE, "the phase")
         return phase
 
     def sections_of(self, phase: dict, keyword: str) -> list:
@@ -225,3 +249,127 @@ class _Reader:
             node.get("reference-pressure", "101325 Pa"))
         return Polynomials(model, pressure, tuple(number(T) for T in temperatures),
                            tuple(tuple(number(x) for x in numbers) for numbers in ranges))
+
+    def reactions(self, phase: dict, names: list) -> list:
+        reactions, left_out = [], []
+        skip = _as_bool(phase, "skip-undeclared-third-bodies")
+        for section, choice in self.sections_of(phase, "reactions"):
+            if choice == "none":
+                continue
+            if choice not in ("all", "declared-species"):
+                raise MechanismError(f'phase "{phase["name"]}": unknown choice of reactions '
+                                     f'"{choice}"')
+            for i, (node, units) in enumerate(self.section(section)):
+                where = f'reaction {i + 1} "{node.get("equation")}"'
+                with _named(where):
+                    equation = parse_equation(node.get("equation"))
+                    used = {*equation.reactants, *equation.products} - {"M"}
+                    if choice == "declared-species" and not used <= set(names):
+                        left_out.append(equation.text)
+                        continue
+                    reactions.append(self.reaction(node, equation, units, names, skip, where))
+        if left_out:
+            self.notices.append(f"reactions left out, as phase {phase['name']} does not have their "
+                                f"species: {', '.join(left_out)}")
+        return reactions
+
+    def reaction(self, node: dict, equation: Equation, units: Units, names: list, skip: bool,
+                 where: str) -> Reaction:
+        kind = node.get("type")
+        if isinstance(kind, (list, dict)) or kind not in _REACTION_TYPES:
+            raise MechanismError(f'the type "{kind}" is not supported')
+        for keyword in ("orders", "SRI"):
+            if keyword in node:
+                raise MechanismError(f'"{keyword}" is not supported')
+        required, optional = _REACTION_TYPES[kind]
+        self.keywords(node, required | {"equation"}, optional | _COMMON, IGNORED_IN_REACTION,
+                      "{} reactions")
+        _as_bool(node, "negative-A")  # says nothing about the values, which are checked later
+
+        third_body, collider = self.collider(node, equation, kind)
+        reactants, products = dict(equation.reactants), dict(equation.products)
+        if third_body == "collision":  # leave it out on both sides
+            for side in (reactants, products):
+                side[collider] -= 1
+                if side[collider] == 0:
+                    del side[collider]
+        molecules = sum(reactants.values()) + (third_body == "collision")
+        rate = self.rate(node, kind, units, molecules, where)
+        efficiencies = {}
+        if third_body != "none":
+            efficiencies = self.efficiencies(node, collider, names, skip, where)
+        return Reaction(equation.text, reactants, products, equation.reversible, third_body,
+                        efficiencies, rate, _as_bool(node, "duplicate"))
+
+    def collider(self, node: dict, equation: Equation, kind: str | None) -> tuple:
+        """The role of the molecule that only collides, and its name: a species or "M"."""
+        in_parentheses = equation.falloff_collider is not None
+        if in_parentheses != (kind in ("falloff", "chemically-activated")):
+            raise MechanismError("(+M) or (+ a species) belongs to the types falloff and "
+                                 "chemically-activated, and only to them")
+        if in_parentheses:
+            if "M" in equation.reactants:
+                raise MechanismError("M is there twice")
+            return "falloff", equation.falloff_collider
+        if "M" in equation.reactants:
+            if kind not in (None, "three-body"):
+                raise MechanismError(f'M does not belong to the type "{kind}"')
+            return "collision", "M"
+        if kind != "three-body" and not _COLLIDERS & set(node):
+            return "none", None
+        both = [name for name in equation.reactants if name in equation.products]
+        if len(both) != 1:
+            raise MechanismError("efficiencies and the type three-body need M or one species on "
+                                 "both sides as the collider")
+        # One that counts as 1 is a reactant like all others, as its concentration is a factor.
+        return ("collision", both[0]) if _COLLIDERS & set(node) else ("none", None)
+
+    def efficiencies(self, node: dict, collider: str, names: list, skip: bool, where: str) -> dict:
+        """Those that are not 1."""
+        given = node.get("efficiencies", {})
+        if not isinstance(given, dict):
+            raise MechanismError(f'the efficiencies "{given}" have no names')
+        given = {name: number(value) for name, value in given.items()}
+        default = number(node.get("default-efficiency", "1" if collider == "M" else "0"))
+        if collider != "M" and (default != 0 or not set(given) <= {collider}):
+            raise MechanismError(f'only the collider "{collider}" can have an efficiency')
+        if collider != "M" and not given:
+            given = {collider: Fraction(1)}
+        for name in [name for name in given if name not in names]:
+            if not skip or name == collider:
+                raise MechanismError(f'it has an efficiency of "{name}", which is no species')
+            self.notices.append(f"{where}: left out the efficiency of {name}")
+        values = {name: given.get(name, default) for name in names}
+        return {name: value for name, value in values.items() if value != 1}
+
+    def rate(self, node: dict, kind: str | None, units: Units, molecules: int, where: str):
+        if kind == "pressure-dependent-Arrhenius":
+            table = _as_list(node["rate-constants"], "rate-constants")
+            if not table:
+                raise MechanismError("the table has no rows")
+            rows = [self.arrhenius(row, units, molecules, {"P"}) for row in table]
+            pressures = [units.pressure(row["P"]) for row in table]
+            return Plog(tuple(sorted(zip(pressures, rows), key=lambda row: row[0])))
+        if kind not in ("falloff", "chemically-activated"):
+            return self.arrhenius(node["rate-constant"], units, molecules)
+        # M counts as a molecule at low pressure. An activated reaction needs none there.
+        at_low = molecules + (kind == "falloff")
+        rate = Lindemann(self.arrhenius(node["low-P-rate-constant"], units, at_low),
+                         self.arrhenius(node["high-P-rate-constant"], units, at_low - 1))
+        if "Troe" in node:
+            self.keywords(node["Troe"], {"A", "T3", "T1"}, {"T2"}, set(), "Troe")
+            a, T3, T1, T2 = (number(node["Troe"].get(key, "0")) for key in ("A", "T3", "T1", "T2"))
+            if T2 == 0 and "T2" in node["Troe"]:
+                self.notices.append(f"{where}: left out T2 = 0, as Cantera does")
+            rate = Troe(rate.low, rate.high, a, T3, T1, T2 if T2 != 0 else None)
+        return ChemicallyActivated(rate) if kind == "chemically-activated" else rate
+
+    def arrhenius(self, node, units: Units, molecules: int, others: set = frozenset()) -> Arrhenius:
+        if isinstance(node, list) and len(node) == 3 and not others:
+            node = dict(zip(("A", "b", "Ea"), node))
+        if isinstance(node, dict) and "units" in node:
+            raise MechanismError("units inside a rate constant are not supported, as Cantera ignores "
+                                 "them. Move them to the reaction, or write one behind each number")
+        self.keywords(node, {"A", "b", "Ea"} | others, set(), set(), "a rate constant")
+        return Arrhenius(units.rate_factor(node["A"], molecules), number(node["b"]),
+                         units.activation_energy(node["Ea"]))
