@@ -26,7 +26,7 @@ runs:
         sudo apt-get install -y ninja-build cppcheck \
           "clang-$LLVM_MAJOR" "clang-tidy-$LLVM_MAJOR" "libclang-rt-$LLVM_MAJOR-dev" \
           "llvm-$LLVM_MAJOR-dev" "libclang-$LLVM_MAJOR-dev" \
-          openmpi-bin libopenmpi-dev
+          openmpi-bin libopenmpi-dev python3-yaml
         echo "CXX=/usr/lib/llvm-$LLVM_MAJOR/bin/clang++" >> "$GITHUB_ENV"
         echo "Enzyme_DIR=$HOME/enzyme/lib/cmake/Enzyme" >> "$GITHUB_ENV"
         # A plugin only fits the exact LLVM it was built for, so this is part of the cache key.
