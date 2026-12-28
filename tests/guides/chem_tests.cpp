@@ -7,10 +7,12 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <tuple>
 
 #include "../chem/hydrogen.hpp"
 #include "../chem/hydrogen_reference.hpp"
+#include "../chem/random_states.hpp"
 
 //! [mechanism]
 #include <ansatz/chem/arrhenius.hpp>
@@ -96,21 +98,57 @@ auto dense_kinetics() {
 }
 //! [dense]
 
-//! [jacobian]
-#include <ansatz/core/derivatives.hpp>
+//! [step]
+#include <ansatz/eos/temperature_from_energy.hpp>
+#include <ansatz/nonlin/point_newton.hpp>
 
-// Derivatives of the production rates of 7 species by their concentrations and the temperature.
+namespace eos = ansatz::eos;
+namespace nonlin = ansatz::nonlin;
+
+// One step of the backward Euler method at a point with constant volume and energy: finds the
+// concentrations with rho = before + dt * rates(rho), and their temperature.
 template <class Kinetics, class Gas, class Real>
-auto rate_jacobian(const Kinetics& kinetics, const Gas& gas,
-                   const linalg::SmallVector<Real, 8>& state) {
-  const auto rates = [&](const linalg::SmallVector<Real, 8>& x) {
-    linalg::SmallVector<Real, 7> rho;
-    for (std::size_t i = 0; i < 7; ++i) rho[i] = x[i];
-    return kinetics.production_rates(gas, rho, x[7]);
+core::EvaluationError react(const Kinetics& kinetics, const Gas& gas, Real energy, Real dt,
+                            linalg::SmallVector<Real, 7>& rho, Real& T) {
+  using Vector = linalg::SmallVector<Real, 7>;
+  constexpr eos::TemperatureRange range{.lower = 200, .upper = 6000};
+  const Vector before = rho;
+
+  const auto equations = [&](const Vector& x) {
+    Real at = T;
+    if (eos::temperature_from_energy(gas, x, energy, range, at) != nonlin::PointSolveError::none) {
+      at = Real(std::numeric_limits<double>::quiet_NaN()); // solve_newton then returns an error
+    }
+    nonlin::ValueAndJacobian<Real, 7> f;
+    f.value = x - before - dt * kinetics.production_rates(gas, x, at);
+    const auto slopes = kinetics.jacobian_by_energy(gas, x, at);
+    for (std::size_t i = 0; i < 7; ++i) {
+      for (std::size_t j = 0; j < 7; ++j) {
+        f.jacobian[i, j] = Real(i == j ? 1 : 0) - dt * slopes[i, j];
+      }
+    }
+    return f;
   };
-  return core::jacobian(rates, state);  // [i][j] is that of species i by variable j
+  Vector x = rho;
+  if (nonlin::solve_newton(equations, x) != nonlin::PointSolveError::none) {
+    return core::EvaluationError::inner_solve_failed;
+  }
+
+  // Negative concentrations from rounding become 0. With larger ones, this is another solution
+  // of the equations, which has no meaning.
+  Real total = 0;
+  for (std::size_t i = 0; i < 7; ++i) total += x[i];
+  for (std::size_t i = 0; i < 7; ++i) {
+    if (!core::all_of(x[i] >= Real(-1e-14) * total)) return core::EvaluationError::invalid_state;
+    x[i] = core::max(x[i], Real(0));
+  }
+  if (eos::temperature_from_energy(gas, x, energy, range, T) != nonlin::PointSolveError::none) {
+    return core::EvaluationError::inner_solve_failed;
+  }
+  rho = x;
+  return core::EvaluationError::none;
 }
-//! [jacobian]
+//! [step]
 
 namespace {
 using namespace boost::ut;
@@ -166,20 +204,37 @@ const suite<"chem guide"> chem_guide_suite = [] {
     expect(is(dense[1], 2.5e5 * std::pow(1500, 0.8) * std::exp(-42000 / (8.314462618 * 1500))));
   } | number_types{};
 
-  tag("fn:ansatz::chem::Kinetics::production_rates") /
-      "the Jacobian in a dense gas"_test = []<class Real>() {
+  tag("fn:ansatz::chem::Kinetics::jacobian_by_energy") /
+      "a large step ends in equilibrium"_test = []<class Real>() {
     const auto gas = hydrogen::real_gas();
     const auto kinetics = dense_kinetics();
-    linalg::SmallVector<double, 8> state;
-    for (std::size_t i = 0; i < 7; ++i) { state[i] = 100 * rho[i]; }
-    state[7] = 1500;
-    const auto matrix = rate_jacobian(kinetics, gas, linalg::SmallVector<Real, 8>(state));
-    const auto at = [&](double T) {
-      return kinetics.production_rates(gas, Vector(100 * rho), T)[H2O.index];
-    };
-    const double slope = (at(1500.1) - at(1499.9)) / 0.2;
-    expect(
-        core::all_of(core::abs(matrix[H2O.index][7] - Real(slope)) < Real(1e-6 * std::abs(slope))));
+    // Found without the rates.
+    const auto end = random_states::Generator().in_equilibrium(gas);
+    const auto energy =
+        gas.evaluate(eos::prop::internal_energy, end.rho, end.T).internal_energy();
+
+    // Some of the water is split into its elements.
+    linalg::SmallVector<Real, 7> amounts(end.rho);
+    const Real split = Real(0.01) * amounts[H2O.index];
+    amounts[H2O.index] -= split;
+    amounts[H2.index] += split;
+    amounts[O2.index] += Real(0.5) * split;
+    const auto start = amounts;
+    Real T = Real(end.T);
+
+    expect(react(kinetics, gas, Real(energy), Real(1000), amounts, T) ==
+           core::EvaluationError::none);
+    for (std::size_t i = 0; i < 7; ++i) {
+      expect(core::all_of(core::abs(amounts[i] - Real(end.rho[i])) <= Real(1e-6 * end.rho[i])))
+          << "species" << i;
+    }
+    expect(core::all_of(core::abs(T - Real(end.T)) < Real(1e-6 * end.T)));
+
+    // No temperature has so little energy.
+    amounts = start;
+    expect(react(kinetics, gas, Real(-1e12), Real(1), amounts, T) ==
+           core::EvaluationError::inner_solve_failed);
+    expect(core::all_of(amounts[H2O.index] == start[H2O.index])) << "nothing changes";
   } | number_types{};
 };
 }  // namespace

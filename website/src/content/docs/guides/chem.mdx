@@ -74,7 +74,7 @@ equilibrium and entropy is true for these reactions too.
 - The rates cannot fail for a valid state, so `production_rates` returns no error code. Check the
   state before, as here. `is_valid` rejects every negative concentration, even -1e-30 from rounding.
   Without the check, the rates of a slightly negative concentration are finite: the formulas go on,
-  and a reaction with one negative reactant runs backwards.
+  and a reaction with one negative reactant runs backwards. Implicit steps rely on this, see below.
 
 The equation of state can be any `ansatz::eos::EquationOfState`, see the
 [guide of `eos`](/ansatz/guides/eos/). Its species need their enthalpies and entropies of formation,
@@ -110,12 +110,47 @@ Both have the same equilibrium, but approach it at different speeds. For an idea
 same. `M` counts by its concentration in both. This is a choice, and does not change the
 equilibrium, as `M` multiplies both directions by the same number.
 
-## Derivatives
+## Implicit steps
 
-`ansatz::core::jacobian` gives the matrix that an implicit solver needs. Put all variables in one
-vector:
+The fastest reactions often take less than a microsecond, so explicit steps would have to be tiny.
+Implicit steps need the derivatives of the rates by all variables. There are two functions for them:
 
-<CppSnippet file="guides/chem_tests.cpp" tag="jacobian" />
+| Function | Derivatives by | Use it if |
+| --- | --- | --- |
+| `jacobian` | concentrations and temperature | the temperature is constant, or an unknown |
+| `jacobian_by_energy` | concentrations and internal energy | the temperature follows from the energy |
+
+Both return an `ansatz::linalg::SmallMatrix` with one row for each species and one column for each
+variable. Reactions do not change the internal energy, as it includes the energy of formation. So a
+step at constant volume and energy has only the concentrations as unknowns, and leaves out the last
+column:
+
+<CppSnippet file="guides/chem_tests.cpp" tag="step" />
+
+- If the step fails, repeat it with a smaller `dt`. Newton's method may not find a solution, or one
+  with negative concentrations. Such solutions satisfy the equations, but mean nothing, so look for
+  them after every step.
+- On the way to the solution, concentrations can be negative too. That does no harm, as the rates
+  and their derivatives are finite there. So do not call `is_valid` in the equations: it would
+  reject these states.
+- Atoms are conserved up to rounding errors. These grow with `dt` times the largest derivative: in
+  `double`, no digit is left where this product is 1e16, and in `float` at 1e7.
+
+A preconditioner for a whole flow factorizes the same matrix at each point with
+`ansatz::linalg::SmallLU`. A time stepper gives it a shift, which is `1 / dt` here, and the matrix is
+then `shift` on the diagonal minus the derivatives of the sources.
+
+A flow usually has other unknowns: the partial densities, the momentum and the total energy, which
+includes the kinetic energy. With `J` from `jacobian_by_energy`, `N` species, the molar masses `M`
+and the velocity `u`, the source of mass of species `i` has these derivatives:
+
+| Derivative by | Value |
+| --- | --- |
+| partial density of species `j` | `M[i] * (J[i, j] / M[j] + J[i, N] * dot(u, u) / 2)` |
+| momentum | `-M[i] * J[i, N] * u` |
+| total energy per volume | `M[i] * J[i, N]` |
+
+So the last column matters here. Reactions change neither the momentum nor the total energy.
 
 Programs link to the CMake target <code>ansatz::chem</code> or <code>ansatz::ansatz</code>, and need a
 build with `-O1` or higher, but not `-Os`.
