@@ -75,6 +75,12 @@ template <class Rate>
 concept NeedsColliders =
     HasCollisionRateConstant<Rate, double> && HasCollisionRateConstant<Rate, core::Simd<double>>;
 
+// Whether the rates of a reaction with M are multiplied by its concentration.
+template <class Rate> inline constexpr bool multiplies_by_colliders = true;
+template <class Rate>
+  requires requires { Rate::multiply_by_colliders; }
+inline constexpr bool multiplies_by_colliders<Rate> = Rate::multiply_by_colliders;
+
 // A rate constant that depends on the pressure. All others can be called like it, too.
 template <class Rate>
 concept NeedsPressure =
@@ -95,7 +101,9 @@ concept NeedsPressure =
 ///
 /// If the constant depends on the concentration of `M`, as after `Lindemann` and `Troe`, the
 /// function takes that too, in mol/m^3. It then returns the logarithm of the constant divided by
-/// this concentration, as the rates of a reaction with `M` are always multiplied by it:
+/// this concentration, as the rates of a reaction with `M` are multiplied by it. A class with
+/// `static constexpr bool multiply_by_colliders = false`, such as `ChemicallyActivated`, turns that
+/// off:
 ///
 /// ```cpp
 /// template <core::Number Real>

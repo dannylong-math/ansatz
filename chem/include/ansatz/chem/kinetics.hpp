@@ -129,8 +129,9 @@ template <const auto& terms, core::Number Real, std::size_t N>
 /// \f[ q_r^f = k_r(T) \prod_i \rho_i^{\nu'_{ir}}, \qquad
 ///     q_r^b = q_r^f \exp \frac{\sum_i (\nu''_{ir} - \nu'_{ir})\, \mu_i}{R T} \f]
 ///
-/// With `M`, both are multiplied by `Reaction::third_body_concentration`, in both forms of
-/// `mass_action`: every positive factor of both directions keeps the equilibrium.
+/// With `M`, both are multiplied by `Reaction::third_body_concentration`, except after
+/// `ChemicallyActivated`. This is so in both forms of `mass_action`: every positive factor of both
+/// directions keeps the equilibrium.
 ///
 /// \f$k_r\f$ can also depend on the concentration of `M`, as with `Lindemann` and `Troe`, or on the
 /// pressure of the equation of state, as with `Plog`. Whatever it is, it belongs to both
@@ -304,7 +305,8 @@ private:
 
       Real forward = core::exp(log_forward) * detail::product_of_powers<Terms::reactants>(rho);
       Real reverse = core::exp(log_reverse) * detail::product_of_powers<Terms::products>(rho);
-      if constexpr (equation.has_third_body) {
+      using Rate = std::remove_cvref_t<decltype(reaction.rate())>;
+      if constexpr (equation.has_third_body && detail::multiplies_by_colliders<Rate>) {
         forward *= colliders;
         reverse *= colliders;
       }

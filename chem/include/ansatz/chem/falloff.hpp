@@ -206,4 +206,50 @@ private:
   double E2_;                    ///< Gas constant times `T2` [J/mol].
 };
 
+/// Rate constant of a chemically activated reaction, which collisions slow down.
+///
+/// Two molecules form an excited one. It either falls apart into the products, or a collision
+/// takes its energy away before:
+///
+/// ```cpp
+/// chem::reaction<CH3 + OH (+M) <=> CH2OH + H (+M)>(chem::ChemicallyActivated(chem::Lindemann(
+///     {.low = {.A = 1.6e4}, .high = {.A = 2.5e7, .Ea = 5000}})))
+/// ```
+///
+/// The rate constant is that of `Falloff` divided by the concentration of `M`, so
+/// \f$k = k_0 F / (1 + P_r)\f$. It is \f$k_0\f$ without any `M`, and falls to
+/// \f$k_\infty / [M]\f$ at high pressure. Tables write it with `(+M)`, too, but `M` does not count
+/// for the unit of `low` here, and `high` has that with one molecule less. For two molecules on the
+/// left side in cm^3, mol and s, multiply `A` of `low` by 1e-6, and that of `high` by 1.
+///
+/// With `Troe`, the slope of \f$F\f$ by the concentration of `M` is infinite where there is no `M`.
+/// Derivatives leave it out there, and so are finite.
+///
+/// @tparam Falloff Type of the rate constant between both limits, `Lindemann` or `Troe`.
+template <class Falloff>
+  requires detail::NeedsColliders<Falloff>
+class ChemicallyActivated {
+public:
+  /// `Kinetics` does not multiply by the concentration of `M`.
+  static constexpr bool multiply_by_colliders = false;
+
+  /// Takes over the rate constant between both limits.
+  /// @param falloff The rate constant.
+  explicit ChemicallyActivated(const Falloff& falloff) : falloff_(falloff) {}
+
+  /// Natural logarithm of the rate constant.
+  /// @tparam Real Type of the numbers.
+  /// @param at Temperature.
+  /// @param colliders Concentration of `M`. A negative one counts as 0 here [mol/m^3].
+  /// @return Logarithm of the constant in m^3, mol and s [-].
+  template <core::Number Real>
+  [[nodiscard]] ANSATZ_FUNCTION Real log_rate_constant(const RateConditions<Real>& at,
+                                                       const Real& colliders) const {
+    return falloff_.log_rate_constant(at, colliders);
+  }
+
+private:
+  Falloff falloff_; ///< Between both limits.
+};
+
 } // namespace ansatz::chem
