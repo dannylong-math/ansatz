@@ -8,6 +8,7 @@
 #include <ansatz/chem/equation.hpp>
 #include <ansatz/chem/falloff.hpp>
 #include <ansatz/chem/mechanism.hpp>
+#include <ansatz/chem/plog.hpp>
 #include <array>
 #include <initializer_list>
 
@@ -80,6 +81,21 @@ inline constexpr std::array extreme_troe{
                 -3.8561711896161349e-5,
                 0.06536504168764219},
 };
+inline const chem::Plog plog_four({
+    {.p = 1e3, .A = 1.8e3, .b = 1, .Ea = 30000},
+    {.p = 1e5, .A = 1.8e4, .b = 1, .Ea = 37000},
+    {.p = 1e6, .A = 2.5e5, .b = 0.8, .Ea = 42000},
+    {.p = 2e8, .A = 4e5, .b = 0.9, .Ea = 47000},
+});
+// Constants at the same pressure are added.
+inline const chem::Plog plog_sums({
+    {.p = 2e4, .A = 6e5, .Ea = 4000},
+    {.p = 2e4, .A = 3e2, .b = 1, .Ea = 1500},
+    {.p = 3e5, .A = 5e6, .Ea = 9000},
+    {.p = 3e5, .A = 4e3, .b = 0.9, .Ea = 2500},
+    {.p = 3e5, .A = 20, .b = 1.5},
+    {.p = 5e6, .A = 6e6, .b = 0.1, .Ea = 4500},
+});
 
 // Efficiencies if only H2O takes part in the collision.
 inline const std::initializer_list<chem::Efficiency<7>> only_H2O{{H2, 0}, {O2, 0}, {OH, 0},
@@ -92,6 +108,8 @@ inline auto mechanism() {
       reaction<H + OH (+M) <=> H2O (+M)>(lindemann, {{H2O, 6}}),
       reaction<2 * H (+M) <=> H2 (+M)>(troe_3, {{H2, 2}, {H2O, 6}}),
       reaction<H + O (+M) <=> OH (+M)>(troe_4, only_H2O),
+      reaction<O + H2 <=> OH + H>(plog_four),
+      reaction<2 * OH <=> H2O + O>(plog_sums),
   };
 }
 

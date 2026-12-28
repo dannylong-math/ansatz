@@ -36,8 +36,31 @@ template <core::Number Real>
 inline constexpr double smallest_in_log =
     std::same_as<decltype(core::reduce(Real(0))), float> ? 1e-18 : 1e-30;
 
+} // namespace detail
+
+/// What rate constants that also depend on the pressure need. It is only calculated for mechanisms
+/// with such a constant.
+/// @tparam Real Type of the numbers.
+template <core::Number Real> struct PressureConditions : RateConditions<Real> {
+  Real log_p; ///< Natural logarithm of the pressure in Pa, very low if that is not positive [-].
+
+  /// Adds the pressure.
+  /// @param at Temperature.
+  /// @param p Pressure [Pa].
+  ANSATZ_FUNCTION PressureConditions(const RateConditions<Real>& at, const Real& p)
+      : RateConditions<Real>(at),
+        log_p(core::log(core::max(p, Real(detail::smallest_in_log<Real>)))) {}
+};
+
+namespace detail {
+
 template <class Rate, class Real>
 concept HasLogRateConstant = requires(const Rate& rate, const RateConditions<Real>& at) {
+  { rate.log_rate_constant(at) } -> std::same_as<Real>;
+};
+
+template <class Rate, class Real>
+concept HasPressureRateConstant = requires(const Rate& rate, const PressureConditions<Real>& at) {
   { rate.log_rate_constant(at) } -> std::same_as<Real>;
 };
 
@@ -51,6 +74,12 @@ concept HasCollisionRateConstant =
 template <class Rate>
 concept NeedsColliders =
     HasCollisionRateConstant<Rate, double> && HasCollisionRateConstant<Rate, core::Simd<double>>;
+
+// A rate constant that depends on the pressure. All others can be called like it, too.
+template <class Rate>
+concept NeedsPressure =
+    HasPressureRateConstant<Rate, double> && HasPressureRateConstant<Rate, core::Simd<double>> &&
+    !HasLogRateConstant<Rate, double>;
 
 } // namespace detail
 
@@ -74,6 +103,9 @@ concept NeedsColliders =
 ///                                        const Real& colliders) const;
 /// ```
 ///
+/// If it depends on the pressure, as `Plog` does, the function takes `PressureConditions` instead
+/// of `RateConditions`.
+///
 /// It is a logarithm because the constant of the reverse reaction then costs one sum and one
 /// exponential, and cannot overflow on the way, not even in `float`. The constant itself has to fit
 /// into the type of number: in `float`, it has to be below 3e38.
@@ -82,7 +114,7 @@ concept NeedsColliders =
 template <class Rate>
 concept RateModel = (detail::HasLogRateConstant<Rate, double> &&
                      detail::HasLogRateConstant<Rate, core::Simd<double>>) ||
-                    detail::NeedsColliders<Rate>;
+                    detail::NeedsColliders<Rate> || detail::NeedsPressure<Rate>;
 
 /// The three numbers of the formula of Arrhenius, with their usual names. `A` has to be set.
 struct ArrheniusData {

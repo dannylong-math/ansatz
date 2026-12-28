@@ -132,6 +132,10 @@ template <const auto& terms, core::Number Real, std::size_t N>
 /// With `M`, both are multiplied by `Reaction::third_body_concentration`, in both forms of
 /// `mass_action`: every positive factor of both directions keeps the equilibrium.
 ///
+/// \f$k_r\f$ can also depend on the concentration of `M`, as with `Lindemann` and `Troe`, or on the
+/// pressure of the equation of state, as with `Plog`. Whatever it is, it belongs to both
+/// directions.
+///
 /// So the reverse rates come from the chemical potentials \f$\mu_i\f$ of the equation of state, and
 /// not from a table of equilibrium constants. Up to rounding, this holds for every one:
 ///
@@ -180,7 +184,8 @@ public:
   /// @return Production of each species, negative if it is consumed [mol/(m^3 s)].
   /// @pre `T` is positive.
   template <ThermoModel Gas, core::Number Real>
-    requires(Gas::component_count == species_count)
+    requires(Gas::component_count == species_count) &&
+            (!ReactionList::needs_pressure || detail::HasPressure<Gas, Real>)
   [[nodiscard, clang::always_inline]] ANSATZ_FUNCTION linalg::SmallVector<Real, species_count>
   production_rates(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
                    const std::type_identity_t<Real>& T) const {
@@ -211,7 +216,8 @@ public:
   /// @return Rates of the reactions, in the order of the mechanism.
   /// @pre `T` is positive.
   template <ThermoModel Gas, core::Number Real>
-    requires(Gas::component_count == species_count)
+    requires(Gas::component_count == species_count) &&
+            (!ReactionList::needs_pressure || detail::HasPressure<Gas, Real>)
   [[nodiscard, clang::always_inline]] ANSATZ_FUNCTION ReactionRates<Real, reaction_count>
   reaction_rates(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
                  const std::type_identity_t<Real>& T) const {
@@ -228,6 +234,38 @@ private:
   static constexpr bool uses_activities = std::is_same_v<Form, mass_action::Activity>;
   static_assert(uses_activities || std::is_same_v<Form, mass_action::Concentration>);
 
+  /// What the rates need from the equation of state.
+  /// @return A sum of tags.
+  static consteval auto wanted() {
+    constexpr auto potentials = [] {
+      if constexpr (uses_activities) {
+        return eos::prop::chemical_potential_without_log + eos::prop::residual_chemical_potential;
+      } else {
+        return eos::prop::chemical_potential_without_log;
+      }
+    }();
+    if constexpr (ReactionList::needs_pressure) {
+      return potentials + eos::prop::pressure;
+    } else {
+      return potentials;
+    }
+  }
+
+  /// What the rate constants depend on.
+  /// @param fluid Properties of the fluid.
+  /// @param T Temperature [K].
+  /// @return `PressureConditions` if one depends on the pressure, else `RateConditions`.
+  template <class Fluid, class Real>
+  [[clang::always_inline]] ANSATZ_FUNCTION static auto
+  conditions([[maybe_unused]] const Fluid& fluid, const Real& T) {
+    const RateConditions<Real> at(T);
+    if constexpr (ReactionList::needs_pressure) {
+      return PressureConditions<Real>(at, fluid.pressure());
+    } else {
+      return at;
+    }
+  }
+
   /// Calculates the rates of each reaction, one after the other.
   /// @param gas The equation of state.
   /// @param rho Molar concentration of each species [mol/m^3].
@@ -238,22 +276,15 @@ private:
   [[clang::always_inline]] ANSATZ_FUNCTION void
   for_each_reaction(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
                     const Real& T, const Use& use) const {
-    const RateConditions<Real> at(T);
+    const auto fluid = gas.evaluate(wanted(), rho, T);
+    const auto at = conditions(fluid, T);
     // Chemical potentials divided by R T: without the logarithms, and of the residual part.
     linalg::SmallVector<Real, species_count> potentials;
     linalg::SmallVector<Real, species_count> residuals;
-    if constexpr (uses_activities) {
-      const auto fluid = gas.evaluate(eos::prop::chemical_potential_without_log +
-                                          eos::prop::residual_chemical_potential,
-                                      rho, T);
-      for (std::size_t i = 0; i < species_count; ++i) {
-        potentials[i] = fluid.chemical_potential_without_log()[i] * at.inverse_RT;
+    for (std::size_t i = 0; i < species_count; ++i) {
+      potentials[i] = fluid.chemical_potential_without_log()[i] * at.inverse_RT;
+      if constexpr (uses_activities) {
         residuals[i] = fluid.residual_chemical_potential()[i] * at.inverse_RT;
-      }
-    } else {
-      const auto fluid = gas.evaluate(eos::prop::chemical_potential_without_log, rho, T);
-      for (std::size_t i = 0; i < species_count; ++i) {
-        potentials[i] = fluid.chemical_potential_without_log()[i] * at.inverse_RT;
       }
     }
 
@@ -297,17 +328,20 @@ private:
 
   /// Gives a rate constant what it depends on.
   /// @param rate The rate constant.
-  /// @param at Temperature.
+  /// @param at What `conditions` returned.
   /// @param colliders Concentration of `M` [mol/m^3].
   /// @return Its logarithm, in m^3, mol and s [-].
-  template <class Rate, class Real>
+  template <class Rate, class Conditions, class Real>
   [[clang::always_inline]] ANSATZ_FUNCTION static Real
-  log_rate_constant(const Rate& rate, const RateConditions<Real>& at,
+  log_rate_constant(const Rate& rate, const Conditions& at,
                     [[maybe_unused]] const Real& colliders) {
+    [[maybe_unused]] const RateConditions<Real>& without_pressure = at;
     if constexpr (detail::NeedsColliders<Rate>) {
-      return rate.log_rate_constant(at, colliders);
-    } else {
+      return rate.log_rate_constant(without_pressure, colliders);
+    } else if constexpr (detail::NeedsPressure<Rate>) {
       return rate.log_rate_constant(at);
+    } else {
+      return rate.log_rate_constant(without_pressure);
     }
   }
 
