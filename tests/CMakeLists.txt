@@ -270,6 +270,7 @@ ansatz_test(chem/falloff_tests.cpp LIBRARIES ansatz::chem)
 ansatz_test(chem/implicit_step_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/kinetics_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/mechanism_tests.cpp LIBRARIES ansatz::chem)
+ansatz_test(chem/one_way_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/plog_tests.cpp LIBRARIES ansatz::chem)
 ansatz_test(chem/pressure_dependent_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/rate_derivatives_native_tests.cpp DERIVATIVES

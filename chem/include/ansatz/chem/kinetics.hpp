@@ -148,6 +148,10 @@ template <const auto& terms, core::Number Real, std::size_t N>
 ///   For an absent species, \f$\mu_i\f$ stands for minus infinity here. `ansatz::eos` returns a
 ///   finite number instead, which can be too high at low temperatures.
 ///
+/// **Both are lost with one-way reactions**, written with `>=`, for which \f$q_r^b = 0\f$. They go on
+/// in chemical equilibrium and beyond, until a reactant is used up. So a gas can come to rest in
+/// another state, and a one-way reaction that runs beyond its equilibrium consumes entropy.
+///
 /// The enthalpies and entropies of the species have to include their formation from the elements,
 /// as those of `ansatz::eos::Nasa7` and `ansatz::eos::Nasa9` do. The data of the equation of state
 /// also say to which pressure these entropies belong, usually 1 bar or 1 atm. There is no such
@@ -402,10 +406,13 @@ private:
       if constexpr (uses_activities) {
         log_forward += detail::weighted_sum<Terms::reactants>(residuals);
       }
-      const Real log_reverse = log_forward + detail::weighted_sum<Terms::changes>(potentials);
 
       Real forward = core::exp(log_forward) * detail::product_of_powers<Terms::reactants>(rho);
-      Real reverse = core::exp(log_reverse) * detail::product_of_powers<Terms::products>(rho);
+      Real reverse = 0;
+      if constexpr (!equation.is_one_way) {
+        const Real log_reverse = log_forward + detail::weighted_sum<Terms::changes>(potentials);
+        reverse = core::exp(log_reverse) * detail::product_of_powers<Terms::products>(rho);
+      }
       using Rate = std::remove_cvref_t<decltype(reaction.rate())>;
       if constexpr (equation.has_third_body && detail::multiplies_by_colliders<Rate>) {
         forward *= colliders;

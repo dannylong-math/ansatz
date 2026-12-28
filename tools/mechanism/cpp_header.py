@@ -205,7 +205,7 @@ def _reaction(reaction: Reaction, names: dict) -> list:
     sides = [" + ".join(names[name] if count == 1 else f"{count} * {names[name]}"
                         for name, count in side.items()) + end
              for side in (reaction.reactants, reaction.products)]
-    equation = f"      reaction<{sides[0]} <=> {sides[1]}>("
+    equation = f"      reaction<{sides[0]} {'<=>' if reaction.reversible else '>='} {sides[1]}>("
     start, items, stop = _rate(reaction.rate)
     efficiencies = "{" + ", ".join(f"{{{names[name]},{_KEEP}{number(value)}}}"
                                    for name, value in reaction.efficiencies.items()) + "}),"

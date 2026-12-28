@@ -35,6 +35,13 @@ class ReactionsTest(ReaderTest):
         self.assert_rate(self.reaction("O + H2 <=> OH + H", "rate-constant: [3e6, 1, -2]").rate, 3,
                          1, -8.368)
 
+    def test_reactions_in_one_direction(self):
+        self.assertFalse(self.reaction("H + H => H2").reversible)
+        self.assertTrue(self.reaction("H + H <=> H2").reversible)
+        there_and_back = entry("H + H => H2") + entry("H2 => H + H")
+        self.assertEqual(len(self.read(SPECIES + there_and_back).reactions), 2)
+        self.assert_stops(SPECIES + entry("H + H <=> H2") + entry("H2 => H + H"), "duplicate")
+
     def test_units_of_the_section_the_reaction_and_the_rate(self):
         text = SPECIES + "- units: {length: m}\n" + entry("O + H2 <=> OH + H") + entry(
             "O + O <=> O2", RATE + ", units: {quantity: kmol}") + entry(
@@ -224,7 +231,6 @@ class ReactionsTest(ReaderTest):
                 ("H + 0.5 O2 <=> OH", RATE, "0.5"),
                 ("H + -1 O2 <=> OH", RATE, "-1"),
                 ("H+H<=>H2", RATE, "spaces"),
-                ("H + H => H2", RATE, "one direction"),
                 ("H + H + M <=> H2", RATE, "M"),
                 ("H + H (+M) <=> H2 + M", FALLOFF, "M"),
                 ("H + H (+M) <=> H2 (+M)", RATE, "(+M)"),

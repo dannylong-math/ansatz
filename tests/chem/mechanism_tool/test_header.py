@@ -28,6 +28,7 @@ class HeaderTest(ReaderTest):
     def test_reactions(self):
         self.assert_reaction("H + O2 <=> O + OH", RATE,
                              "reaction<H + O2 <=> O + OH>(chem::Arrhenius({.A = 2.6e8, .Ea = 70291.2}))")
+        self.assert_reaction("H + O2 => O + OH", RATE, "reaction<H + O2 >= O + OH>(chem::Arrhenius(")
         self.assert_reaction("H + O + M <=> OH + M", RATE + ", efficiencies: {O2: 0.4, O: 0}",
                              "reaction<H + O + M <=> OH + M>(chem::Arrhenius({.A = 260, .Ea = 70291.2}),",
                              "{{O2, 0.4}, {O, 0}})")

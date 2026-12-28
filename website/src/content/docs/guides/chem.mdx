@@ -17,7 +17,9 @@ Name the species, and write the reactions as in a book:
 
 - The order of the names is that of the concentrations, and so that of the species in the equation of
   state.
-- Every reaction runs in both directions. The rate constant is for the one from left to right.
+- `<=>` stands for a reaction that runs in both directions. The rate constant is for the one from
+  left to right. Write `>=` for one that only runs from left to right, which tables write as `=>`.
+  Read under [Equilibrium](#equilibrium) what is lost then.
 - `M` is any molecule. It takes part in a collision and stays as it is. The numbers behind the
   rate constant say how much better or worse than others some species do this. Without a number, a
   species counts as 1. Write `M` last on both sides.
@@ -95,8 +97,7 @@ and notes. These things stop it, although Cantera supports them:
 - Rate constants after SRI, Tsang or Chebyshev, linear Burke rates, and reactions on surfaces or in
   plasmas.
 - A factor `A` that is negative or 0. Some files have pairs of reactions of which one is negative.
-- Reactions in only one direction (`=>`), explicit orders (`orders`), and numbers of molecules that
-  are not 1, 2, 3 and so on.
+- Explicit orders of a reaction (`orders`), and numbers of molecules that are not 1, 2, 3 and so on.
 - Thermodynamic data other than NASA polynomials with 7 or 9 coefficients, and phases that are not
   ideal gases.
 - Species or reactions from other files.
@@ -147,10 +148,17 @@ out which ones matter.
 ## Equilibrium
 
 A table of rate constants has only those from left to right. The rates back follow from the chemical
-potentials of the equation of state. So two things are true for every gas, up to rounding:
+potentials of the equation of state. So two things are true for every gas, up to rounding, if all
+reactions run in both directions:
 
 - In chemical equilibrium, every reaction is as fast in one direction as in the other.
 - No reaction consumes entropy.
+
+Reduced mechanisms often have some reactions in only one direction, `>=`. These have no rate back,
+and go on in equilibrium until a reactant is used up. So the gas can come to rest in a state that is
+not the equilibrium of its equation of state, and these reactions can consume entropy. A flow scheme
+that relies on growing entropy loses its guarantee. If the source of a mechanism has a version with
+all reactions in both directions, prefer that one.
 
 ## Dense gases
 

@@ -26,6 +26,9 @@ class ProgramTest(ReaderTest):
         self.assertEqual((done.returncode, done.stdout), (0, ""))
         self.assertIn('ignored "note" of 1 reactions', done.stderr)
         self.assertIn("5 species and 1 reactions", done.stderr)
+        self.assertNotIn("one direction", done.stderr)
+        self.assertIn("1 of them run in only one direction",
+                      self.run_tool(self.TEXT.replace("<=>", "=>"))[0].stderr)
         self.assertIn("namespace h2_o2 {", header)
         self.assertEqual(self.run_tool(self.TEXT, "-o", "/dev/stdout")[0].stdout, header)
         self.assertIn("namespace mine {", self.run_tool(self.TEXT, "--namespace", "mine")[1])

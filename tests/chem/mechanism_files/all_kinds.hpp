@@ -1,4 +1,4 @@
-// all_kinds.yaml, phase gas: 9 species and 8 reactions, in SI units.
+// all_kinds.yaml, phase gas: 9 species and 10 reactions, in SI units.
 //
 // Written by tools/mechanism/convert.py of ansatz. Run it again instead of changing this file.
 #pragma once
@@ -137,6 +137,12 @@ inline auto mechanism() {
       reaction<2 * NO + O2 <=> 2 * NO2>(chem::Arrhenius({.A = 0.0012, .Ea = -4406.665187621217})),
       // 2 NO + O2 <=> 2 NO2
       reaction<2 * NO + O2 <=> 2 * NO2>(chem::Arrhenius({.A = 0.0003, .b = 0.5})),
+      // NO2 + O => NO + O2
+      reaction<NO2 + O >= NO + O2>(chem::Arrhenius({.A = 5e6, .Ea = 831.446261815324})),
+      // CH2(S) + M => CH2 + M
+      reaction<CH2_S + M >= CH2 + M>(
+          chem::Arrhenius({.A = 2e6, .Ea = 2078.61565453831}),
+          {{N2, 0}}),
       // 1-C4H8 <=> 1_C4H8
       reaction<_1_C4H8 <=> _1_C4H8_2>(
           chem::Plog({{.p = 10132.5, .A = 2e12, .b = 0.1, .Ea = 241119.41592644397},

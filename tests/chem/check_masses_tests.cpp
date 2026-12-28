@@ -71,6 +71,10 @@ const suite<"check masses"> check_masses_suite = [] {
         chem::reaction<2 * OH (+M) <=> 2 * H2O (+M)>(chem::Lindemann({.low = k, .high = k}))};
     const std::string other = complaint(falloff, hydrogen::ideal_gas());
     expect(contains(other, "2 * [3] (+M) <=> 2 * [2] (+M)")) << other;
+
+    const chem::Mechanism one_way{chem::reaction<H2 + O2 >= OH>(rate)};
+    const std::string last = complaint(one_way, hydrogen::ideal_gas());
+    expect(contains(last, "[0] + [1] >= [3]")) << last;
   };
 };
 }  // namespace

@@ -109,6 +109,12 @@ reactions:
   duplicate: true
   rate-constant: {A: 3.0e8, b: 0.5, Ea: 0}
 
+- equation: NO2 + O => NO + O2
+  rate-constant: {A: 5.0e12, b: 0, Ea: 100}
+- equation: CH2(S) + M => CH2 + M
+  rate-constant: {A: 2.0e12, b: 0, Ea: 250}
+  efficiencies: {N2: 0}
+
 more-reactions:
 - units: {pressure: atm}
 - equation: 1-C4H8 <=> 1_C4H8
