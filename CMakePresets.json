@@ -11,10 +11,25 @@
     {
       "name": "debug",
       "inherits": "base",
-      "displayName": "Debug, with -O1 because Enzyme relies on the optimizer",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g" }
+      "displayName": "Debug, without the derivative tests",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g" }
     },
-    { "name": "release", "inherits": "base", "displayName": "Release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+    {
+      "name": "release",
+      "inherits": "base",
+      "displayName": "Release, with the derivative tests",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "ANSATZ_DERIVATIVE_TESTS": "ON" }
+    },
+    {
+      "name": "checked",
+      "inherits": "base",
+      "displayName": "Optimized with assertions on, with the derivative tests",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g",
+        "ANSATZ_DERIVATIVE_TESTS": "ON"
+      }
+    },
     {
       "name": "cpp-checks",
       "hidden": true,
@@ -30,6 +45,7 @@
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
+    { "name": "checked", "configurePreset": "checked" },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "coverage", "configurePreset": "coverage" },
@@ -39,6 +55,7 @@
   "testPresets": [
     { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
+    { "name": "checked", "configurePreset": "checked", "output": { "outputOnFailure": true } },
     {
       "name": "asan",
       "configurePreset": "asan",

@@ -24,6 +24,18 @@ To use ansatz in a CMake project, add it with `add_subdirectory` or `FetchConten
 link to `ansatz::ansatz`. That also loads the Enzyme plugin. Configure your project with
 the same two variables set.
 
+## Presets
+
+| Preset | Build | Derivative tests |
+| --- | --- | --- |
+| `debug` | `-O0`, assertions on | no |
+| `release` | optimized, assertions off | yes |
+| `checked` | `-O2`, assertions on | yes |
+| `asan`, `tsan`, `coverage`, `analyze` | `-O0` or `-O1` with one kind of check | no |
+
+Enzyme relies on the optimizer and can crash the compiler without it. Tests that use it are
+therefore not even built in the other presets.
+
 ## Settings
 
 Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_INDEX_BITS=64`:
