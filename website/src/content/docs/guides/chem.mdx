@@ -61,6 +61,63 @@ constants are classes like `ansatz::chem::Arrhenius`:
 The rates back still follow from the chemical potentials. What the next sections say about
 equilibrium and entropy is true for these reactions too.
 
+## Read a mechanism from a file
+
+A program in the repository turns a file in the YAML format of [Cantera](https://cantera.org) into a
+C++ header. It needs Python 3.9 or newer and PyYAML (`python3 -m pip install pyyaml`). `ansatz`
+itself needs neither:
+
+```bash
+python3 tools/mechanism/convert.py h2o2.yaml --phase ohmech -o h2o2.hpp
+```
+
+`--phase` is only necessary if the file has several phases, and `--namespace` gives the header
+another namespace than the name of the file, for example if that is `chem`. Files of CHEMKIN can be converted to YAML before, with
+`ck2yaml` from Cantera.
+
+The header has the reactions as above, each with a comment that shows how the file writes it. It also
+has the species with their thermodynamic data:
+
+<CppSnippet file="guides/chem_files_tests.cpp" tag="file" />
+
+| In the header | Meaning |
+| --- | --- |
+| `H2`, `O2`, ... | The species. A name that is not valid in C++ is changed: `CH2(S)` becomes `CH2_S`, and `1-C4H8` becomes `_1_C4H8` |
+| `species_names` | The names in the file, in the order of the concentrations |
+| `species_data` | Their thermodynamic data, for `ansatz::eos::Nasa7` or `ansatz::eos::Nasa9`. Use them for a real gas |
+| `ideal_gas()` | The equation of state of the ideal gas |
+| `mechanism()` | The reactions |
+
+The program stops at everything that it does not know, and names the reaction, species or phase. A
+part that is left out could change the chemistry. It prints what it ignores, such as transport data
+and notes. These things stop it, although Cantera supports them:
+
+- Rate constants after SRI, Tsang or Chebyshev, linear Burke rates, and reactions on surfaces or in
+  plasmas.
+- A factor `A` that is negative or 0. Some files have pairs of reactions of which one is negative.
+- Reactions in only one direction (`=>`), explicit orders (`orders`), and numbers of molecules that
+  are not 1, 2, 3 and so on.
+- Thermodynamic data other than NASA polynomials with 7 or 9 coefficients, and phases that are not
+  ideal gases.
+- Species or reactions from other files.
+
+It also stops at mistakes: reactions with other atoms on the left than on the right, equal reactions
+that are not marked as `duplicate`, a marked one without a partner, and `units` inside a rate constant,
+which Cantera ignores.
+
+The compiler needs much memory for large mechanisms, and four times as much for twice as many
+reactions. With Clang 22 and `-O2`, only for `production_rates` in `double`:
+
+| Species | Reactions | Time | Memory |
+| --- | --- | --- | --- |
+| 53 | 325 | 35 s | 2.3 GB |
+| 72 | 518 | 79 s | 5.8 GB |
+| 88 | 729 | | more than 7 GB |
+
+If there is not enough, the system can kill Clang, which then stops with a message such as
+`Killed` or `signal 9` and none about the code. So compile a large mechanism in one source file of its
+own, with few other jobs at the same time, or use a reduced mechanism.
+
 ## Calculate the rates
 
 `ansatz::chem::Kinetics` calculates the rates of a mechanism:
