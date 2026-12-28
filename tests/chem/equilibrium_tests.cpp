@@ -15,6 +15,7 @@
 
 #include "../eos/property_checks.hpp"
 #include "hydrogen.hpp"
+#include "pressure_dependent.hpp"
 #include "random_states.hpp"
 
 namespace {
@@ -33,20 +34,23 @@ using random_states::State;
 
 constexpr double R = eos::gas_constant;
 
-// All combinations of a gas and a form of the rates.
+// All combinations of a gas, a mechanism and a form of the rates.
 template <class Check>
 void for_all_kinetics(const Check& check) {
-  const auto mechanism = hydrogen::mechanism();
-  const auto both_forms = [&](const auto& gas) {
-    check(gas, chem::Kinetics{mechanism, mass_action::concentration});
-    check(gas, chem::Kinetics{mechanism, mass_action::activity});
+  const auto both_forms = [&](const auto& gas, const auto& mechanism) {
+    check(gas, mechanism, chem::Kinetics{mechanism, mass_action::concentration});
+    check(gas, mechanism, chem::Kinetics{mechanism, mass_action::activity});
   };
-  both_forms(hydrogen::ideal_gas());
-  both_forms(hydrogen::real_gas());
+  const auto both_mechanisms = [&](const auto& gas) {
+    both_forms(gas, hydrogen::mechanism());
+    both_forms(gas, pressure_dependent::mechanism());
+  };
+  both_mechanisms(hydrogen::ideal_gas());
+  both_mechanisms(hydrogen::real_gas());
 }
 
 // The sum of (products - reactants) x_i for each reaction.
-std::array<double, 8> changes(const SmallVector<double, 7>& x) {
+auto changes(const auto& mechanism, const SmallVector<double, 7>& x) {
   const auto change = [&](const auto& reaction) {
     double sum = 0;
     for (std::size_t i = 0; i < 7; ++i) {
@@ -55,7 +59,7 @@ std::array<double, 8> changes(const SmallVector<double, 7>& x) {
     return sum;
   };
   return std::apply([&](const auto&... all) { return std::array{change(all)...}; },
-                    hydrogen::mechanism().reactions());
+                    mechanism.reactions());
 }
 
 // One state in each lane.
@@ -81,7 +85,7 @@ const suite<"equilibrium"> equilibrium_suite = [] {
   tag("fn:ansatz::chem::Kinetics::reaction_rates") /
       "every reaction stands still in chemical equilibrium"_test = []<class Real>() {
     const double relative = is_single<Real> ? 1e-3 : 1e-11;
-    for_all_kinetics([&](const auto& gas, const auto& kinetics) {
+    for_all_kinetics([&](const auto& gas, const auto& /*mechanism*/, const auto& kinetics) {
       Generator random;
       double largest = 0;
       for (int repetition = 0; repetition < 200; ++repetition) {
@@ -89,7 +93,7 @@ const suite<"equilibrium"> equilibrium_suite = [] {
         for (State& state : at.states) { state = random.in_equilibrium(gas); }
         const auto rates = kinetics.reaction_rates(gas, at.rho(), at.T());
         for (int lane = 0; lane < lanes<Real>; ++lane) {
-          for (std::size_t r = 0; r < 8; ++r) {
+          for (std::size_t r = 0; r < kinetics.reaction_count; ++r) {
             const double forward = lane_of(rates.forward[r], lane);
             expect(that % forward > 0.0);
             largest = std::max(largest, std::abs(lane_of(rates.reverse[r], lane) / forward - 1));
@@ -103,7 +107,7 @@ const suite<"equilibrium"> equilibrium_suite = [] {
   tag("fn:ansatz::chem::Kinetics::reaction_rates") /
       "no reaction consumes entropy"_test = []<class Real>() {
     const double relative = is_single<Real> ? 1e-3 : 1e-11;
-    for_all_kinetics([&](const auto& gas, const auto& kinetics) {
+    for_all_kinetics([&](const auto& gas, const auto& mechanism, const auto& kinetics) {
       Generator random;
       double lowest = 0;
       bool possible = true;
@@ -117,8 +121,8 @@ const suite<"equilibrium"> equilibrium_suite = [] {
           for (std::size_t i = 0; i < 7; ++i) {
             if (rho[i] == 0) { mu[i] = -1e30; }  // minus infinity, which eos limits
           }
-          const auto drive = changes(mu);
-          for (std::size_t r = 0; r < 8; ++r) {
+          const auto drive = changes(mechanism, mu);
+          for (std::size_t r = 0; r < kinetics.reaction_count; ++r) {
             const double forward = lane_of(rates.forward[r], lane);
             const double reverse = lane_of(rates.reverse[r], lane);
             possible = possible && std::isfinite(forward) && std::isfinite(reverse) &&
@@ -136,15 +140,15 @@ const suite<"equilibrium"> equilibrium_suite = [] {
 
   tag("fn:ansatz::chem::Kinetics::reaction_rates") /
       "the ratio of both directions follows from the chemical potentials"_test = [] {
-    for_all_kinetics([&](const auto& gas, const auto& kinetics) {
+    for_all_kinetics([&](const auto& gas, const auto& mechanism, const auto& kinetics) {
       Generator random;
       double largest = 0;
       for (int repetition = 0; repetition < 1000; ++repetition) {
         const auto [rho, T] = random.any(false);
         const auto rates = kinetics.reaction_rates(gas, rho, T);
         const auto mu = gas.evaluate(eos::prop::chemical_potential, rho, T).chemical_potential();
-        const auto drive = changes(mu);
-        for (std::size_t r = 0; r < 8; ++r) {
+        const auto drive = changes(mechanism, mu);
+        for (std::size_t r = 0; r < kinetics.reaction_count; ++r) {
           const double want = drive[r] / (R * T);
           largest = std::max(
               largest, std::abs(std::log(rates.reverse[r]) - std::log(rates.forward[r]) - want));
@@ -181,7 +185,7 @@ const suite<"equilibrium"> equilibrium_suite = [] {
   tag("fn:ansatz::chem::Kinetics::production_rates") /
       "atoms and mass are conserved"_test = []<class Real>() {
     const double relative = is_single<Real> ? 1e-6 : 1e-14;
-    for_all_kinetics([&](const auto& gas, const auto& kinetics) {
+    for_all_kinetics([&](const auto& gas, const auto& /*mechanism*/, const auto& kinetics) {
       Generator random;
       for (int repetition = 0; repetition < 200; ++repetition) {
         Lanes<Real> at;
@@ -190,7 +194,7 @@ const suite<"equilibrium"> equilibrium_suite = [] {
         const auto production = kinetics.production_rates(gas, at.rho(), at.T());
         for (int lane = 0; lane < lanes<Real>; ++lane) {
           double all = 0;  // what rounding errors are relative to
-          for (std::size_t r = 0; r < 8; ++r) {
+          for (std::size_t r = 0; r < kinetics.reaction_count; ++r) {
             all += lane_of(rates.forward[r], lane) + lane_of(rates.reverse[r], lane);
           }
           for (const auto& atoms : hydrogen::atoms) {
