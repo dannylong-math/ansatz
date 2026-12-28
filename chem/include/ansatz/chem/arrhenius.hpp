@@ -36,6 +36,17 @@ concept HasLogRateConstant = requires(const Rate& rate, const RateConditions<Rea
   { rate.log_rate_constant(at) } -> std::same_as<Real>;
 };
 
+template <class Rate, class Real>
+concept HasCollisionRateConstant =
+    requires(const Rate& rate, const RateConditions<Real>& at, const Real& colliders) {
+      { rate.log_rate_constant(at, colliders) } -> std::same_as<Real>;
+    };
+
+// A rate constant that depends on the concentration of M.
+template <class Rate>
+concept NeedsColliders =
+    HasCollisionRateConstant<Rate, double> && HasCollisionRateConstant<Rate, core::Simd<double>>;
+
 } // namespace detail
 
 /// How the rate constant of a reaction depends on the conditions.
@@ -48,14 +59,25 @@ concept HasLogRateConstant = requires(const Rate& rate, const RateConditions<Rea
 /// ANSATZ_FUNCTION Real log_rate_constant(const chem::RateConditions<Real>& at) const;
 /// ```
 ///
+/// If the constant depends on the concentration of `M`, as after `Lindemann`, the
+/// function takes that too, in mol/m^3. It then returns the logarithm of the constant divided by
+/// this concentration, as the rates of a reaction with `M` are always multiplied by it:
+///
+/// ```cpp
+/// template <core::Number Real>
+/// ANSATZ_FUNCTION Real log_rate_constant(const chem::RateConditions<Real>& at,
+///                                        const Real& colliders) const;
+/// ```
+///
 /// It is a logarithm because the constant of the reverse reaction then costs one sum and one
 /// exponential, and cannot overflow on the way, not even in `float`. The constant itself has to fit
 /// into the type of number: in `float`, it has to be below 3e38.
 ///
 /// @tparam Rate Type of the rate constant.
 template <class Rate>
-concept RateModel = detail::HasLogRateConstant<Rate, double> &&
-                    detail::HasLogRateConstant<Rate, core::Simd<double>>;
+concept RateModel = (detail::HasLogRateConstant<Rate, double> &&
+                     detail::HasLogRateConstant<Rate, core::Simd<double>>) ||
+                    detail::NeedsColliders<Rate>;
 
 /// The three numbers of the formula of Arrhenius, with their usual names. `A` has to be set.
 struct ArrheniusData {

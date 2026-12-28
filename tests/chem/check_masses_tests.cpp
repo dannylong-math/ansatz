@@ -2,6 +2,7 @@
 #include <ansatz/chem/arrhenius.hpp>
 #include <ansatz/chem/check_masses.hpp>
 #include <ansatz/chem/equation.hpp>
+#include <ansatz/chem/falloff.hpp>
 #include <ansatz/chem/mechanism.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/eos/equation_of_state.hpp>
@@ -64,6 +65,12 @@ const suite<"check masses"> check_masses_suite = [] {
     expect(contains(message, "2 * [3] + M <=> 2 * [2] + M")) << message;
     expect(contains(message, "0.034015")) << message;
     expect(contains(message, "0.036031")) << message;
+
+    const chem::ArrheniusData k{.A = 1};
+    const chem::Mechanism falloff{
+        chem::reaction<2 * OH (+M) <=> 2 * H2O (+M)>(chem::Lindemann({.low = k, .high = k}))};
+    const std::string other = complaint(falloff, hydrogen::ideal_gas());
+    expect(contains(other, "2 * [3] (+M) <=> 2 * [2] (+M)")) << other;
   };
 };
 }  // namespace

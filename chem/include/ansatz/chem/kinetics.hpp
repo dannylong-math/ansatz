@@ -264,7 +264,8 @@ private:
 
       // Without the concentrations. One exponential for each direction, and none of a single
       // chemical potential, which could overflow.
-      Real log_forward = reaction.rate().log_rate_constant(at);
+      const Real colliders = colliders_of(reaction, rho);
+      Real log_forward = log_rate_constant(reaction.rate(), at, colliders);
       if constexpr (uses_activities) {
         log_forward += detail::weighted_sum<Terms::reactants>(residuals);
       }
@@ -273,12 +274,41 @@ private:
       Real forward = core::exp(log_forward) * detail::product_of_powers<Terms::reactants>(rho);
       Real reverse = core::exp(log_reverse) * detail::product_of_powers<Terms::products>(rho);
       if constexpr (equation.has_third_body) {
-        const Real colliders = reaction.third_body_concentration(rho);
         forward *= colliders;
         reverse *= colliders;
       }
       use(r, Terms{}, forward, reverse);
     });
+  }
+
+  /// The concentration of `M` in a reaction.
+  /// @param reaction The reaction.
+  /// @param rho Molar concentration of each species [mol/m^3].
+  /// @return Its concentration, or 0 if the reaction has no `M` [mol/m^3].
+  template <class ReactionType, class Real>
+  [[clang::always_inline]] ANSATZ_FUNCTION static Real
+  colliders_of(const ReactionType& reaction, const linalg::SmallVector<Real, species_count>& rho) {
+    if constexpr (ReactionType::equation.has_third_body) {
+      return reaction.third_body_concentration(rho);
+    } else {
+      return 0;
+    }
+  }
+
+  /// Gives a rate constant what it depends on.
+  /// @param rate The rate constant.
+  /// @param at Temperature.
+  /// @param colliders Concentration of `M` [mol/m^3].
+  /// @return Its logarithm, in m^3, mol and s [-].
+  template <class Rate, class Real>
+  [[clang::always_inline]] ANSATZ_FUNCTION static Real
+  log_rate_constant(const Rate& rate, const RateConditions<Real>& at,
+                    [[maybe_unused]] const Real& colliders) {
+    if constexpr (detail::NeedsColliders<Rate>) {
+      return rate.log_rate_constant(at, colliders);
+    } else {
+      return rate.log_rate_constant(at);
+    }
   }
 
   ReactionList mechanism_; ///< The reactions.
