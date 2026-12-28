@@ -65,6 +65,31 @@ core::EvaluationError mass_sources(const Kinetics& kinetics, const Gas& gas,
 }
 //! [rates]
 
+//! [pressure]
+#include <ansatz/chem/falloff.hpp>
+#include <ansatz/chem/plog.hpp>
+
+// Reactions whose rate constants depend on the pressure. These numbers are only examples.
+auto pressure_dependent() {
+  return chem::Mechanism{
+      reaction<H + OH (+M) <=> H2O (+M)>(chem::Troe({
+                                             .low = {.A = 2.2e10, .b = -2, .Ea = 0},
+                                             .high = {.A = 1e8, .b = 0, .Ea = 500},
+                                             .a = 0.7,
+                                             .T3 = 100,
+                                             .T1 = 1800,
+                                             .T2 = 5000,
+                                         }),
+                                         {{H2, 2}, {H2O, 6}}),
+      reaction<O + H2 <=> OH + H>(chem::Plog({
+          {.p = 1e4, .A = 1.8e3, .b = 1, .Ea = 30000},
+          {.p = 1e5, .A = 1.8e4, .b = 1, .Ea = 37000},
+          {.p = 1e6, .A = 2.5e5, .b = 0.8, .Ea = 42000},
+      })),
+  };
+}
+//! [pressure]
+
 //! [dense]
 auto dense_kinetics() {
   return chem::Kinetics{burning_hydrogen(), chem::mass_action::activity};
@@ -112,6 +137,33 @@ const suite<"chem guide"> chem_guide_suite = [] {
 
     expect(mass_sources(kinetics, gas, amounts, Real(100), sources) ==
            core::EvaluationError::invalid_state);
+  } | number_types{};
+
+  tag("fn:ansatz::chem::Kinetics::reaction_rates") /
+      "rate constants that depend on the pressure"_test = []<class Real>() {
+    const auto gas = hydrogen::ideal_gas();
+    const auto mechanism = pressure_dependent();
+    chem::check_masses(mechanism, gas);
+    // The rate constant of each reaction in a gas compressed by a factor.
+    const auto constants = [&](double factor) {
+      const Vector amounts(factor * rho);
+      const auto rates =
+          chem::Kinetics{mechanism}.reaction_rates(gas, linalg::SmallVector<Real, 7>(amounts), 1500);
+      const Real by_falloff = rates.forward[0] / Real(amounts[H.index] * amounts[OH.index]);
+      const Real by_table = rates.forward[1] / Real(amounts[O.index] * amounts[H2.index]);
+      return std::array{by_falloff, by_table};
+    };
+    const auto is = [](const Real& got, double want, double relative = 1e-6) {
+      return core::all_of(core::abs(got / Real(want) - 1) < Real(relative));
+    };
+    // At both limits, by the formula of Arrhenius. The factor after Troe is not quite 1 there. The
+    // concentration of M is 45.17 mol/m^3, before the gas is compressed.
+    const auto thin = constants(1e-9);
+    expect(is(thin[0], 2.2e10 / (1500.0 * 1500.0) * 45.17e-9, 0.1));
+    expect(is(thin[1], 1.8e3 * 1500 * std::exp(-30000 / (8.314462618 * 1500))));
+    const auto dense = constants(1e9);
+    expect(is(dense[0], 1e8 * std::exp(-500 / (8.314462618 * 1500)), 0.1));
+    expect(is(dense[1], 2.5e5 * std::pow(1500, 0.8) * std::exp(-42000 / (8.314462618 * 1500))));
   } | number_types{};
 
   tag("fn:ansatz::chem::Kinetics::production_rates") /
