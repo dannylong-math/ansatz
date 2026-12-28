@@ -21,6 +21,14 @@ constexpr auto recombination = H + H + M <=> H2 + M;
 static_assert(recombination.reactants.counts == Counts{0, 0, 0, 2});
 static_assert(recombination.products.counts == Counts{1, 0, 0, 0});
 
+// M in parentheses belongs to the whole side, although C++ reads it as part of the last species.
+constexpr auto falloff = O2 + 2 * H (+M) <=> 2 * H + O2 (+M);
+static_assert(falloff.reactants.counts == Counts{0, 1, 0, 2});
+static_assert(falloff.products.counts == Counts{0, 1, 0, 2});
+static_assert(falloff.has_third_body and falloff.is_falloff);
+static_assert(recombination.has_third_body and not recombination.is_falloff);
+static_assert(not burning.has_third_body and not burning.is_falloff);
+
 // The same species on both sides, and only one species on a side.
 constexpr auto catalyzed = H2O + H2 <=> 2 * H + H2O;
 static_assert(catalyzed.reactants.counts == Counts{1, 0, 1, 0});
@@ -32,12 +40,19 @@ constexpr bool can_react = requires(A a, B b) { a <=> b; };
 static_assert(can_react<decltype(H + H + M), decltype(H2 + M)>);
 static_assert(not can_react<decltype(H + H + M), decltype(H2)>, "M on one side only");
 static_assert(not can_react<decltype(H + H), decltype(H2 + M)>);
+static_assert(can_react<decltype(H + H (+M)), decltype(H2 (+M))>);
+static_assert(not can_react<decltype(H + H (+M)), decltype(H2 + M)>, "two ways to write M");
+static_assert(not can_react<decltype(H + H (+M)), decltype(H2)>);
 
 template <class A, class B>
 constexpr bool can_add = requires(A a, B b) { a + b; };
 static_assert(can_add<decltype(H), decltype(H2)>);
 static_assert(not can_add<decltype(H), chem::Species<0, 5>>, "from two mechanisms");
 static_assert(not can_add<decltype(H + M), decltype(M)>);
+static_assert(can_add<decltype(H), decltype(H (+M))>);
+static_assert(not can_add<decltype(H (+M)), decltype(H)>, "(+M) is not the last");
+static_assert(not can_add<decltype(H (+M)), decltype(H (+M))>);
+static_assert(not can_add<chem::Species<0, 5>, decltype(H (+M))>, "from two mechanisms");
 
 template <class Count>
 constexpr bool can_count = requires(Count count) { count * H2; };
@@ -53,6 +68,7 @@ const suite<"equation"> equation_suite = [] {
   tag("fn:ansatz::chem::operator*") / "rejects less than one molecule"_test = [] {
     expect(throws<ansatz::core::FatalError>([] { static_cast<void>(0 * H); }));
     expect(throws<ansatz::core::FatalError>([] { static_cast<void>(-1 * H); }));
+    expect(throws<ansatz::core::FatalError>([] { static_cast<void>(0 * H (+M)); }));
     expect(nothrow([] { static_cast<void>(1 * H); }));
     expect(throws<ansatz::core::FatalError>([] { static_cast<void>(4294967297L * H); }));
   };

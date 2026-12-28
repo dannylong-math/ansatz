@@ -31,10 +31,20 @@ template <std::size_t N> struct Efficiency {
       : species(Index), value(efficiency) {}
 };
 
+namespace detail {
+
+// Its name tells what to do, as compilers print it. No rate constant is for `(+M)` so far.
+template <Equation equation>
+concept WriteMWithoutParentheses = !equation.is_falloff;
+
+} // namespace detail
+
 /// An equation together with its rate constant. `reaction` creates it.
 /// @tparam equation_ The equation, known at compile time.
 /// @tparam Rate Type of the rate constant, such as `Arrhenius`.
-template <Equation equation_, RateModel Rate> class Reaction {
+template <Equation equation_, RateModel Rate>
+  requires detail::WriteMWithoutParentheses<equation_>
+class Reaction {
 public:
   /// Its equation.
   static constexpr auto equation = equation_;
@@ -95,7 +105,9 @@ private:
 /// @tparam equation The equation, made of names from `species`.
 /// @param rate The rate constant of the reaction from left to right.
 /// @return The reaction, for a `Mechanism`.
-template <Equation equation, RateModel Rate> auto reaction(const Rate& rate) {
+template <Equation equation, RateModel Rate>
+  requires detail::WriteMWithoutParentheses<equation>
+auto reaction(const Rate& rate) {
   return Reaction<equation, Rate>(rate);
 }
 
@@ -112,7 +124,7 @@ template <Equation equation, RateModel Rate> auto reaction(const Rate& rate) {
 /// @return The reaction, for a `Mechanism`.
 /// @throws core::FatalError If an efficiency is negative or not finite.
 template <Equation equation, RateModel Rate>
-  requires(equation.has_third_body)
+  requires(equation.has_third_body) && detail::WriteMWithoutParentheses<equation>
 auto reaction(const Rate& rate,
               std::initializer_list<Efficiency<equation.species_count>> efficiencies) {
   return Reaction<equation, Rate>(rate, efficiencies);

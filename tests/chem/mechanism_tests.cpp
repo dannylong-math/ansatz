@@ -28,6 +28,13 @@ constexpr bool takes_efficiencies =
 static_assert(takes_efficiencies<A2 + M <=> 2 * A + M>);
 static_assert(not takes_efficiencies<A2 <=> 2 * A>);
 
+// (+M) is for rate constants with a limit at low and one at high pressure.
+template <chem::Equation equation>
+constexpr bool can_react = requires(chem::Arrhenius rate) { chem::reaction<equation>(rate); };
+static_assert(can_react<A2 + M <=> 2 * A + M> and can_react<A2 <=> 2 * A>);
+static_assert(not can_react<A2 (+M) <=> 2 * A (+M)>);
+static_assert(not takes_efficiencies<A2 (+M) <=> 2 * A (+M)>);
+
 // Kernels copy reactions, so those without M do not hold efficiencies.
 template <chem::Equation equation>
 constexpr std::size_t size = sizeof(chem::reaction<equation>(chem::Arrhenius({.A = 1})));
