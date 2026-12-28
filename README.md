@@ -24,6 +24,15 @@ To use ansatz in a CMake project, add it with `add_subdirectory` or `FetchConten
 link to `ansatz::ansatz`. That also loads the Enzyme plugin. Configure your project with
 the same two variables set.
 
+## Settings
+
+Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_INDEX_BITS=64`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ANSATZ_GLOBAL_INDEX_BITS` | 64 | Size of an index that is unique across all ranks, 32 or 64 |
+| `ANSATZ_LOCAL_INDEX_BITS` | 32 | Size of an index within a rank or node, 32 or 64. Not larger than the global one |
+
 ## Known working versions
 
 CI tests these on Ubuntu 26.04, and also the newest versions from Homebrew:

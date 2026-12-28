@@ -34,11 +34,15 @@ if(NOT Enzyme_LLVM_VERSION_MAJOR EQUAL ansatz_clang_major)
     "Set Enzyme_DIR or CMAKE_CXX_COMPILER so that they match.")
 endif()
 
+# One directory and target per namespace, see core/CMakeLists.txt.
+add_subdirectory(core)
+
+# Everything together, and the Enzyme plugin.
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
 target_include_directories(ansatz INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(ansatz INTERFACE cxx_std_23)
-target_link_libraries(ansatz INTERFACE ClangEnzymeFlags) # loads the plugin in every consumer
+target_link_libraries(ansatz INTERFACE ansatz::core ClangEnzymeFlags) # loads the plugin in every consumer
 
 # What the checks need to work with Enzyme. The presets asan, coverage and analyze set
 # CPP_CHECKS; it is empty in a normal build.
