@@ -238,6 +238,13 @@ ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(ode/callbacks_tests.cpp LIBRARIES ansatz::ode)
 ansatz_test(ode/time_stepper_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::ode)
 ansatz_test(ode/time_stepper_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)
+ansatz_test(nonlin/point_newton_derivatives_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::nonlin misaligned_malloc)
+ansatz_test(nonlin/point_newton_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::nonlin)
+set_source_files_properties(nonlin/point_newton_derivatives_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+set_source_files_properties(nonlin/point_newton_derivatives_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(nonlin/point_newton_tests.cpp LIBRARIES ansatz::nonlin)
 ansatz_test(resize_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(result_elision_tests.cpp LIBRARIES ansatz::core)
