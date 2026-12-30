@@ -354,6 +354,24 @@ if(ANSATZ_MPI)
   add_run_end_test(second_start "MPI has ended and cannot start again")
 endif()
 
+# The warning about ranks that are not bound to cores, which appears once.
+set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests mpi_placement.cpp)
+if(ANSATZ_MPI AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(mpi_placement mpi_placement.cpp)
+  target_link_libraries(mpi_placement PRIVATE ansatz::core_mpi)
+  foreach(cores IN ITEMS all each)
+    add_test(NAME mpi_placement_${cores}
+      COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+        $<TARGET_FILE:mpi_placement> ${MPIEXEC_POSTFLAGS} ${cores})
+    set_mpi_properties(mpi_placement_${cores} 2)
+  endforeach()
+  set(warning "warning: the ranks are not bound to cores")
+  set_tests_properties(mpi_placement_all PROPERTIES
+    PASS_REGULAR_EXPRESSION "${warning}" FAIL_REGULAR_EXPRESSION "${warning}.*${warning}")
+  set_tests_properties(mpi_placement_each PROPERTIES
+    FAIL_REGULAR_EXPRESSION "${warning}" SKIP_RETURN_CODE 77)
+endif()
+
 # A test file that is not declared would never run, and nobody would notice.
 file(GLOB_RECURSE undeclared CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
      *.cpp *.cc *.cxx *.c++)
