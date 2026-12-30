@@ -264,6 +264,25 @@ const suite<"resize"> resize_suite = [] {
     expect(that % log.allocated.size() == allocations) << "the new room is used";
   };
 
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "the arrays of a block stay apart"_test = [] {
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 4}, {.headroom = 0.5});
+    std::vector block = layout.create_block<double>(3);
+    registry.allocate();
+    for (const LocalIndex owned : {6, 7, 2}) {  // within the room to grow, beyond it, and smaller
+      registry.resize(layout, {.owned = owned}, keep_first);
+      for (std::size_t k = 0; k < 3; ++k) { number(block[k], static_cast<int>(10 * k)); }
+      for (std::size_t k = 0; k < 3; ++k) {
+        const auto values = copy_of(block[k]);
+        expect(that % values.size() == static_cast<std::size_t>(owned)) << fatal;
+        expect(that % values.front() == static_cast<double>(10 * k)) << "owned=" << owned;
+        expect(that % values.back() == static_cast<double>(10 * k) + owned - 1) << "owned=" << owned;
+      }
+    }
+    expect(that % context.backend().log->allocated == Sizes{144, 264}) << "3 times 6 and 11 numbers";
+  };
+
   tag("fn:ansatz::core::MemoryRegistry::resize") / "never needs more memory at once than afterwards"_test = [] {
     const core::Context context{RecordingBackend()};
     Registry registry(context);
