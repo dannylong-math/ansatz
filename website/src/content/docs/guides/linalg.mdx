@@ -99,6 +99,36 @@ the number of vectors. A second call with the result removes most of what is lef
 - The basis can hold `float` while the other vectors hold `double`. That halves its memory. The
   products and sums are still computed in `double`.
 
+## Linear systems
+
+`ansatz::linalg::Gmres` solves `A x = b` for any matrix `A`, also one that is not symmetric. It needs
+only the action of the matrix on a vector. An operator is an object with a function `apply`:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="operator" />
+
+On several ranks, `apply` calls `x.refresh_ghosts()` before it reads ghost values. If something goes
+wrong, it returns `core::recoverable(...)`, and all ranks get the error `evaluation_failed`.
+
+The solver takes its memory from the registry, like any other object with vectors:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="gmres" />
+
+- The tolerance is the largest allowed norm of the residual `b - A x`. A success means that the
+  residual of the returned `x` was computed and is small enough. After a failure, `x` is the best
+  solution so far.
+- A preconditioner is another operator, which solves the system roughly: `solver.solve(a, p, b, x,
+  tolerance)`. It can be an iterative method itself. If it is always the same linear operator, set
+  `.flexible = false` in `ansatz::linalg::GmresSettings` to save memory.
+- If the equations have different units, pass a vector with a scale for each as the last argument,
+  `&scale`. The norm is then that of the scaled residual.
+- `ansatz::linalg::Gmres<Vector, float>` keeps its basis in single precision. Up to a condition number
+  of about 1e5, the solution is still as accurate as the tolerance asks for. Beyond it, the solver can
+  end with the error `breakdown`, although the matrix is regular.
+- The error `stagnation` means that all iterations up to a restart reduced the residual by less than
+  0.1 percent. A larger `.restart` or a better preconditioner can help.
+- On many ranks, `Orthogonalization::delayed` sends one message in each iteration instead of two.
+- `solver.add_monitor(f, core::EverySteps(10))` calls `f` with the statistics in every tenth iteration.
+
 ## Small vectors and matrices
 
 A kernel works with a few numbers at one point. `ansatz::linalg::SmallVector` and
