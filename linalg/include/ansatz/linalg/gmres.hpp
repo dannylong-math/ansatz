@@ -14,8 +14,10 @@
 #include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/monitors.hpp>
 #include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/hessenberg.hpp>
 #include <ansatz/linalg/linear_solver.hpp>
@@ -109,6 +111,25 @@ public:
         numbers_(2 * static_cast<std::size_t>(settings.restart) + 4),
         columns_(static_cast<std::size_t>(settings.restart) *
                  (static_cast<std::size_t>(settings.restart) + 1)) {}
+
+  /// Adds a function that is called with the statistics at the start and after each iteration.
+  ///
+  /// ```cpp
+  /// solver.add_monitor([](const linalg::LinearSolveStatistics& statistics) {
+  ///   std::printf("%d: %g\n", statistics.step, statistics.residual_norm);
+  /// }, core::EverySteps(10));
+  /// ```
+  ///
+  /// @param monitor The function, of which the solver keeps a copy. All ranks call it.
+  /// @param schedule When to call it. Leave it out for every iteration.
+  /// @return This solver, to add more.
+  /// @throws core::FatalError if the function is an empty `std::function` or a null pointer.
+  template <class F, core::Schedule<LinearSolveStatistics> S = core::Always>
+    requires std::invocable<F&, const LinearSolveStatistics&>
+  Gmres& add_monitor(F monitor, S schedule = {}) {
+    monitors_.add(std::move(monitor), std::move(schedule));
+    return *this;
+  }
 
   /// Creates the vectors that the method needs. Programs call `registry.connect(solver)` instead,
   /// which calls this.
@@ -256,6 +277,7 @@ private:
     double norm = first.value();
     statistics_.initial_residual_norm = norm;
     statistics_.residual_norm = norm;
+    monitors_.notify(statistics_);
 
     while (norm > tolerance) {
       // In each cycle, the residual of x is in storage_->w at the start.
@@ -453,6 +475,7 @@ private:
     const bool is_useful = least_squares_.add_column(column(k), rounding);
     ++statistics_.step;
     statistics_.residual_norm = least_squares_.residual_norm();
+    monitors_.notify(statistics_);
     if (!is_useful) return CycleState::breakdown;
     // Without a new vector, the method expects to have the exact solution.
     const bool is_done = column(k)[k + 1] == 0 || statistics_.residual_norm <= tolerance;
@@ -672,6 +695,7 @@ private:
   GmresSettings settings_;                       ///< The options.
   layout_type layout_;                           ///< Size of the vectors.
   LinearSolveStatistics statistics_;             ///< What happened in the last solve.
+  core::Monitors<LinearSolveStatistics> monitors_; ///< Told about each iteration.
   detail::HessenbergLeastSquares least_squares_; ///< Finds the factors of the basis vectors.
   std::vector<double> numbers_;                  ///< For messages, and for factors of the basis.
   std::vector<double> columns_;                  ///< See `column`.
