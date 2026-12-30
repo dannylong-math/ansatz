@@ -4,10 +4,16 @@
 
 #include <ansatz/core/error.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <initializer_list>
+#include <limits>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace ansatz::core {
 
@@ -18,6 +24,10 @@ namespace ansatz::core {
 /// and depend on who owns it, so a schedule may only work with some of them.
 ///
 /// A schedule may keep a state, such as when it was last due. So ask it once per step.
+///
+/// On several ranks, all of them have to get the same answer, as they act on it together. A
+/// schedule that depends on something else than the statistics, such as a clock, has to make sure
+/// of that.
 ///
 /// ```cpp
 /// // Due after a step that needed many iterations.
@@ -42,6 +52,30 @@ concept CountsSteps = requires(const Statistics& statistics) {
   requires std::integral<std::remove_cvref_t<decltype(statistics.step)>>;
   requires !std::same_as<std::remove_cvref_t<decltype(statistics.step)>, bool>;
 };
+
+/// Statistics of a loop that advances in time.
+///
+/// The member `time` is a floating-point number: the time that was reached.
+template <class Statistics>
+concept HasTime = requires(const Statistics& statistics) {
+  requires std::floating_point<std::remove_cvref_t<decltype(statistics.time)>>;
+};
+
+/// A schedule that knows when it wants to be asked next.
+///
+/// `schedule.next_time(statistics)` returns this time as a `double`, or infinity if there is none.
+/// A time stepper shortens its steps so that one of them ends exactly there. It ignores a time that
+/// is not after `statistics.time`.
+///
+/// Call it after `is_due`, with the same statistics.
+///
+/// @tparam S Type of the schedule.
+/// @tparam Statistics Type of the statistics.
+template <class S, class Statistics>
+concept TimedSchedule = Schedule<S, Statistics> && HasTime<Statistics> &&
+                        requires(S& schedule, const Statistics& statistics) {
+                          { schedule.next_time(statistics) } -> std::same_as<double>;
+                        };
 
 /// A schedule that is due every time it is asked, whatever the statistics are.
 struct Always {
@@ -77,6 +111,136 @@ public:
 
 private:
   std::size_t n_; ///< Number of steps from one time to the next.
+};
+
+namespace detail {
+
+// Times that are closer than this are the same, as they differ by rounding only. For example,
+// 3 * 0.1 is not 0.3. The size is that of the largest number that the times were computed from.
+[[nodiscard]] inline double time_rounding(double size) noexcept {
+  return 4 * std::numeric_limits<double>::epsilon() * std::abs(size);
+}
+
+} // namespace detail
+
+/// A schedule that is due at given times.
+///
+/// It is due at the first step that ends at or after one of them. If a step passes several, it is
+/// due once. A time stepper ends its steps exactly at these times.
+///
+/// It is asked first at the start of the loop. The start counts if it is one of the times, and the
+/// times before it never do. If the time goes back, a new run starts.
+///
+/// Times that differ by rounding only are the same: a run that stops at `0.3` has also reached
+/// `3 * 0.1`.
+class AtTimes {
+public:
+  /// Sets the times.
+  ///
+  /// @param times The times, in any order.
+  /// @throws FatalError if one of them is not finite.
+  AtTimes(std::initializer_list<double> times) : AtTimes(std::vector<double>(times)) {}
+
+  /// Sets the times.
+  ///
+  /// @param times The times, in any order.
+  /// @throws FatalError if one of them is not finite.
+  explicit AtTimes(std::vector<double> times) : times_(std::move(times)) {
+    if (!std::ranges::all_of(times_, [](double time) { return std::isfinite(time); })) {
+      fatal("a schedule cannot be due at a time that is not finite");
+    }
+    std::ranges::sort(times_);
+  }
+
+  /// Whether one of the times was reached since the last question.
+  ///
+  /// @param statistics Where to find the time.
+  /// @return `true` if it is due.
+  [[nodiscard]] bool is_due(const HasTime auto& statistics) {
+    const auto time = static_cast<double>(statistics.time);
+    const bool is_start = !(time > last_time_);
+    const double rounding =
+        detail::time_rounding(is_start ? time : std::max(std::abs(last_time_), std::abs(time)));
+    const auto index = [this](auto place) {
+      return static_cast<std::size_t>(place - times_.begin());
+    };
+    if (is_start) next_ = index(std::ranges::lower_bound(times_, time - rounding));
+    const std::size_t first = next_;
+    next_ = std::max(first, index(std::ranges::upper_bound(times_, time + rounding)));
+    last_time_ = time;
+    return next_ != first;
+  }
+
+  /// The first of the times that was not reached yet.
+  ///
+  /// @return The time, or infinity after the last one.
+  [[nodiscard]] double next_time(const HasTime auto& /*statistics*/) const noexcept {
+    return next_ < times_.size() ? times_[next_] : infinity;
+  }
+
+private:
+  static constexpr double infinity = std::numeric_limits<double>::infinity(); ///< Never.
+
+  std::vector<double> times_;   ///< In increasing order.
+  std::size_t next_ = 0;        ///< The first one that was not reached.
+  double last_time_ = infinity; ///< When it was asked last. Infinity before the first question.
+};
+
+/// A schedule that is due at regular times: `origin + k * interval` for all integers `k`.
+///
+/// Otherwise, it works as `AtTimes` does. The times are not sums of many intervals, which would add
+/// up their rounding errors.
+class EveryInterval {
+public:
+  /// Sets the times.
+  ///
+  /// @param interval From one time to the next.
+  /// @param origin One of the times. It may lie before or after the start of the loop.
+  /// @throws FatalError if the interval is not positive, or if one of them is not finite.
+  explicit EveryInterval(double interval, double origin = 0)
+      : interval_(interval), origin_(origin) {
+    if (!std::isfinite(interval) || interval <= 0 || !std::isfinite(origin)) {
+      fatal("the interval of a schedule has to be positive and finite, and its origin finite");
+    }
+  }
+
+  /// Whether one of the times was reached since the last question.
+  ///
+  /// @param statistics Where to find the time.
+  /// @return `true` if it is due.
+  [[nodiscard]] bool is_due(const HasTime auto& statistics) {
+    const auto time = static_cast<double>(statistics.time);
+    const bool is_start = !(time > last_time_);
+    const double rounding = detail::time_rounding(
+        std::max({std::abs(origin_), std::abs(time), is_start ? 0 : std::abs(last_time_)}));
+    // The division is rounded too, by less than what is added to the time.
+    const double reached = std::floor((time + rounding - origin_) / interval_);
+    const bool due = is_start ? time_of(reached) >= time - rounding : reached > reached_;
+    reached_ = reached;
+    last_time_ = time;
+    return due;
+  }
+
+  /// The first of the times that was not reached yet.
+  ///
+  /// @return The time.
+  [[nodiscard]] double next_time(const HasTime auto& /*statistics*/) const noexcept {
+    return time_of(reached_ + 1);
+  }
+
+private:
+  /// One of the times.
+  ///
+  /// @param k Its number, an integer.
+  /// @return The time.
+  [[nodiscard]] double time_of(double k) const noexcept { return origin_ + k * interval_; }
+
+  double interval_;     ///< From one time to the next.
+  double origin_;       ///< The time with number 0.
+  /// Number of the last time that was reached. An integer, but a `double` has a larger range.
+  double reached_ = -1;
+  /// When it was asked last. Infinity before the first question.
+  double last_time_ = std::numeric_limits<double>::infinity();
 };
 
 } // namespace ansatz::core
