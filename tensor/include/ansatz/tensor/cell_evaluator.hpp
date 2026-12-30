@@ -70,6 +70,15 @@ consteval std::array<T, Points> products(const linalg::SmallVector<double, N>& w
   return result;
 }
 
+// What can be added over all points. A `core::LinearCombination` cannot, as it refers to vectors
+// that are gone after the call for a point. Nor can `bool`, whose sum is at most 1, or an integer
+// that is so small that the sum overflows.
+template <class T>
+concept Summable = std::is_trivially_copyable_v<T> &&
+                   !(std::integral<T> && sizeof(T) < sizeof(int)) && requires(T& total, const T& other) {
+                     { total += other } -> std::same_as<T&>;
+                   };
+
 } // namespace detail
 
 /// Turns the values of a field at the nodes of a cell into values, gradients and the divergence at
@@ -180,7 +189,8 @@ public:
   /// Calls a function for each point.
   ///
   /// @param function Called as `function(q)` with the number of the point. It may only change
-  ///   results of its own point, so that a GPU can work on all points at once.
+  ///   results of its own point, so that a GPU can work on all points at once. Use `sum` to add
+  ///   something over all points.
   template <std::invocable<std::size_t> Function>
   ANSATZ_FUNCTION void for_each_point(const Function& function) const {
     for (std::size_t q = 0; q < point_count; ++q) function(q);
@@ -200,6 +210,33 @@ public:
   ANSATZ_FUNCTION void for_each_point(Fields<Read, Write>& fields,
                                       const Function& function) const {
     for (std::size_t q = 0; q < point_count; ++q) fields.store(q, function(fields.read(q)));
+  }
+
+  /// Adds what a function returns for each point.
+  ///
+  /// ```cpp
+  /// // The integral of u^2 over the cell.
+  /// const Real integral = evaluator.sum([&](std::size_t q) {
+  ///   const Real u = fields.value(q)[0];
+  ///   return evaluator.weight(q) * u * u;
+  /// });
+  /// ```
+  ///
+  /// This is the only way for a kernel to combine results of several points, as a GPU has to do it
+  /// in another way than a loop. With `Simd`, each lane has a sum of its own.
+  ///
+  /// @param function Called as `function(q)` with the number of the point. It returns a number, or
+  ///   something else with `+=`, such as a `linalg::SmallVector` for several sums at once. To count
+  ///   points, return 0 or 1 as an `int`, as `bool` and integers smaller than `int` do not compile.
+  /// @return The sum, without any weights but those that the function includes. Its last digits
+  ///   depend on the order of the points, which can differ between backends.
+  // TODO: a maximum over the points, for limits of the time step.
+  template <std::invocable<std::size_t> Function>
+    requires detail::Summable<std::invoke_result_t<const Function&, std::size_t>>
+  [[nodiscard]] ANSATZ_FUNCTION auto sum(const Function& function) const {
+    auto total = function(std::size_t{0});
+    for (std::size_t q = 1; q < point_count; ++q) total += function(q);
+    return total;
   }
 
   /// The weight of a point in an integral over the cell.
