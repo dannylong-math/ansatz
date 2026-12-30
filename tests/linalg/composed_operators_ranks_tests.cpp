@@ -1,0 +1,73 @@
+#include <boost/ut.hpp>
+#include <ansatz/core/error.hpp>
+#include <ansatz/linalg/composed_operators.hpp>
+
+#include "ring.hpp"
+#include "ring_operators.hpp"
+
+#include <cstddef>
+#include <vector>
+
+namespace {
+using namespace boost::ut;
+namespace core = ansatz::core;
+namespace linalg = ansatz::linalg;
+
+// What entry i holds. The second component is 100 more.
+std::vector<double> all_entries() {
+  std::vector<double> x(Ring::entries);
+  for (std::size_t i = 0; i < x.size(); ++i) { x[i] = static_cast<double>(i * i); }
+  return x;
+}
+
+const suite<"composed operators on several ranks"> composed_operators_ranks_suite = [] {
+  tag("fn:ansatz::linalg::SumOperator::apply") / tag("fn:ansatz::linalg::ComposedOperator::apply") /
+      "each part gets the ghost values that it needs"_test = [](bool some_ranks_empty) {
+    Ring ring(some_ranks_empty);
+    RingTransport a(ring);
+    // 2 A A + A
+    linalg::SumOperator nested(
+        linalg::ScaledOperator(2, linalg::ComposedOperator(a, a, ring.layout())), a, ring.layout());
+    ring.connect(nested);
+    auto x = ring.create_vector<double>();
+    auto y = ring.create_vector<double>();
+    const std::vector<int> own = ring.owned(ring.rank());
+    const std::vector<double> all = all_entries();
+    for (std::size_t i = 0; i < own.size(); ++i) {
+      const double value = all[static_cast<std::size_t>(own[i])];
+      x.values()[2 * i] = value;
+      x.values()[2 * i + 1] = value + 100;
+    }
+    expect(bool(nested.apply(x, y)));
+
+    const std::vector<double> once = ring_transport(all);
+    const std::vector<double> twice = ring_transport(once);
+    for (std::size_t i = 0; i < own.size(); ++i) {
+      const auto entry = static_cast<std::size_t>(own[i]);
+      const double expected = 2 * twice[entry] + once[entry];
+      expect(that % y.values()[2 * i] == expected) << "entry=" << entry;
+      expect(that % y.values()[2 * i + 1] == expected + 300) << "each A multiplies a constant by 1";
+    }
+  } | std::vector{false, true};
+
+  tag("fn:ansatz::linalg::SumOperator::apply") / tag("fn:ansatz::linalg::ComposedOperator::apply") /
+      "a rank goes on after a failure, and only it reports one"_test = [](int failing) {
+    Ring ring(false);
+    RingTransport a(ring, failing);
+    linalg::SumOperator nested(
+        linalg::ComposedOperator(a, a, ring.layout()),
+        linalg::ScaledOperator(2, linalg::ComposedOperator(a, a, ring.layout())), ring.layout());
+    ring.connect(nested);
+    const auto x = ring.create_vector<double>();
+    auto y = ring.create_vector<double>();
+    const auto result = nested.apply(x, y);
+    const bool is_last_rank = ring.rank() + 1 == ring.size();
+    expect(that % bool(result) == not is_last_rank);
+    if (is_last_rank and not result) {
+      expect(result.error().error_code == core::EvaluationError::invalid_state);
+    }
+    expect(that % a.applications == 4) << "the other ranks wait for the messages of each";
+    expect(bool(nested.apply(x, y))) << "the ranks are still in step";
+  } | std::vector{1, 2, 3, 4};
+};
+}  // namespace
