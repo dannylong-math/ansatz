@@ -89,6 +89,7 @@ struct Conduction {
 //! [operator]
 
 #include <ansatz/linalg/conjugate_gradient.hpp>
+#include <ansatz/linalg/idr.hpp>
 
 //! [composed]
 #include <ansatz/linalg/composed_operators.hpp>
@@ -217,6 +218,26 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
       core::fatal(result.error().message);
     }
     //! [conjugate-gradient]
+    expect(that % solver.last_statistics().residual_norm <= 1e-7);
+    expect(that % x.values()[50] > 0.9);
+  };
+
+  tag("fn:ansatz::linalg::Idr") / "a system is solved with few vectors"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 100}));
+    auto b = layout.create_vector<double>(core::Lifetime::persistent);
+    auto x = layout.create_vector<double>(core::Lifetime::persistent);
+    //! [idr]
+    linalg::Idr solver({.s = 4, .max_iterations = 200}, layout);
+    registry.connect(solver);
+    registry.allocate();
+    std::ranges::fill(b.values(), 1.0);
+
+    if (auto result = solver.solve(Conduction{.c = 10}, b, x, 1e-8 * b.norm()); !result) {
+      core::fatal(result.error().message);
+    }
+    //! [idr]
     expect(that % solver.last_statistics().residual_norm <= 1e-7);
     expect(that % x.values()[50] > 0.9);
   };
