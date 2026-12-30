@@ -201,6 +201,7 @@ ansatz_test(linalg/basis_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/ghost_neighbors_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghost_exchange_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghosts_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/gmres_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::linalg misaligned_malloc)
 set_source_files_properties(linalg/small_derivatives_native_tests.cpp

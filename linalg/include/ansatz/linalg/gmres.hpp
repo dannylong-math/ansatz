@@ -1,0 +1,412 @@
+/// @file
+/// GMRES, for linear systems of which only the action on a vector is known.
+///
+/// ```cpp
+/// linalg::Gmres solver({.restart = 20}, layout);
+/// registry.connect(solver); // the solver creates its vectors
+/// registry.allocate();
+///
+/// auto result = solver.solve(a, b, x, 1e-8 * b.norm()); // a x = b
+/// ```
+#pragma once
+
+#include <ansatz/core/agree_on_failure.hpp>
+#include <ansatz/core/error.hpp>
+#include <ansatz/core/memory.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
+#include <ansatz/core/result.hpp>
+#include <ansatz/linalg/basis.hpp>
+#include <ansatz/linalg/hessenberg.hpp>
+#include <ansatz/linalg/linear_solver.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <concepts>
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <span>
+#include <sstream>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace ansatz::linalg {
+
+/// The options of `Gmres`.
+struct GmresSettings {
+  /// Most iterations before the method starts again from what it has reached. The memory grows with
+  /// it, as one vector is stored for each, and so does the work for one iteration.
+  int restart = 30;
+  int max_iterations = 1000; ///< Most iterations in one solve, over all restarts.
+};
+
+/// Solves \f$A x = b\f$ with the generalized minimal residual method (GMRES).
+///
+/// The matrix can be any, also one that is not symmetric. Only its action on a vector is needed. In
+/// each iteration, the method finds the solution with the smallest residual \f$\|b - A x\|\f$ among
+/// all combinations of the vectors that it has so far.
+///
+/// Apart from those of the operator, each iteration sends two messages, whatever the number of
+/// vectors.
+///
+/// Norms are sums of squares. One below about 1e-162 counts as 0, and one above 1e154 as infinite.
+///
+/// Create it, then connect it to the registry. It can solve any number of systems over its layout.
+///
+/// @tparam V Type of the vectors. Found from the layout, with values of type `double`.
+/// @tparam T Type of the numbers in the basis. With `float` for vectors of `double`, the basis
+///   takes half of the memory. Up to a condition number of about 1e5, the solution is as accurate,
+///   but may need more iterations. Beyond it, a solve can end with `LinearSolveError::breakdown`.
+template <class V, core::RealNumber T = typename V::value_type>
+  requires KrylovVector<V, T>
+class Gmres {
+public:
+  using vector_type = V;                       ///< Type of the vectors.
+  using layout_type = typename V::layout_type; ///< Type of the layout.
+
+  /// Checks the settings.
+  ///
+  /// @param settings The options.
+  /// @param layout Size of the vectors.
+  /// @throws core::FatalError if a number of iterations is not positive.
+  Gmres(const GmresSettings& settings, const layout_type& layout)
+      : settings_(checked(settings)), layout_(layout), least_squares_(settings.restart),
+        numbers_(static_cast<std::size_t>(settings.restart) + 1),
+        columns_(static_cast<std::size_t>(settings.restart) *
+                 (static_cast<std::size_t>(settings.restart) + 1)) {}
+
+  /// Creates the vectors that the method needs. Programs call `registry.connect(solver)` instead,
+  /// which calls this.
+  ///
+  /// @param registry The registry of the layout.
+  template <class Registry> void create_storage([[maybe_unused]] Registry& registry) {
+    const auto create = [this] {
+      return layout_.template create_vector<typename V::value_type>(core::Lifetime::scratch);
+    };
+    storage_ = std::make_unique<Storage>(
+        Storage{.basis = layout_.template create_basis<T>(settings_.restart + 1),
+                .w = create(),
+                .input = create(),
+                .correction = create()});
+  }
+
+  /// Solves \f$A x = b\f$. All ranks call it together.
+  ///
+  /// @param a The operator \f$A\f$.
+  /// @param b The right-hand side.
+  /// @param[in,out] x The initial guess, which becomes the solution. After a failure, it is the
+  ///   best one that was found, with the residual in `last_statistics()`. It is never worse than
+  ///   the guess.
+  /// @param tolerance Largest norm of the residual \f$b - A x\f$ that counts as solved. It is
+  ///   absolute, so multiply by the norm of `b` for a relative one. The same on all ranks.
+  /// @return A success if the residual of `x` is within the tolerance. It is computed from `x`, not
+  ///   only estimated. All ranks return the same error code.
+  /// @throws core::FatalError if the tolerance is negative or NaN, or if the solver was not
+  ///   connected to the registry.
+  /// @pre `b` and `x` are different vectors with the layout of the solver, and
+  ///   `ansatz::core::MemoryRegistry::allocate` was called.
+  template <LinearOperator<V> A>
+  core::Result<void, LinearSolveError> solve(A&& a, const V& b, V& x, double tolerance) {
+    return run(Problem<A>{a, b}, x, tolerance);
+  }
+
+  /// What happened in the last solve, also if it failed.
+  ///
+  /// @return The statistics, valid as long as this object.
+  [[nodiscard]] const LinearSolveStatistics& last_statistics() const noexcept {
+    return statistics_;
+  }
+
+private:
+  using Evaluation = core::Result<void, core::EvaluationError>; ///< What operators return.
+  /// Type of the basis.
+  using Basis = decltype(std::declval<const layout_type&>().template create_basis<T>(1));
+
+  /// What to solve.
+  template <class A> struct Problem {
+    std::remove_reference_t<A>& a; ///< The operator.
+    const V& b;                    ///< The right-hand side.
+  };
+
+  /// Vectors to work with.
+  struct Storage {
+    Basis basis;  ///< Orthogonal vectors of length 1.
+    V w;          ///< The residual at the start of a cycle, then the next vector for the basis.
+    V input;      ///< A vector of the basis in the precision of the others.
+    V correction; ///< After a cycle, the new solution.
+  };
+
+  /// Part of a number that can be a rounding error. The factor leaves room for sums of many.
+  static constexpr double rounding =
+      100 * std::max<double>(std::numeric_limits<T>::epsilon(),
+                             std::numeric_limits<typename V::value_type>::epsilon());
+
+  /// Checks the settings before anything is created with them.
+  ///
+  /// @param settings The options.
+  /// @return The same options.
+  static GmresSettings checked(const GmresSettings& settings) {
+    if (settings.restart < 1 || settings.max_iterations < 1) {
+      core::fatal("GMRES needs at least one iteration, also before a restart");
+    }
+    return settings;
+  }
+
+  /// Solves the system.
+  ///
+  /// @param problem The operator and the right-hand side.
+  /// @param x The initial guess, and the solution.
+  /// @param tolerance Largest norm of the residual.
+  /// @return Whether it was reached.
+  template <class A>
+  core::Result<void, LinearSolveError> run(const Problem<A>& problem, V& x, double tolerance) {
+    if (!storage_) core::fatal("GMRES has no memory: connect it to the registry before solve");
+    if (!(tolerance >= 0)) core::fatal("the tolerance of GMRES has to be 0 or positive");
+    statistics_ = {};
+    auto first = residual(problem, x);
+    if (!first) return std::move(first).error();
+    double norm = first.value();
+    statistics_.initial_residual_norm = norm;
+    statistics_.residual_norm = norm;
+
+    while (norm > tolerance) {
+      // In each cycle, the residual of x is in storage_->w at the start.
+      const auto cycle = run_cycle(problem, norm, tolerance);
+      statistics_.residual_norm = norm; // that of x, which has not changed yet
+      if (!cycle) return core::Failure(cycle.error());
+      V& next = storage_->correction;
+      compute_correction();
+      next += x;
+      const auto next_norm = residual(problem, next);
+      if (!next_norm) return core::Failure(next_norm.error());
+
+      if (next_norm.value() >= norm) {
+        return failure(LinearSolveError::stagnation, "makes no progress", tolerance);
+      }
+      x = next;
+      norm = next_norm.value();
+      statistics_.residual_norm = norm;
+      if (norm <= tolerance) break;
+      if (statistics_.step == settings_.max_iterations) {
+        return failure(LinearSolveError::max_iterations, "used all iterations", tolerance);
+      }
+      ++statistics_.restarts;
+    }
+    return core::ok();
+  }
+
+  /// Iterates until the tolerance is reached or the basis is full.
+  ///
+  /// @param problem The operator and the right-hand side.
+  /// @param norm Norm of the residual, which is in `storage_->w`.
+  /// @param tolerance Largest norm of the residual.
+  /// @return Whether the operator succeeded.
+  template <class A>
+  core::Result<void, LinearSolveError> run_cycle(const Problem<A>& problem, double norm,
+                                                 double tolerance) {
+    V& w = storage_->w;
+    Basis& basis = storage_->basis;
+    basis.set(0, 1 / norm, w);
+    least_squares_.start(norm);
+    const int remaining = settings_.max_iterations - statistics_.step;
+    const auto columns = static_cast<std::size_t>(std::min(settings_.restart, remaining));
+    for (std::size_t k = 0; k < columns; ++k) {
+      Evaluation evaluated = apply(problem, std::as_const(basis)[static_cast<int>(k)], w);
+      const auto length = orthogonalize(k + 1, std::move(evaluated));
+      if (!length) return core::Failure(length.error());
+      if (finish_step(k, tolerance)) break;
+      basis.set(static_cast<int>(k) + 1, 1 / length.value(), w);
+    }
+    return core::ok();
+  }
+
+  /// Uses a column that is complete.
+  ///
+  /// @param k The number of the column.
+  /// @param tolerance Largest norm of the residual.
+  /// @return Whether the method expects to be done, or needs a restart.
+  bool finish_step(std::size_t k, double tolerance) {
+    const bool is_useful = least_squares_.add_column(column(k), rounding);
+    ++statistics_.step;
+    statistics_.residual_norm = least_squares_.residual_norm();
+    // Without a new vector, the method expects to have the exact solution.
+    return !is_useful || column(k)[k + 1] == 0 || statistics_.residual_norm <= tolerance;
+  }
+
+  /// What the operator made of a vector of the basis, as a combination of these vectors.
+  ///
+  /// @param k The number of the vector.
+  /// @return The factors of the first `k + 2` vectors.
+  std::span<double> column(std::size_t k) {
+    const std::size_t rows = static_cast<std::size_t>(settings_.restart) + 1;
+    return std::span(columns_).subspan(k * rows, k + 2);
+  }
+
+  /// Computes \f$A v\f$.
+  ///
+  /// @param problem The operator and the right-hand side.
+  /// @param v The vector, which may have the precision of the basis.
+  /// @param[out] w The result.
+  /// @return Whether the operator succeeded on this rank.
+  template <class A> Evaluation apply(const Problem<A>& problem, const auto& v, V& w) {
+    ++statistics_.operator_applications;
+    return problem.a.apply(*in_precision_of_vectors(&v), w);
+  }
+
+  /// Converts a vector of the basis, if it has another precision than the others.
+  ///
+  /// @param v The vector.
+  /// @return The same vector, or a copy in `storage_->input`.
+  const V* in_precision_of_vectors(const auto* v) {
+    if constexpr (std::same_as<decltype(v), const V*>) {
+      return v;
+    } else {
+      storage_->input.copy(*v);
+      return &storage_->input;
+    }
+  }
+
+  /// Subtracts from `storage_->w` what it has in common with the first vectors of the basis.
+  ///
+  /// It does so twice, as rounding errors of the first time would add up over the iterations. This
+  /// is the classical Gram-Schmidt method, with one message each time.
+  ///
+  /// @param count How many vectors there are.
+  /// @param evaluated Whether this rank could compute `storage_->w`.
+  /// @return The norm of what is left, or 0 if that is only a rounding error. It is also the last
+  ///   number of the column, after the products with each vector.
+  core::Result<double, LinearSolveError> orthogonalize(std::size_t count, Evaluation evaluated) {
+    V& w = storage_->w;
+    const Basis& basis = storage_->basis;
+    const std::span products = std::span(numbers_).first(count);
+    const std::span column = this->column(count - 1);
+
+    basis.local_multi_dot(w, products);
+    if (sum_over_ranks(count, evaluated ? 0 : 1) > 0) return failed(std::move(evaluated));
+    double squares = 0; // of the length of w before
+    for (std::size_t j = 0; j < count; ++j) {
+      column[j] = products[j];
+      squares += products[j] * products[j];
+      products[j] = -products[j];
+    }
+    w.add_scaled_basis(products, basis);
+
+    basis.local_multi_dot(w, products);
+    double rest = sum_over_ranks(count, w.local_norm().numbers[0]);
+    squares += rest;
+    if (!std::isfinite(squares)) return not_finite();
+    for (std::size_t j = 0; j < count; ++j) {
+      column[j] += products[j];
+      rest -= products[j] * products[j]; // by Pythagoras, as w is about to lose this part
+      products[j] = -products[j];
+    }
+    w.add_scaled_basis(products, basis);
+
+    const double length = std::sqrt(std::max(rest, 0.0));
+    column[count] = length <= rounding * std::sqrt(squares) ? 0 : length;
+    return double{column[count]};
+  }
+
+  /// Computes what the last cycle adds to the solution, in `storage_->correction`.
+  void compute_correction() {
+    const std::span factors = std::span(numbers_).first(least_squares_.size());
+    least_squares_.solve(factors);
+    storage_->correction.zero();
+    storage_->correction.add_scaled_basis(factors, std::as_const(storage_->basis));
+  }
+
+  /// Computes the residual \f$b - A x\f$, in `storage_->w`.
+  ///
+  /// @param problem The operator and the right-hand side.
+  /// @param x The solution.
+  /// @return The norm of the residual.
+  template <class A>
+  core::Result<double, LinearSolveError> residual(const Problem<A>& problem, const V& x) {
+    ++statistics_.operator_applications;
+    V& w = storage_->w;
+    Evaluation evaluated = problem.a.apply(x, w);
+    w = problem.b - w;
+    return norm_of_residual(std::move(evaluated));
+  }
+
+  /// Computes the norm of `storage_->w`.
+  ///
+  /// @param evaluated Whether this rank could compute it.
+  /// @return The norm, which is finite, or a failure.
+  core::Result<double, LinearSolveError> norm_of_residual(Evaluation evaluated) {
+    numbers_[0] = storage_->w.local_norm().numbers[0];
+    const double failures = sum_over_ranks(1, evaluated ? 0 : 1);
+    if (failures > 0) return failed(std::move(evaluated));
+    if (!std::isfinite(numbers_[0])) return not_finite();
+    return std::sqrt(numbers_[0]);
+  }
+
+  /// Adds numbers of all ranks, with one message.
+  ///
+  /// @param count How many of `numbers_` to add.
+  /// @param last One more number, such as the number of failures.
+  /// @return The sum of the last number.
+  double sum_over_ranks(std::size_t count, double last) {
+    numbers_[count] = last;
+    const auto& communication = layout_.context().communication();
+    core::detail::check_in_step(communication, core::detail::Step::sum);
+    communication.sum(std::span(numbers_).first(count + 1));
+    return numbers_[count];
+  }
+
+  /// Tells all ranks why an operator failed on one of them.
+  ///
+  /// @param evaluated What happened on this rank.
+  /// @return The failure for all ranks.
+  core::Failure<LinearSolveError> failed(Evaluation evaluated) const {
+    auto agreed = core::agree_on_failure(layout_.context(), std::move(evaluated));
+    return std::move(agreed)
+        .transform_error([](core::EvaluationError /*error*/) {
+          return LinearSolveError::evaluation_failed;
+        })
+        .error();
+  }
+
+  /// Says that the numbers became useless.
+  ///
+  /// @return The failure.
+  static core::Failure<LinearSolveError> not_finite() {
+    return core::recoverable(LinearSolveError::breakdown,
+                             "a vector in GMRES has a norm that is not finite");
+  }
+
+  /// Describes why the tolerance was not reached.
+  ///
+  /// @param error The error code.
+  /// @param reason What happened, as the end of a sentence about the method.
+  /// @param tolerance The tolerance.
+  /// @return The failure.
+  [[nodiscard]] core::Failure<LinearSolveError> failure(LinearSolveError error,
+                                                        std::string_view reason,
+                                                        double tolerance) const {
+    std::ostringstream message;
+    message << "GMRES " << reason << ": after " << statistics_.step
+            << " iterations, the norm of the residual is " << statistics_.residual_norm
+            << ", and the tolerance " << tolerance;
+    return core::recoverable(error, message.str());
+  }
+
+  GmresSettings settings_;                       ///< The options.
+  layout_type layout_;                           ///< Size of the vectors.
+  LinearSolveStatistics statistics_;             ///< What happened in the last solve.
+  detail::HessenbergLeastSquares least_squares_; ///< Finds the factors of the basis vectors.
+  std::vector<double> numbers_;                  ///< For messages, and for factors of the basis.
+  std::vector<double> columns_;                  ///< See `column`.
+  std::unique_ptr<Storage> storage_; ///< The vectors. Null until it is connected.
+};
+
+/// Finds the type of the vectors from the layout. Their numbers are of type `double`.
+template <class L>
+Gmres(const GmresSettings&, const L&)
+    -> Gmres<std::remove_cvref_t<
+        decltype(std::declval<const L&>().template create_vector<double>(
+            core::Lifetime::scratch))>>;
+
+} // namespace ansatz::linalg
