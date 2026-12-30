@@ -280,6 +280,7 @@ ansatz_test(chem/rate_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 set_source_files_properties(chem/rate_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(chem/rate_jacobian_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/rate_jacobian_tests.cpp DERIVATIVES FLAGS -O1 LIBRARIES ansatz::chem)
+add_subdirectory(chem/mechanism_tool)
 ansatz_test(communication_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(conformance_tests.cpp
             LIBRARIES ansatz::chem ansatz::eos ansatz::linalg ansatz::mesh ansatz::phys)
