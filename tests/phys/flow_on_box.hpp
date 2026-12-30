@@ -1,18 +1,27 @@
 // A flow on a periodic box, with fields given as functions of the position.
 #pragma once
 
+#include <boost/ut.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/cartesian.hpp>
 #include <ansatz/mesh/function_space.hpp>
+#include <ansatz/ode/callbacks.hpp>
+#include <ansatz/ode/time_stepper.hpp>
 #include <ansatz/phys/cell_residual.hpp>
 #include <ansatz/sbp/polynomial_operator.hpp>
 #include <ansatz/sbp/quadrature.hpp>
+#include <ansatz/tensor/basis.hpp>
+#include <ansatz/tensor/cell_evaluator.hpp>
+#include <ansatz/tensor/point_fields.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <functional>
+#include <vector>
 
 namespace flow_on_box {
 
@@ -61,24 +70,68 @@ public:
   // Calls residual(t, u, u_dot).
   auto compute(double t) { return residual_(t, u_, u_dot_); }
 
+  // Advances the state with SSPRK3 in steps of the same size.
+  void run(double end_time, int steps) {
+    ansatz::ode::TimeStepper stepper({.end_time = end_time, .time_step = end_time / steps},
+                                     layout_);
+    stepper.template add_explicit_residual<ansatz::ode::Overwrite>(std::ref(residual_));
+    registry_.connect(stepper);
+    const auto result = stepper.solve(u_);
+    boost::ut::expect(static_cast<bool>(result)) << "the simulation failed";
+    boost::ut::expect(stepper.statistics().step == static_cast<std::size_t>(steps));
+  }
+
+  // The square root of the integral of the squared error, with two points more than nodes in each
+  // direction.
+  [[nodiscard]] State<D> error(const auto& exact) const {
+    using Rule = ansatz::tensor::LagrangeBasis<sbp::Lobatto, Order + 1, sbp::Gauss, Order + 3>;
+    const ansatz::tensor::CellEvaluator<Rule, D, D + 2, double> evaluator(cells_->cell_size());
+    State<D> sum{};
+    for (core::LocalIndex cell = 0; cell < cells_->owned_cells().end; ++cell) {
+      typename decltype(evaluator)::CellValues u{};
+      for (std::size_t i = 0; i < u.size(); ++i) {
+        const auto place = space_.index_map()(cell, static_cast<int>(i));
+        u[i] = u_.values()[static_cast<std::size_t>(place)];
+      }
+      const auto at_points = evaluator.evaluate(ansatz::tensor::eval::value, u);
+      for (std::size_t q = 0; q < evaluator.point_count; ++q) {
+        const State<D> want = exact(position<sbp::Gauss, Order + 3>(cell, q));
+        for (std::size_t c = 0; c < components; ++c) {
+          const double difference = at_points.value(q)[c] - want[c];
+          sum[c] += evaluator.weight(q) * difference * difference;
+        }
+      }
+    }
+    for (double& component : sum) { component = std::sqrt(component); }
+    return sum;
+  }
+
+  // The integral of each component, with the rule of the nodes.
+  [[nodiscard]] State<D> totals() const {
+    const ansatz::tensor::CellEvaluator<Line, D, D + 2, double> evaluator(cells_->cell_size());
+    State<D> sum{};
+    for (core::LocalIndex cell = 0; cell < cells_->owned_cells().end; ++cell) {
+      for (int i = 0; i < cell_nodes; ++i) {
+        const auto first = static_cast<std::size_t>(space_.index_map()(cell, i));
+        for (std::size_t c = 0; c < components; ++c) {
+          sum[c] += evaluator.weight(static_cast<std::size_t>(i)) * u_.values()[first + c];
+        }
+      }
+    }
+    return sum;
+  }
+
   // Calls function(node, position), more than once for nodes that several cells share.
   void for_each_node(const auto& function) const {
     for (core::LocalIndex cell = 0; cell < cells_->owned_cells().end; ++cell) {
       for (int i = 0; i < cell_nodes; ++i) {
-        Point<D> x = cells_->lower_corner(cell);
-        auto rest = static_cast<std::size_t>(i);
-        for (std::size_t d = 0; d < x.size(); ++d) {
-          x[d] += Line::nodes()[rest % (Order + 1)] * cells_->cell_size()[d];
-          rest /= Order + 1;
-        }
-        function(static_cast<std::size_t>(space_.index_map()(cell, i)) / components, x);
+        function(static_cast<std::size_t>(space_.index_map()(cell, i)) / components,
+                 position<sbp::Lobatto, Order + 1>(cell, static_cast<std::size_t>(i)));
       }
     }
   }
 
-  [[nodiscard]] double value(std::size_t node, std::size_t c) const {
-    return u_.values()[node * components + c];
-  }
+  [[nodiscard]] std::vector<T> values() const { return {u_.values().begin(), u_.values().end()}; }
   [[nodiscard]] double derivative(std::size_t node, std::size_t c) const {
     return u_dot_.values()[node * components + c];
   }
@@ -87,6 +140,18 @@ private:
   using Space = mesh::FunctionSpace<D, mesh::ContinuousNodes<Order>, D + 2>;
   using Line = sbp::PolynomialOperator<sbp::Lobatto, Order + 1>;
   static constexpr int cell_nodes = Space::IndexMap::size / (D + 2);
+
+  // Where a point of a cell is, for points at the products of those of a rule.
+  template <class Rule, std::size_t N>
+  [[nodiscard]] Point<D> position(core::LocalIndex cell, std::size_t point) const {
+    constexpr auto on_line = Rule::template quadrature<N>().nodes;
+    Point<D> x = cells_->lower_corner(cell);
+    for (std::size_t d = 0; d < x.size(); ++d) {
+      x[d] += on_line[point % N] * cells_->cell_size()[d];
+      point /= N;
+    }
+    return x;
+  }
 
   const mesh::CartesianMesh<D>* cells_;
   Space space_;
