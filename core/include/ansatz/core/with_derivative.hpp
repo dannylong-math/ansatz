@@ -128,8 +128,9 @@ template <class T> ANSATZ_NOT_DIFFERENTIATED [[gnu::noinline]] void set_null_unn
 
 template <class F, class X> struct RuleInput {
   // Takes the point by value. With a reference, the compiler copies two `float`s as one integer,
-  // whose second derivative Enzyme cannot handle.
-  RuleInput(const F& function, X point) : f(function), x(point) {
+  // whose second derivative Enzyme cannot handle. The function is copied as a constant, as Enzyme
+  // cannot tell the type of what a plain copy of several numbers holds.
+  RuleInput(const F& function, X point) : f(constant_copy(function)), x(point) {
     set_null_unnoticed(last_call);
   }
 

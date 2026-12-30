@@ -49,6 +49,17 @@ struct Square {
 };
 constexpr WithDerivative square{Square{}};
 
+// Holds its coefficients itself, as a solve holds the model of a gas.
+struct Line {
+  std::array<double, 2> coefficients;
+
+  template <class Real>
+  Real operator()(Real x) const { return Real(coefficients[0]) + Real(coefficients[1]) * x; }
+
+  template <class Real>
+  Real derivative(Real /*x*/, Real dx) const { return Real(coefficients[1]) * dx; }
+};
+
 struct NotTriviallyCopyable : Square {
   NotTriviallyCopyable(const NotTriviallyCopyable& other) : Square(other) {}
 };
@@ -146,6 +157,13 @@ const suite<"with derivative, edge cases"> with_derivative_edge_suite = [] {
         expect_all_lanes(f(Real(1.5F)), 18 * std::pow(x, 7) * (log_x * log_x + log_x) -
                                             3 * std::pow(x, 5) * log_x);
         expect_all_lanes(f(Real(1)), 0);
+      } | all_types{};
+
+  tag("fn:ansatz::core::WithDerivative") / tag("fn:ansatz::core::gradient") /
+      tag("fn:ansatz::core::jvp") / "a function that holds several numbers"_test =
+      []<class Real>() {
+        const WithDerivative line{Line{.coefficients = {1, 3}}};
+        expect_cubic<Real>([=](Real x) { return x * x * x + (line(x) - 1) / 3; });
       } | all_types{};
 
   tag("fn:ansatz::core::WithDerivative") / tag("fn:ansatz::core::gradient") /

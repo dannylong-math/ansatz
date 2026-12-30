@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <tuple>
+#include <utility>
 
 namespace {
 using namespace boost::ut;
@@ -143,6 +144,41 @@ const suite<"derivatives"> derivatives_suite = [] {
         const double present = ansatz::core::reduce(gradient(f, Real(2)));
         expect(approx(present, lanes * (std::log(2.0) + 1), tolerance));
       } | std::tuple<double, Simd<double, 4>>{};
+
+  // The second derivative divides by the square of the argument, and 1e-30^2 is 0 in float.
+  tag("fn:ansatz::core::gradient") / tag("fn:ansatz::core::jvp") /
+      "a second derivative stays finite where max limits a logarithm"_test =
+      []<class Real>() {
+        const auto f = [](Real c) {
+          return c * ansatz::core::log(ansatz::core::max(c, Real(1e-18F)));
+        };
+        const auto slope = [&](Real c) { return gradient(f, c); };
+        const double lanes = ansatz::core::reduce(Real(1));
+        const double trace = ansatz::core::reduce(jvp(slope, Real(1e-25F), Real(1)).derivative);
+        expect(approx(trace, 0.0, tolerance));
+        const double present = ansatz::core::reduce(jvp(slope, Real(2), Real(1)).derivative);
+        expect(approx(present, lanes / 2, 1e-6 * lanes));
+      } | std::tuple<float, Simd<float, 8>>{};
+
+  // Does not compile without the options for long arrays in core/CMakeLists.txt.
+  tag("fn:ansatz::core::gradient") / "differentiates a copy of an array with over 500 bytes"_test =
+      []<class Real>() {
+        using Inputs = std::array<Real, 20>;
+        const auto f = [](const Inputs& x) {
+          const auto copy = [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return Inputs{x[I]...};
+          }(std::make_index_sequence<20>());
+          Real sum = 0;
+          for (const Real& y : copy) { sum += y * ansatz::core::log(y); }
+          return sum;
+        };
+        Inputs x{};
+        x.fill(Real(2));
+        const double want = ansatz::core::reduce(Real(1)) * (std::log(2.0) + 1);
+        for (const Real& slope : gradient(f, x)) {
+          expect(approx(ansatz::core::reduce(slope), want, tolerance));
+        }
+      } | std::tuple<double, Simd<double, 4>, Simd<double, 8>>{};
 
   tag("fn:ansatz::core::gradient") / "differentiates each lane at its own point"_test = [] {
     using Real = Simd<double, 4>;

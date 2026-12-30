@@ -56,9 +56,15 @@ target_link_libraries(ansatz_derivatives INTERFACE ansatz::core ClangEnzymeFlags
 #   It also avoids the error "Cannot deduce type of copy".
 # - Copies of an array that a loop reads, up to at least Enzyme 0.0.263 and no longer in
 #   0.0.320. Without this cache, each value is stored by itself.
+#
+# Enzyme follows the types of numbers only in the first bytes of an array: 500 by default, and 100
+# where a loop counts through it. Copying longer arrays, such as 9 Simd<double, 8>, can then give
+# "Cannot deduce type of copy".
 target_compile_options(ansatz_derivatives INTERFACE
   "SHELL:-mllvm -enzyme-inline=1"
-  "SHELL:-mllvm -enzyme-loop-invariant-cache=0")
+  "SHELL:-mllvm -enzyme-loop-invariant-cache=0"
+  "SHELL:-mllvm -enzyme-max-type-offset=8000"
+  "SHELL:-mllvm -enzyme-max-int-offset=8000")
 if(CPP_CHECKS STREQUAL "analyze")
   # clang-tidy takes Enzyme for a plugin of its static analyzer, and warns that it is not.
   target_compile_options(ansatz_derivatives INTERFACE -Wno-analyzer-incompatible-plugin)

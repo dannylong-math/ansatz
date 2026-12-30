@@ -37,7 +37,10 @@
 /// | --- | --- |
 /// | `core::select(c > 0, c * core::log(c), Real(0))` | `c * core::log(core::max(c, Real(1e-30)))` |
 ///
-/// The same holds for `core::log(core::select(c > 0, c, Real(1)))` inside that `select`: the
+/// In `float`, use a limit of `1e-18` instead. Second derivatives divide by the square of the
+/// argument, and the square of 1e-30 is 0 there, which gives NaN again.
+///
+/// Do not write `core::log(core::select(c > 0, c, Real(1)))` inside that `select` either: the
 /// compiler sees that the inner choice changes nothing, and removes it.
 ///
 /// A function that should not be differentiated by looking inside it, such as an iterative solve,
