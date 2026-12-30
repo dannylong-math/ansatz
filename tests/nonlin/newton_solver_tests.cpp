@@ -181,5 +181,23 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(approx(statistics.residual_max, largest_residual(newton.u), 1e-14));
     expect(that % statistics.residual_max < largest_residual(Newton({5.0, 2.0}).u));
   };
+
+  tag("fn:ansatz::nonlin::PreconditionedEquation") / "its preconditioner reaches GMRES"_test = [] {
+    const std::vector guess{1.0, 1.0, 1.0, 1.0, 1.0};
+    Cubes plain{.b = {1, 1e1, 1e2, 1e3, 1e4}};
+    Newton without(guess, {.residual_tolerance = 1e-8});
+    expect(bool(without.solver.solve(plain, without.u))) << fatal;
+
+    PreconditionedCubes equation{plain};
+    Newton with(guess, {.residual_tolerance = 1e-8});
+    expect(bool(with.solver.solve(equation, with.u))) << fatal;
+    const auto& statistics = with.solver.last_statistics();
+    expect(that % statistics.linear_iterations == statistics.step) << "it is the exact inverse";
+    expect(that % equation.preconditioned == statistics.step);
+    expect(that % without.solver.last_statistics().linear_iterations > 2 * statistics.linear_iterations);
+    for (std::size_t i = 0; i < 5; ++i) {
+      expect(approx(with.u.values()[i], std::cbrt(plain.b[i]), 1e-8)) << "i=" << i;
+    }
+  };
 };
 }  // namespace

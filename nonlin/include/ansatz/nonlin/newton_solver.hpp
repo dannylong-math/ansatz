@@ -87,6 +87,7 @@ template <class V> struct EquationOperator {
 // The system of one Newton step.
 template <class V> struct LinearSystem {
   EquationOperator<V>& jacobian;
+  EquationOperator<V>* preconditioner; // or null
   const V& b;
   V& x;
   double tolerance;
@@ -150,8 +151,11 @@ public:
   NewtonSolver& add_linear_solver(S& solver) {
     if (solve_linear_) core::fatal("Newton's method has a linear solver already");
     solve_linear_ = [&solver](detail::LinearSystem<V>& system) {
-      auto result =
-          solver.solve(system.jacobian, system.b, system.x, system.tolerance, system.scale);
+      auto result = system.preconditioner == nullptr
+                        ? solver.solve(system.jacobian, system.b, system.x, system.tolerance,
+                                       system.scale)
+                        : solver.solve(system.jacobian, *system.preconditioner, system.b, system.x,
+                                       system.tolerance, system.scale);
       system.iterations = static_cast<int>(solver.last_statistics().step);
       return std::move(result).transform_error(
           [](auto /*error*/) { return SolveError::linear_solve_failed; });
@@ -173,7 +177,8 @@ public:
 
   /// Solves \f$G(u) = 0\f$. All ranks call it together.
   ///
-  /// @param equation The equation \f$G\f$.
+  /// @param equation The equation \f$G\f$. If it is a `PreconditionedEquation`, the linear solver
+  ///   gets its preconditioner.
   /// @param[in,out] u The guess, which becomes the solution. After a failure, it is the last state
   ///   whose residual could be computed, to which the norms in `last_statistics()` belong. If that
   ///   of the guess could not be computed, it is the guess, and the norms are NaN.
@@ -267,12 +272,20 @@ private:
   template <class E>
   core::Result<void, SolveError> compute_step(E& equation, const V& u, const V* scale) {
     if (auto prepared = agree(equation.jvp_setup(u)); !prepared) return prepared;
-    detail::EquationOperator<V> jacobian{.function = [&equation, &u](const V& v, V& out) {
+    using Operator = detail::EquationOperator<V>;
+    Operator jacobian{.function = [&equation, &u](const V& v, V& out) {
       return equation.jvp(u, v, out);
     }};
+    Operator preconditioner;
+    if constexpr (PreconditionedEquation<E, V>) {
+      preconditioner.function = [&equation](const V& r, V& z) {
+        return equation.precondition(r, z);
+      };
+    }
     storage_->step.zero();
     detail::LinearSystem<V> system{
         .jacobian = jacobian,
+        .preconditioner = preconditioner.function ? &preconditioner : nullptr,
         .b = storage_->residual,
         .x = storage_->step,
         .tolerance = settings_.forcing_constant * statistics_.residual_norm,
@@ -283,8 +296,8 @@ private:
     if (solved) return solved;
 
     // Only the rank on which the equation failed knows that this was the reason.
-    const auto [failures] =
-        core::sum_over_ranks(layout_.context(), core::local_count(jacobian.has_failed));
+    const auto [failures] = core::sum_over_ranks(
+        layout_.context(), core::local_count(jacobian.has_failed || preconditioner.has_failed));
     core::Failure<SolveError> failure = std::move(solved).error();
     failure.message = "the linear system of step " + std::to_string(statistics_.step + 1) +
                       " of Newton's method was not solved: " + failure.message;
