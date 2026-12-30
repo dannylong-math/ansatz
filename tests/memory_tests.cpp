@@ -80,6 +80,19 @@ void expect_not_enough_memory(core::MemoryRegistry<RecordingBackend>& registry) 
 }
 
 const suite<"memory"> memory_suite = [] {
+  tag("fn:ansatz::core::Layout::options") / "a layout tells its settings"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout(
+        {.owned = 4},
+        {.headroom = 0.5, .sharing = core::Sharing::in_place, .sharing_ranks = core::SharingRanks::socket,
+         .synchronization = core::Synchronization::counters});
+    expect(that % layout.options().headroom == 0.5);
+    expect(layout.options().sharing == core::Sharing::in_place);
+    expect(layout.options().sharing_ranks == core::SharingRanks::socket);
+    expect(layout.options().synchronization == core::Synchronization::counters);
+  };
+
   tag("fn:ansatz::core::MemoryRegistry::allocate") / "allocates all arrays, and nothing does before"_test = [] {
     const core::Context context{RecordingBackend()};
     const auto& allocated = context.backend().log->allocated;
