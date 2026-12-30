@@ -81,6 +81,15 @@ inline constexpr std::array extreme_troe{
                 -3.8561711896161349e-5,
                 0.06536504168764219},
 };
+
+inline const chem::ChemicallyActivated activated(chem::Troe({
+    .low = {.A = 1.7e7, .Ea = 200000},
+    .high = {.A = 3e9, .b = 0.5, .Ea = 215000},
+    .a = 0.5,
+    .T3 = 300,
+    .T1 = 1500,
+    .T2 = 4000,
+}));
 inline const chem::Plog plog_four({
     {.p = 1e3, .A = 1.8e3, .b = 1, .Ea = 30000},
     {.p = 1e5, .A = 1.8e4, .b = 1, .Ea = 37000},
@@ -110,6 +119,7 @@ inline auto mechanism() {
       reaction<H + O (+M) <=> OH (+M)>(troe_4, only_H2O),
       reaction<O + H2 <=> OH + H>(plog_four),
       reaction<2 * OH <=> H2O + O>(plog_sums),
+      reaction<H2 + O2 (+M) <=> 2 * OH (+M)>(activated),
   };
 }
 

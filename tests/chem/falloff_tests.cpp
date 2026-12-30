@@ -36,6 +36,8 @@ static_assert(not can_react<A2 + M <=> 2 * A + M, chem::Lindemann>);
 static_assert(not can_react<A2 + M <=> 2 * A + M, chem::Troe>);
 static_assert(not can_react<A2 <=> 2 * A, chem::Lindemann>);
 static_assert(not can_react<A2 <=> 2 * A, chem::Troe>);
+static_assert(can_react<A2 (+M) <=> 2 * A (+M), chem::ChemicallyActivated<chem::Troe>>);
+static_assert(not can_react<A2 <=> 2 * A, chem::ChemicallyActivated<chem::Troe>>);
 
 // The same with efficiencies.
 template <chem::Equation equation, class Rate>
@@ -89,6 +91,14 @@ const suite<"falloff"> falloff_suite = [] {
       expect(finite(pressure_dependent::troe_3)) << colliders;
       expect(finite(pressure_dependent::troe_4)) << colliders;
     }
+  } | number_types{};
+
+  tag("fn:ansatz::chem::ChemicallyActivated") /
+      "is the limit at low pressure without any colliders"_test = []<class Real>() {
+    const chem::ChemicallyActivated rate(
+        chem::Lindemann({.low = {.A = 3}, .high = {.A = 5, .Ea = 1000}}));
+    const chem::RateConditions<Real> at{Real(1000)};
+    expect_close(core::exp(rate.log_rate_constant(at, Real(0))), 3, 1000, 0);
   } | number_types{};
 
   tag("fn:ansatz::chem::Troe") / "0 for T3 or T1 leaves out their terms"_test = []<class Real>() {
