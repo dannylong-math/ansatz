@@ -126,6 +126,7 @@ struct DistributedFunctions : NamedFunctions<double> {
 };
 
 class DistributedVector;
+class Basis;
 
 class Layout {
  public:
@@ -136,6 +137,8 @@ class Layout {
   explicit Layout(int /*size*/) {}
   template <std::same_as<double> T>
   [[nodiscard]] DistributedVector create_vector(ansatz::core::Lifetime lifetime) const;
+  template <std::same_as<double> T>
+  [[nodiscard]] Basis create_basis(int count) const;
 };
 
 class DistributedVector : public ansatz::core::VectorOperators<DistributedVector>,
@@ -153,6 +156,9 @@ class DistributedVector : public ansatz::core::VectorOperators<DistributedVector
 
   [[nodiscard]] const Layout& layout() const { return layout_; }
 
+  // For Krylov methods, along with Basis.
+  void add_scaled_basis(std::span<const double> coefficients, const Basis& basis);
+
  private:
   friend class Layout;
   explicit DistributedVector(const Layout& layout) : layout_(layout) {}
@@ -162,6 +168,45 @@ class DistributedVector : public ansatz::core::VectorOperators<DistributedVector
 template <std::same_as<double> T>
 DistributedVector Layout::create_vector(ansatz::core::Lifetime /*lifetime*/) const {
   return DistributedVector(*this);
+}
+
+// What ansatz::linalg::KrylovVector asks for in addition.
+class Basis {
+ public:
+  Basis(const Basis&) = delete;
+  Basis(Basis&&) = default;
+  Basis& operator=(const Basis&) = delete;
+  Basis& operator=(Basis&&) = default;
+  ~Basis() = default;
+
+  const DistributedVector& operator[](int j) const { return vectors_[static_cast<std::size_t>(j)]; }
+  void set(int j, double a, const DistributedVector& x) {
+    vectors_[static_cast<std::size_t>(j)] = a * x;
+  }
+  void local_multi_dot(const DistributedVector& x, std::span<double> products) const {
+    for (std::size_t j = 0; j < products.size(); ++j) { products[j] = vectors_[j].dot(x); }
+  }
+
+ private:
+  friend class Layout;
+  Basis(const Layout& layout, int count) {
+    for (int j = 0; j < count; ++j) {
+      vectors_.push_back(layout.create_vector<double>(ansatz::core::Lifetime::scratch));
+    }
+  }
+  std::vector<DistributedVector> vectors_;
+};
+
+template <std::same_as<double> T>
+Basis Layout::create_basis(int count) const {
+  return Basis(*this, count);
+}
+
+inline void DistributedVector::add_scaled_basis(std::span<const double> coefficients,
+                                                const Basis& basis) {
+  for (std::size_t j = 0; j < coefficients.size(); ++j) {
+    *this += coefficients[j] * basis[static_cast<int>(j)];
+  }
 }
 
 template <class T = double>
