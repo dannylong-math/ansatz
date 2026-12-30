@@ -224,12 +224,15 @@ and in passes over cells:
 
 <CppSnippet file="guides/core_derivatives_tests.cpp" tag="loop" />
 
-Two rules avoid trouble:
+Three rules avoid trouble:
 
 - Do not differentiate a function that runs a loop itself. The compiler stops with "take derivatives
   inside a loop, not of a loop".
 - Let the body capture the model that it uses, such as an equation of state. If the model is a global
   variable that is not `constexpr`, the compiler can crash.
+- To check whether a derivative is infinite or NaN, call `ansatz::core::is_finite` or
+  `ansatz::core::is_nan`. The compiler takes for granted that derivatives are finite, so
+  `std::isfinite` and `std::isnan` can give the wrong answer.
 
 The same code works with `ansatz::core::Simd` as `Real`, where each lane is a point of its own.
 Programs that take derivatives link to the CMake target <code>ansatz::derivatives</code> or

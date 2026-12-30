@@ -13,6 +13,7 @@
 #include <ansatz/core/for_each.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/kernel_scratch.hpp>
+#include <ansatz/core/math.hpp>
 #include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/simd.hpp>
@@ -187,6 +188,8 @@ struct ScatterLoop {
   template <CellBatch Batch>
   ANSATZ_FUNCTION void scatter(const Batch& batch, const LocalValues<T, Batch::lanes, Map>& local,
                                auto cells) const {
+    // One zero for all values. With is_nan for each of them, some passes took a third longer.
+    [[maybe_unused]] const T zero = detail::with_unknown_origin(T(0));
     for (int i = 0; i < Map::size; ++i) {
       for (int lane = 0; lane < cells; ++lane) {
         const auto place = static_cast<std::size_t>(map(batch[lane], i));
@@ -195,7 +198,7 @@ struct ScatterLoop {
         T& target = values[place];
         if constexpr (combine == Combine::add) {
           target += value;
-        } else if (value > target || value != value) { // the second is true for NaN
+        } else if (const T same = value + zero; value > target || same != same) {
           target = value;
         }
       }

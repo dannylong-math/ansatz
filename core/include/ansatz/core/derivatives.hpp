@@ -54,6 +54,17 @@
 /// Do not write `core::log(core::select(c > 0, c, Real(1)))` inside that `select` either: the
 /// compiler sees that the inner choice changes nothing, and removes it.
 ///
+/// To check a derivative, use `is_finite` and `is_nan` of `ansatz::core`. The compiler takes for
+/// granted that derivatives are finite, so ordinary checks mean nothing in the function that takes
+/// the derivative, nor in those that are inlined with it:
+///
+/// | Instead of | Write |
+/// | --- | --- |
+/// | `std::isfinite(slope)`, `slope - slope == 0`, `slope < infinity` | `core::is_finite(slope)` |
+/// | `std::isnan(slope)`, `slope != slope` | `core::is_nan(slope)` |
+///
+/// With `-ffast-math` or `-ffinite-math-only` for the whole program, these two mean nothing either.
+///
 /// A function that should not be differentiated by looking inside it, such as an iterative solve,
 /// can state its derivative: see `WithDerivative`.
 ///
@@ -63,10 +74,12 @@
 #pragma once
 
 #include <ansatz/core/enzyme.hpp>
+#include <ansatz/core/math.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/core/static_size.hpp>
 
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <type_traits>
@@ -136,6 +149,23 @@ concept PointFunction =
     PointValue<detail::ValueAt<F, X>> &&
     std::same_as<typename detail::NumberIn<X>::type,
                  typename detail::NumberIn<detail::ValueAt<F, X>>::type>;
+
+/// Whether all numbers in a small array or matrix are finite. It also works for derivatives.
+///
+/// For the result of `jacobian`, pass one row at a time, or an `ansatz::linalg::SmallMatrix` of it.
+///
+/// @param x Small array or matrix, for example a gradient.
+/// @return `true` if no number is infinite or NaN. For numbers of type `Simd`, a `SimdMask` with
+///   one answer for each lane.
+template <class X>
+  requires NumberArray<X> || NumberMatrix<X>
+ANSATZ_FUNCTION auto is_finite(const X& x) {
+  using T = typename X::value_type;
+  const auto numbers = std::bit_cast<std::array<T, static_size<X>>>(x);
+  auto finite = is_finite(numbers[0]);
+  for (std::size_t i = 1; i < numbers.size(); ++i) finite = finite && is_finite(numbers[i]);
+  return finite;
+}
 
 /// Value of a function and its derivative along a direction.
 /// @tparam Y Type of the function's result.

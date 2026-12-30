@@ -397,6 +397,13 @@ set_source_files_properties(math_derivatives_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
 ansatz_test(math_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(math_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(checked_derivatives_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::core misaligned_malloc)
+set_source_files_properties(checked_derivatives_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+# With the least optimization that is supported, as each level removes other checks.
+ansatz_test(checked_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
+set_source_files_properties(checked_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(max_over_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(memory_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(memory_tests.cpp LIBRARIES ansatz::core)

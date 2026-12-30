@@ -97,6 +97,34 @@ const suite<"math"> math_suite = [] {
     }
   } | all_simd_types{};
 
+  tag("fn:ansatz::core::is_finite") / tag("fn:ansatz::core::is_nan") /
+      "tell numbers from infinity and NaN in each lane"_test = []<class V>() {
+    using T = typename V::value_type;
+    using Limits = std::numeric_limits<T>;
+    struct Case {
+      T x;
+      bool finite;
+      bool nan;
+    };
+    for (const Case& c : {Case{0, true, false}, Case{-T(0), true, false}, Case{-3, true, false},
+                          Case{Limits::max(), true, false}, Case{Limits::lowest(), true, false},
+                          Case{Limits::denorm_min(), true, false},
+                          Case{Limits::infinity(), false, false},
+                          Case{-Limits::infinity(), false, false},
+                          Case{Limits::quiet_NaN(), false, true}}) {
+      expect(that % core::is_finite(c.x) == c.finite) << "x=" << c.x;
+      expect(that % core::is_nan(c.x) == c.nan) << "x=" << c.x;
+      for (int where = 0; where < V::size; ++where) {
+        const V x([&](int lane) { return lane == where ? c.x : T(1); });
+        for (int lane = 0; lane < V::size; ++lane) {
+          const bool here = lane == where;
+          expect(that % core::is_finite(x)[lane] == (c.finite || !here)) << "x=" << c.x;
+          expect(that % core::is_nan(x)[lane] == (c.nan && here)) << "x=" << c.x;
+        }
+      }
+    }
+  } | all_simd_types{};
+
   tag("fn:ansatz::core::abs") / "removes the sign of zero"_test = []<class V>() {
     using T = typename V::value_type;
     expect(not std::signbit(core::abs(-T(0))));
