@@ -1,17 +1,22 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/gmres.hpp>
 #include <ansatz/nonlin/newton_solver.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
 
+#include "../allocation_counter.hpp"
+#include "../vector_archetypes.hpp"
 #include "equations.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <source_location>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -28,6 +33,42 @@ struct Ones {
     for (std::size_t i = 0; i < u.owned_values().size(); ++i) {
       out.owned_values()[i] = u.owned_values()[i] - 1;
     }
+    return core::ok();
+  }
+  template <class V>
+  Evaluation jvp_setup(const V& /*u*/) {
+    return core::ok();
+  }
+  template <class V>
+  Evaluation jvp(const V& /*u*/, const V& v, V& out) {
+    out = v;
+    return core::ok();
+  }
+};
+
+// ln(u) = 0, which is NaN for a negative u. From 10, the first step leads there.
+struct Logarithm {
+  template <class V>
+  Evaluation residual(const V& u, V& out) {
+    out.values()[0] = std::log(u.values()[0]);
+    return core::ok();
+  }
+  template <class V>
+  Evaluation jvp_setup(const V& /*u*/) {
+    return core::ok();
+  }
+  template <class V>
+  Evaluation jvp(const V& u, const V& v, V& out) {
+    out.values()[0] = v.values()[0] / u.values()[0];
+    return core::ok();
+  }
+};
+
+// The residual is always 1, and each step has the length 1.
+struct NoSolution {
+  template <class V>
+  Evaluation residual(const V& /*u*/, V& out) {
+    out.values()[0] = 1;
     return core::ok();
   }
   template <class V>
@@ -183,6 +224,54 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(that % statistics.residual_max < largest_residual(Newton({5.0, 2.0}).u));
   };
 
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "says why the linear solver failed"_test = [] {
+    CircleAndHyperbola equation;
+    Newton newton({5.0, 2.0}, {.forcing_constant = 1e-6}, {.max_iterations = 1});
+    const auto result = newton.solver.solve(equation, newton.u);
+    expect_error(result, SolveError::linear_solve_failed);
+    expect(result.error().message.contains("GMRES used all iterations")) << result.error().message;
+    expect(result.error().message.contains("the linear system of step 1 ")) << result.error().message;
+    expect(that % newton.u.values()[0] == 5.0) << "no step was taken";
+    expect(that % newton.solver.last_statistics().step == 0);
+    expect(that % newton.solver.last_statistics().linear_iterations == 1);
+    expect(that % newton.solver.last_statistics().jvp_evaluations ==
+           newton.gmres.last_statistics().operator_applications);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") /
+      "after a failure of the equation, u is the last good state"_test = [] {
+    Newton expected({5.0, 2.0}, {.max_iterations = 1});
+    CircleAndHyperbola plain;
+    expected.solver.solve(plain, expected.u).ignore();
+    // The first call after one step.
+    for (const auto [function, call] :
+         {std::pair(Function::residual, 3), std::pair(Function::jvp_setup, 2),
+          std::pair(Function::jvp, expected.solver.last_statistics().jvp_evaluations + 1)}) {
+      FailsAt<CircleAndHyperbola> equation{.equation = {}, .function = function, .failing_call = call};
+      Newton newton({5.0, 2.0});
+      const auto result = newton.solver.solve(equation, newton.u);
+      expect_error(result, SolveError::evaluation_failed);
+      expect(result.error().message.contains("no density")) << result.error().message;
+      expect(that % result.error().message.contains("the linear system of step 2 ") ==
+             (function == Function::jvp)) << result.error().message;
+      expect(that % equation.calls == call) << "nothing is called after a failure";
+      expect(that % newton.u.values()[0] == expected.u.values()[0]);
+      expect(that % newton.u.values()[1] == expected.u.values()[1]);
+      const auto& statistics = newton.solver.last_statistics();
+      expect(that % statistics.step == 1);
+      expect(that % statistics.residual_max == expected.solver.last_statistics().residual_max);
+      expect(that % statistics.step_norm == expected.solver.last_statistics().step_norm);
+    }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a residual has to be finite"_test = [](double number) {
+    Ones equation;
+    Newton newton({1.0, number});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::evaluation_failed);
+    expect(std::isnan(newton.solver.last_statistics().residual_max)) << "it is not known";
+    expect(std::isnan(newton.solver.last_statistics().residual_norm));
+  } | std::vector{std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()};
+
   tag("fn:ansatz::nonlin::PreconditionedEquation") / "its preconditioner reaches GMRES"_test = [] {
     const std::vector guess{1.0, 1.0, 1.0, 1.0, 1.0};
     Cubes plain{.b = {1, 1e1, 1e2, 1e3, 1e4}};
@@ -199,6 +288,47 @@ const suite<"newton solver"> newton_solver_suite = [] {
     for (std::size_t i = 0; i < 5; ++i) {
       expect(approx(with.u.values()[i], std::cbrt(plain.b[i]), 1e-8)) << "i=" << i;
     }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::last_statistics") / "a failed guess hides the last solve"_test = [] {
+    Newton newton({2.0});
+    Ones equation;
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    newton.u.values()[0] = std::numeric_limits<double>::quiet_NaN();
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::evaluation_failed);
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % statistics.step == 0);
+    expect(std::isnan(statistics.residual_max));
+    expect(std::isnan(statistics.residual_norm));
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a step to a state without a residual is undone"_test = [] {
+    Newton newton({10.0});
+    Logarithm equation;
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::evaluation_failed);
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % newton.u.values()[0] == 10.0);
+    expect(that % statistics.step == 0);
+    expect(that % statistics.residual_evaluations == 2);
+    expect(approx(statistics.residual_max, std::log(10.0), 1e-14));
+    expect(approx(statistics.residual_norm, std::log(10.0), 1e-14));
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::step_tolerance") / "is the largest step that is too small"_test = [] {
+    Newton newton({0.0}, {.step_tolerance = 1, .max_iterations = 3});
+    NoSolution equation;
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::step_too_small);
+    expect(that % newton.solver.last_statistics().step == 1);
+    expect(that % newton.solver.last_statistics().step_norm == 1.0);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a preconditioner can fail"_test = [] {
+    Newton newton({1.0, 1.0});
+    FailsAt<PreconditionedCubes> equation{
+        .equation{{.b = {1, 10}}}, .function = Function::precondition, .failing_call = 2};
+    const auto result = newton.solver.solve(equation, newton.u);
+    expect_error(result, SolveError::evaluation_failed);
+    expect(result.error().message.contains("no density")) << result.error().message;
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::add_monitor") / "monitors see every step"_test = [] {
@@ -237,6 +367,89 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(that % statistics.residual_evaluations == 1);
     expect(that % statistics.jvp_evaluations == 0);
     expect(that % statistics.step_norm == 0.0);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") /
+      "each linear solve starts from 0, whatever GMRES does"_test = [] {
+    CircleAndHyperbola equation;
+    Newton expected({5.0, 2.0});
+    expect(bool(expected.solver.solve(equation, expected.u)));
+    Newton newton({5.0, 2.0}, {}, {.start_from_zero = false});
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % newton.u.values()[0] == expected.u.values()[0]);
+    expect(that % newton.u.values()[1] == expected.u.values()[1]);
+    expect(that % statistics.jvp_evaluations ==
+           expected.solver.last_statistics().jvp_evaluations + statistics.step);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver") / "vectors of float"_test = [] {
+    Newton<float> newton({5.0F, 2.0F}, {.residual_tolerance = 1e-4});
+    CircleAndHyperbola equation;
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    expect(approx(newton.u.values()[0], 4.0F, 1e-4F));
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver") / "needs nothing beyond the vector concepts"_test = [] {
+    const archetype::Layout layout(4);
+    linalg::Gmres<archetype::DistributedVector> gmres({}, layout);
+    nonlin::NewtonSolver<archetype::DistributedVector> solver({}, layout);
+    int registry = 0;
+    gmres.create_storage(registry);
+    solver.create_storage(registry);
+    solver.add_linear_solver(gmres);
+    auto u = layout.create_vector<double>(core::Lifetime::persistent);
+    auto scale = layout.create_vector<double>(core::Lifetime::persistent);
+    u.numbers = {1, 2, 3, 4};
+    scale.numbers = {1, 2, 1, 2};
+    struct {
+      using Vector = archetype::DistributedVector;
+      Evaluation residual(const Vector& x, Vector& out) {
+        for (std::size_t i = 0; i < 4; ++i) { out.numbers[i] = x.numbers[i] * x.numbers[i] - 4; }
+        return core::ok();
+      }
+      Evaluation jvp_setup(const Vector& /*x*/) { return core::ok(); }
+      Evaluation jvp(const Vector& x, const Vector& v, Vector& out) {
+        for (std::size_t i = 0; i < 4; ++i) { out.numbers[i] = 2 * x.numbers[i] * v.numbers[i]; }
+        return core::ok();
+      }
+    } equation;
+    expect(bool(solver.solve(equation, u, {.unknowns = &scale, .residual = &scale})));
+    for (const double x : u.numbers) { expect(approx(x, 2.0, 1e-5)); }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "allocates nothing"_test = [] {
+    Newton newton({1.0, 1.0});
+    PreconditionedCubes equation{Cubes{.b = {1, 10}}};
+    expect(that % count_allocations([&] {
+      expect(bool(newton.solver.solve(equation, newton.u)));
+    }) == 0);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver") / "wrong use is a fatal error"_test = [] {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto create = [](nonlin::NewtonSettings settings) { Newton newton({1.0}, settings); };
+    expect(throws<core::FatalError>([&] { create({.residual_tolerance = -1}); }));
+    expect(throws<core::FatalError>([&] { create({.residual_tolerance = nan}); }));
+    expect(throws<core::FatalError>([&] { create({.step_tolerance = -1}); }));
+    expect(throws<core::FatalError>([&] { create({.step_tolerance = nan}); }));
+    expect(throws<core::FatalError>([&] { create({.max_iterations = 0}); }));
+    expect(throws<core::FatalError>([&] { create({.forcing_constant = 0}); }));
+    expect(throws<core::FatalError>([&] { create({.forcing_constant = 1}); }));
+    expect(throws<core::FatalError>([&] { create({.forcing_constant = nan}); }));
+
+    Newton newton({2.0});
+    Ones equation;
+    expect(throws<core::FatalError>([&] { newton.solver.add_linear_solver(newton.gmres); })) << "twice";
+    nonlin::NewtonSolver other({}, newton.layout);
+    const auto solve = [&] { other.solve(equation, newton.u).ignore(); };
+    newton.registry.connect(other);
+    expect(throws<core::FatalError>(solve)) << "no linear solver";
+    nonlin::NewtonSolver unconnected({}, newton.layout);
+    unconnected.add_linear_solver(newton.gmres);
+    expect(throws<core::FatalError>([&] { unconnected.solve(equation, newton.u).ignore(); }));
+    other.add_linear_solver(newton.gmres);
+    expect(nothrow(solve));
   };
 };
 }  // namespace
