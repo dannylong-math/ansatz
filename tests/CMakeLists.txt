@@ -265,8 +265,10 @@ ansatz_test(chem/arrhenius_tests.cpp LIBRARIES ansatz::chem)
 ansatz_test(chem/check_masses_tests.cpp LIBRARIES ansatz::chem)
 ansatz_test(chem/equation_tests.cpp LIBRARIES ansatz::chem)
 ansatz_test(chem/equilibrium_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
+ansatz_test(chem/falloff_tests.cpp LIBRARIES ansatz::chem)
 ansatz_test(chem/kinetics_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/mechanism_tests.cpp LIBRARIES ansatz::chem)
+ansatz_test(chem/pressure_dependent_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(chem/rate_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::chem misaligned_malloc)
 set_source_files_properties(chem/rate_derivatives_native_tests.cpp

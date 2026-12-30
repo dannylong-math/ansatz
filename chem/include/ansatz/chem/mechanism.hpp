@@ -33,9 +33,14 @@ template <std::size_t N> struct Efficiency {
 
 namespace detail {
 
-// Its name tells what to do, as compilers print it. No rate constant is for `(+M)` so far.
-template <Equation equation>
-concept WriteMWithoutParentheses = !equation.is_falloff;
+// Their names tell what to do, as compilers print them if an equation does not fit to its rate.
+template <Equation equation, class Rate>
+concept WriteMInParentheses = equation.is_falloff || !NeedsColliders<Rate>;
+template <Equation equation, class Rate>
+concept WriteMWithoutParentheses = !equation.is_falloff || NeedsColliders<Rate>;
+template <Equation equation, class Rate>
+concept NotationFits =
+    WriteMInParentheses<equation, Rate> && WriteMWithoutParentheses<equation, Rate>;
 
 } // namespace detail
 
@@ -43,7 +48,7 @@ concept WriteMWithoutParentheses = !equation.is_falloff;
 /// @tparam equation_ The equation, known at compile time.
 /// @tparam Rate Type of the rate constant, such as `Arrhenius`.
 template <Equation equation_, RateModel Rate>
-  requires detail::WriteMWithoutParentheses<equation_>
+  requires detail::NotationFits<equation_, Rate>
 class Reaction {
 public:
   /// Its equation.
@@ -102,11 +107,12 @@ private:
 /// chem::reaction<H + O2 <=> OH + O>(chem::Arrhenius({.A = 2.6e8, .Ea = 70291}))
 /// ```
 ///
-/// @tparam equation The equation, made of names from `species`.
+/// @tparam equation The equation, made of names from `species`. It has to end with `(+M)` if the
+///   rate constant depends on the concentration of `M`, as that of `Lindemann`, and only then.
 /// @param rate The rate constant of the reaction from left to right.
 /// @return The reaction, for a `Mechanism`.
 template <Equation equation, RateModel Rate>
-  requires detail::WriteMWithoutParentheses<equation>
+  requires detail::NotationFits<equation, Rate>
 auto reaction(const Rate& rate) {
   return Reaction<equation, Rate>(rate);
 }
@@ -118,13 +124,13 @@ auto reaction(const Rate& rate) {
 ///                                      {{H2, 2}, {H2O, 6}})
 /// ```
 ///
-/// @tparam equation The equation, which has to contain `M`.
+/// @tparam equation The equation, which has to contain `M`, in parentheses as above.
 /// @param rate The rate constant of the reaction from left to right.
 /// @param efficiencies Species and their efficiencies. That of all others is 1.
 /// @return The reaction, for a `Mechanism`.
 /// @throws core::FatalError If an efficiency is negative or not finite.
 template <Equation equation, RateModel Rate>
-  requires(equation.has_third_body) && detail::WriteMWithoutParentheses<equation>
+  requires(equation.has_third_body) && detail::NotationFits<equation, Rate>
 auto reaction(const Rate& rate,
               std::initializer_list<Efficiency<equation.species_count>> efficiencies) {
   return Reaction<equation, Rate>(rate, efficiencies);

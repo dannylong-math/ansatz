@@ -16,7 +16,8 @@ namespace ansatz::chem {
 namespace detail {
 
 // One side of an equation. The library does not know the names of species, only their places.
-template <std::size_t N> std::string describe(const std::array<int, N>& counts, bool third_body) {
+template <std::size_t N, ThirdBody third_body>
+std::string describe(const Equation<N, third_body>& equation, const std::array<int, N>& counts) {
   std::string text;
   for (std::size_t i = 0; i < N; ++i) {
     if (counts[i] == 0) continue;
@@ -24,7 +25,8 @@ template <std::size_t N> std::string describe(const std::array<int, N>& counts, 
     if (counts[i] > 1) text += std::to_string(counts[i]) + " * ";
     text += "[" + std::to_string(i) + "]";
   }
-  return third_body ? text + " + M" : text;
+  if (equation.is_falloff) return text + " (+M)";
+  return equation.has_third_body ? text + " + M" : text;
 }
 
 } // namespace detail
@@ -63,10 +65,9 @@ void check_masses([[maybe_unused]] const Mechanism<First, Others...>& mechanism,
       right += equation.products.counts[i] * gas.molar_masses()[i];
     }
     if (std::abs(left - right) <= 1e-4 * left) return;
-    const bool third_body = equation.has_third_body;
     core::fatal("reaction " + std::to_string(place) + ", " +
-                detail::describe(equation.reactants.counts, third_body) + " <=> " +
-                detail::describe(equation.products.counts, third_body) + ", turns " +
+                detail::describe(equation, equation.reactants.counts) + " <=> " +
+                detail::describe(equation, equation.products.counts) + ", turns " +
                 std::to_string(left) + " kg/mol into " + std::to_string(right) +
                 " kg/mol. Either its atoms are not balanced, or the gas does not have its species "
                 "in the same order as the mechanism. [0] is the first species");
