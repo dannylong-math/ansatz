@@ -64,4 +64,19 @@ struct Overwrite {};
 template <class T>
 concept OutputMode = std::same_as<T, Accumulate> || std::same_as<T, Overwrite>;
 
+/// Works on the state after a stage or a step, and may change it, for example to keep it positive.
+///
+/// `postprocessor(t, u)` gets the time and the state. A change is only seen by functions that run
+/// later. Ghost values are not up to date, neither before nor after a change, so every function
+/// refreshes those that it needs.
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept StatePostprocessor =
+    core::DistributedVector<V> && requires(F& postprocessor, Time t, V& u) {
+      { postprocessor(t, u) } -> std::same_as<EvaluationResult>;
+    };
+
 } // namespace ansatz::ode

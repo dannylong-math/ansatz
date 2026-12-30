@@ -137,9 +137,7 @@ public:
     requires std::copy_constructible<F>
   TimeStepper& add_explicit_residual(F residual) {
     if (explicit_residual_) core::fatal("the time stepper has an explicit residual already");
-    if constexpr (requires { residual == nullptr; }) {
-      if (residual == nullptr) core::fatal("the explicit residual is an empty function");
-    }
+    reject_empty(residual, "explicit residual");
     if constexpr (std::same_as<Output, Accumulate>) {
       explicit_residual_ = [residual = std::move(residual)](double t, const V& u,
                                                             V& u_dot) mutable -> EvaluationResult {
@@ -149,6 +147,45 @@ public:
     } else {
       explicit_residual_ = std::move(residual);
     }
+    return *this;
+  }
+
+  /// Adds a function that runs after every stage of a step, and may change the state of the stage.
+  ///
+  /// Limiters that keep the state positive go here.
+  ///
+  /// The time is that of the stage. If there are several functions, they run in the order in which
+  /// they were added, all of them also after a failure of one, and before the next evaluation.
+  ///
+  /// With such functions, or those of `add_step_postprocessor`, a step copies the state once more.
+  ///
+  /// @param postprocessor The function, of which the stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if the function is an empty `std::function` or a null pointer.
+  template <StatePostprocessor<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_stage_postprocessor(F postprocessor) {
+    reject_empty(postprocessor, "stage postprocessor");
+    stage_postprocessors_.push_back(std::move(postprocessor));
+    return *this;
+  }
+
+  /// Adds a function that runs after every step, and may change the new state.
+  ///
+  /// It runs after the functions for the last stage. If it fails, the step does not count, and the
+  /// state is the one before the step. `statistics()` does not count the step yet when it runs.
+  ///
+  /// If there are several functions, they run in the order in which they were added, all of them
+  /// also after a failure of one.
+  ///
+  /// @param postprocessor The function, of which the stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if the function is an empty `std::function` or a null pointer.
+  template <StatePostprocessor<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_step_postprocessor(F postprocessor) {
+    reject_empty(postprocessor, "step postprocessor");
+    step_postprocessors_.push_back(std::move(postprocessor));
     return *this;
   }
 
@@ -193,7 +230,7 @@ public:
       // Not a sum of all steps, which would add up their rounding errors.
       statistics_.time =
           is_last ? end : start + static_cast<double>(statistics_.step) * settings_.time_step;
-    }
+      }
     return core::ok();
   }
 
@@ -203,6 +240,24 @@ public:
   [[nodiscard]] const StepStatistics& statistics() const noexcept { return statistics_; }
 
 private:
+  /// Functions that may change the state.
+  using StatePostprocessors = std::vector<std::function<EvaluationResult(double, V&)>>;
+
+  /// Checks a function that the application adds.
+  ///
+  /// @param function The function.
+  /// @param name What it is, for the message.
+  /// @throws core::FatalError if it is an empty `std::function` or a null pointer.
+  template <class F>
+  static void reject_empty([[maybe_unused]] const F& function,
+                           [[maybe_unused]] std::string_view name) {
+    if constexpr (requires { function == nullptr; }) {
+      if (function == nullptr) {
+        core::fatal("the " + std::string(name) + " is an empty function");
+      }
+    }
+  }
+
   /// Checks that everything the method needs is there.
   ///
   /// @throws core::FatalError if something is missing.
@@ -216,6 +271,17 @@ private:
     }
   }
 
+  /// Lets all ranks agree on whether functions of the application failed on one of them.
+  ///
+  /// @param result What happened on this rank.
+  /// @return Whether they succeeded on all ranks.
+  core::Result<void, StepError> agree(EvaluationResult result) const {
+    return core::agree_on_failure(
+        layout_.context(), std::move(result).transform_error([](core::EvaluationError /*error*/) {
+          return StepError::evaluation_failed;
+        }));
+  }
+
   /// Calls the explicit residual on all ranks, which then agree on whether it failed.
   ///
   /// @param t The time.
@@ -224,11 +290,22 @@ private:
   /// @return Whether it succeeded on all ranks.
   core::Result<void, StepError> evaluate(double t, const V& u, V& u_dot) {
     ++statistics_.explicit_residual_evaluations;
-    auto result =
-        explicit_residual_(t, u, u_dot).transform_error([](core::EvaluationError /*error*/) {
-          return StepError::evaluation_failed;
-        });
-    return core::agree_on_failure(layout_.context(), std::move(result));
+    return agree(explicit_residual_(t, u, u_dot));
+  }
+
+  /// Runs the functions for a stage or a step, and lets the ranks agree on whether one failed.
+  ///
+  /// @param postprocessors The functions. If there are none, no message is sent.
+  /// @param t The time.
+  /// @param u The state.
+  /// @return Whether all succeeded on all ranks.
+  core::Result<void, StepError> postprocess(StatePostprocessors& postprocessors, double t, V& u) {
+    if (postprocessors.empty()) return core::ok();
+    EvaluationResult result = core::ok();
+    for (auto& postprocessor : postprocessors) {
+      result = std::move(result).and_also([&] { return postprocessor(t, u); });
+    }
+    return agree(std::move(result));
   }
 
   /// Takes one step with `Method::ssprk3`.
@@ -244,10 +321,20 @@ private:
 
     if (auto result = evaluate(t, u, u_dot); !result) return result;
     stage = u + number(dt) * u_dot;
+    if (auto result = postprocess(stage_postprocessors_, t + dt, stage); !result) return result;
     if (auto result = evaluate(t + dt, stage, u_dot); !result) return result;
     stage = number(3.0 / 4) * u + number(1.0 / 4) * stage + number(dt / 4) * u_dot;
+    if (auto result = postprocess(stage_postprocessors_, t + dt / 2, stage); !result) return result;
     if (auto result = evaluate(t + dt / 2, stage, u_dot); !result) return result;
-    u = number(1.0 / 3) * u + number(2.0 / 3) * stage + number(2 * dt / 3) * u_dot;
+
+    // A function that changes the new state can fail, so it works on a copy.
+    const bool is_changed = !stage_postprocessors_.empty() || !step_postprocessors_.empty();
+    V& next = is_changed ? stage : u;
+    next = number(1.0 / 3) * u + number(2.0 / 3) * stage + number(2 * dt / 3) * u_dot;
+    if (!is_changed) return core::ok();
+    if (auto result = postprocess(stage_postprocessors_, t + dt, stage); !result) return result;
+    if (auto result = postprocess(step_postprocessors_, t + dt, stage); !result) return result;
+    u = stage;
     return core::ok();
   }
 
@@ -256,6 +343,8 @@ private:
   StepStatistics statistics_;    ///< What happened so far.
   /// Computes the time derivative. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, V&)> explicit_residual_;
+  StatePostprocessors stage_postprocessors_; ///< Run after every stage.
+  StatePostprocessors step_postprocessors_;  ///< Run after every step, before it counts.
   std::vector<V> work_; ///< Vectors for the stages. Empty until it is connected.
 };
 

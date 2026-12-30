@@ -31,12 +31,31 @@ static_assert(not ode::ExplicitResidual<ChangesState, Vector>);
 static_assert(not ode::ExplicitResidual<WithoutTime, Vector>);
 static_assert(not ode::ExplicitResidual<Residual, archetype::Vector<>>);
 
+struct Limiter {
+  ode::EvaluationResult operator()(double t, Vector& u);
+};
+struct Output {
+  ode::EvaluationResult operator()(double t, const Vector& u);
+};
+struct OutputWithoutResult {
+  void operator()(double t, const Vector& u) const;
+};
+
+static_assert(ode::StatePostprocessor<Limiter, Vector>);
+static_assert(ode::StatePostprocessor<Output, Vector>);
+static_assert(ode::StatePostprocessor<std::reference_wrapper<Limiter>, Vector>);
+static_assert(not ode::StatePostprocessor<OutputWithoutResult, Vector>);
+
 static_assert(ode::OutputMode<ode::Accumulate>);
 static_assert(ode::OutputMode<ode::Overwrite>);
 static_assert(not ode::OutputMode<Residual>);
 
 const suite<"callbacks"> callbacks_suite = [] {
   tag("fn:ansatz::ode::ExplicitResidual") / "tells which functions a stepper takes"_test = [] {
+    expect(true) << "or this does not compile";
+  };
+  tag("fn:ansatz::ode::StatePostprocessor") /
+      "tells which functions may change the state"_test = [] {
     expect(true) << "or this does not compile";
   };
 };
