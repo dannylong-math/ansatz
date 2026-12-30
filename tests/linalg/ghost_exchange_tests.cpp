@@ -384,7 +384,7 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
   // Otherwise rank 0 would wait for a message that nobody sends.
   tag("fn:ansatz::linalg::Vector::refresh_ghosts") /
       "a neighbor without shared entries may be listed on one side only"_test = [] {
-    const ansatz::core::Context context{Ring::Serial(), ansatz::core::comm::Mpi()};
+    const ansatz::core::Context context{Ring::Backend(), ansatz::core::comm::Mpi()};
     const auto& communication = context.communication();
     ansatz::core::MemoryRegistry registry(context);
     std::vector<ansatz::linalg::GhostNeighbor> neighbors;

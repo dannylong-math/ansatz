@@ -232,7 +232,8 @@ public:
   /// @return This vector.
   Vector& operator=(Vector&& other) noexcept = default;
 
-  /// Releases the memory and removes the vector from the registry.
+  /// Waits for the loops on the backend, releases the memory and removes the vector from the
+  /// registry.
   ~Vector() = default;
 
   /// What determines its size.
@@ -243,6 +244,9 @@ public:
   /// @name Values
   /// The numbers on this rank. Get them anew for each loop instead of keeping them, as a change
   /// of the layout's size replaces the memory.
+  ///
+  /// If you started a loop on the backend yourself, call its `wait()` before you use the values
+  /// outside of loops. These functions do not wait, but the algebra and the exchanges below do.
   /// @{
 
   /// All values: first those of the entries this rank owns, then those of the ghost entries.
@@ -288,6 +292,9 @@ public:
   /// in the same order. Several can be on their way at once, but only one for each vector.
   ///
   /// The layout has to know the neighbors.
+  ///
+  /// Each of these functions first waits for the loops that were started on the backend before, as
+  /// they may compute the values, or still use the old ones.
   /// @{
 
   /// Gives each ghost entry the values that its owner has now.
@@ -318,8 +325,9 @@ public:
   /// them. Otherwise it is the same as `start_refresh_ghosts`.
   ///
   /// The loop starts after `wait()`, and ends before the object that is returned. Then the owners
-  /// can change their values. Until then, a rank only starts to read other vectors or to refresh
-  /// them, and waits only for these. Otherwise ranks could wait for each other forever.
+  /// can change their values, so the end of the object waits for the loops on the backend. Until
+  /// then, a rank only starts to read other vectors or to refresh them, and waits only for these.
+  /// Otherwise ranks could wait for each other forever.
   ///
   /// @return Waits for the ghost values. Its end says that this rank reads them no more.
   /// @throws core::FatalError if the layout does not know where its ghost values come from.
@@ -349,6 +357,7 @@ public:
   ///
   /// @param combine How the results will be combined.
   void reset_ghosts(core::Combine combine) {
+    layout_.context().backend().wait(); // for loops that still use them
     std::ranges::fill(values().subspan(owned_size()), core::neutral_value<T>(combine));
   }
 
@@ -734,6 +743,8 @@ private:
   [[nodiscard]] GhostExchange<T, C>
   start_exchange(std::optional<core::Combine> combine,
                  core::detail::ArrayReaders* readers = nullptr) const {
+    const B& backend = layout_.context().backend();
+    backend.wait(); // the host now reads the values, and tells other ranks that they can
     core::detail::NodeAccess::readers(array_).set_exchange(is_exchanging_);
     return GhostExchange<T, C>(layout_.context().communication(),
                                {.pattern = layout_.ghosts(),
@@ -741,7 +752,8 @@ private:
                                 .components = static_cast<std::size_t>(layout_.shape().components),
                                 .combine = combine,
                                 .is_exchanging = is_exchanging_,
-                                .readers = readers});
+                                .readers = readers,
+                                .wait_for_loops = [&backend] { backend.wait(); }});
   }
 
   /// Adds one part over all ranks.
