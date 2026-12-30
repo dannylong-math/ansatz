@@ -333,6 +333,10 @@ ansatz_test(memory_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(memory_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(mesh/cartesian_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi ansatz::mesh)
 ansatz_test(mesh/cartesian_tests.cpp LIBRARIES ansatz::mesh)
+ansatz_test(mesh/function_space_mpi_tests.cpp RANKS 1 2 3 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
+ansatz_test(mesh/function_space_mpi_tests.cpp NDEBUG RANKS 2 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(mesh/function_space_ranks_tests.cpp LIBRARIES ansatz::mesh)
 ansatz_test(mesh/function_space_tests.cpp LIBRARIES ansatz::mesh)
 ansatz_test(mesh/topology_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
