@@ -174,6 +174,7 @@ function(ansatz_test source)
     string(MAKE_C_IDENTIFIER "${name}${arg_FLAGS}" name)
   endif()
   add_executable(${name} "${source}")
+  set_property(DIRECTORY APPEND PROPERTY ansatz_test_targets ${name})
   target_compile_options(${name} PRIVATE ${arg_FLAGS})
   if(arg_NDEBUG)
     target_compile_definitions(${name} PRIVATE NDEBUG)
@@ -654,6 +655,65 @@ ansatz_test(stated_derivatives_enzyme_tests.cpp DERIVATIVES LIBRARIES ansatz::co
 ansatz_test(stated_derivatives_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(with_derivative_edge_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(with_derivative_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
+
+# Reading runner.hpp, with the test library, takes about half the time of compiling a small test, so it
+# is precompiled. Clang accepts the result only in files with the same optimization and processor, and with
+# Enzyme only if the plugin was there too, so each such group of tests has its own. No other header
+# is in it: a test could then lack an #include, and nobody would notice.
+function(links_to_derivatives result) # directly or through another library
+  foreach(library IN LISTS ARGN)
+    if(library STREQUAL "ansatz::derivatives")
+      set(${result} TRUE PARENT_SCOPE)
+      return()
+    elseif(TARGET "${library}")
+      get_target_property(next "${library}" INTERFACE_LINK_LIBRARIES)
+      links_to_derivatives(found ${next})
+      if(found)
+        set(${result} TRUE PARENT_SCOPE)
+        return()
+      endif()
+    endif()
+  endforeach()
+  set(${result} FALSE PARENT_SCOPE)
+endfunction()
+
+file(CONFIGURE OUTPUT precompiled.cpp CONTENT "// CMake only precompiles headers for a target with a source file.\n")
+get_property(test_targets DIRECTORY PROPERTY ansatz_test_targets)
+if(CPP_CHECKS STREQUAL "analyze") # clang-tidy reads every file by itself, without the plugin
+  set(test_targets "")
+endif()
+foreach(target IN LISTS test_targets)
+  get_target_property(definitions ${target} COMPILE_DEFINITIONS)
+  if("NDEBUG" IN_LIST definitions) # few files, and other macros
+    continue()
+  endif()
+  get_target_property(libraries ${target} LINK_LIBRARIES)
+  links_to_derivatives(with_enzyme ${libraries})
+  get_target_property(options ${target} COMPILE_OPTIONS)
+  get_target_property(source ${target} SOURCES)
+  get_source_file_property(source_options "${source}" COMPILE_OPTIONS)
+  set(options ${options} ${source_options})
+  list(FILTER options INCLUDE REGEX "^-(O|march=)")
+  set(group ${options})
+  if(with_enzyme)
+    list(PREPEND group derivatives)
+  endif()
+  string(MAKE_C_IDENTIFIER "precompiled_runner_${group}" group)
+  if(NOT TARGET ${group})
+    # The options in a target of their own, as they have to come after those of ansatz::derivatives.
+    add_library(${group}_options INTERFACE)
+    target_compile_options(${group}_options INTERFACE ${options})
+    add_library(${group} OBJECT "${CMAKE_CURRENT_BINARY_DIR}/precompiled.cpp")
+    target_link_libraries(${group} PRIVATE test_main ansatz::core)
+    if(with_enzyme)
+      target_link_libraries(${group} PRIVATE ansatz::derivatives)
+    endif()
+    target_link_libraries(${group} PRIVATE ${group}_options)
+    target_precompile_headers(${group} PRIVATE runner.hpp)
+    target_compile_options(${group} PRIVATE "SHELL:-Xclang -fno-pch-timestamp") # for ccache
+  endif()
+  target_precompile_headers(${target} REUSE_FROM ${group})
+endforeach()
 
 # result_compile_test(<name> [<macro> <regex>]) compiles compile_failures/result.cpp as a
 # test. With a macro defined, the compiler has to stop with an error that matches the regex.

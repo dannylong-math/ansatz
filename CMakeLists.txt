@@ -16,6 +16,17 @@ if(PROJECT_IS_TOP_LEVEL)
   include(cmake/cpp-checks.cmake) # sanitizers, coverage and static analysis, see CMakePresets.json
 endif()
 
+# With ccache, files that did not change are not compiled again, also in a new build directory. It
+# notices another compiler or Enzyme plugin. -DCMAKE_CXX_COMPILER_LAUNCHER= turns it off.
+if(PROJECT_IS_TOP_LEVEL AND NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER
+   AND NOT DEFINED ENV{CMAKE_CXX_COMPILER_LAUNCHER})
+  find_program(ANSATZ_CCACHE ccache)
+  if(ANSATZ_CCACHE)
+    # What ccache asks for with precompiled headers, which the tests use.
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${ANSATZ_CCACHE}" sloppiness=pch_defines,time_macros)
+  endif()
+endif()
+
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   message(FATAL_ERROR
     "ansatz needs Clang, because Enzyme is a Clang plugin. "
