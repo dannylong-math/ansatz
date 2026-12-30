@@ -2,6 +2,11 @@
 //
 //   reaction_O3_native            times and errors, as Markdown tables
 //   reaction_O3_native --check    only checks that the errors are small
+//   reaction_libmvec_O3_native    the same with the vector functions of glibc, which Clang calls for
+//                                 the exp and log of ansatz with -fveclib=libmvec
+//
+// Do not copy this flag into a program: Clang 22 gives wrong numbers with it if a batch is wider
+// than a register, such as 4 doubles without AVX2. With AVX-512 it still calls exp for each lane.
 #include "libraries.hpp"
 #include "reaction.hpp"
 #include "timing.hpp"
@@ -27,23 +32,6 @@ namespace {
 
 using namespace ansatz::benchmarks;
 namespace core = ansatz::core;
-
-// The functions that Clang has for whole registers. It knows their derivatives, and calls the
-// vector functions of glibc for them if it is told to with -fveclib=libmvec.
-//
-// Do not copy this flag into a program: Clang 22 gives wrong numbers with it if a batch is wider
-// than a register, such as 4 doubles without AVX2. With AVX-512 it still calls exp for each lane.
-template <class T> struct AnsatzWithClang : AnsatzBatch<T> {
-  static constexpr const char* name = "ansatz, exp and log of Clang";
-  using Batch = core::Simd<T>;
-  using Register = T __attribute__((ext_vector_type(Batch::size)));
-  static Batch exp(Batch x) {
-    return std::bit_cast<Batch>(__builtin_elementwise_exp(std::bit_cast<Register>(x)));
-  }
-  static Batch log(Batch x) {
-    return std::bit_cast<Batch>(__builtin_elementwise_log(std::bit_cast<Register>(x)));
-  }
-};
 
 // Functions of another library, whose derivative has to be stated.
 template <class T> struct AnsatzWithXsimd : AnsatzBatch<T> {
@@ -130,14 +118,14 @@ template <class Kernel, class T> long double expected(const States<T>& states, s
 
 // One row for each kernel. Returns whether all relative errors are at most `accepted_error`.
 template <class T> bool compare(std::string_view type, bool only_check, double accepted_error) {
-  using All = std::tuple<Plain<T>, Ansatz<T>, AnsatzWithClang<T>, AnsatzWithXsimd<T>>;
+  using All = std::tuple<Plain<T>, Ansatz<T>, AnsatzWithXsimd<T>>;
   auto states = std::make_unique<States<T>>();
   fill_random(*states, reaction_ranges, 1);
   auto out = std::make_unique<Values<T>>();
 
   std::cout << "\n| " << type;
   std::apply([]<class... Math>(Math...) { ((std::cout << " | " << Math::name), ...); }, All());
-  std::cout << " |\n| --- | --- | --- | --- | --- |\n";
+  std::cout << " |\n| --- | --- | --- | --- |\n";
 
   constexpr double infinity = std::numeric_limits<double>::infinity();
   double largest_error = 0;

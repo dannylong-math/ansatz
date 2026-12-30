@@ -3,10 +3,15 @@
 #include <ansatz/core/math.hpp>
 #include <ansatz/core/simd.hpp>
 
+#include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numbers>
 #include <tuple>
+#include <type_traits>
+#include <vector>
 
 #include "simd_support.hpp"
 
@@ -36,6 +41,12 @@ void check_known_values(const Check& check) {
   check("min", core::min(Real(-2), -1), -2.0);
   check("max", core::max(Real(2), -1), 2.0);
   check("max", core::max(Real(-2), -1), -1.0);
+}
+
+// Tells 0 from -0, unlike ==.
+template <class T>
+auto bits(T x) {
+  return std::bit_cast<std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>>(x);
 }
 
 // A kernel as they are written later: a fit in two ranges, joined with select.
@@ -92,6 +103,40 @@ const suite<"math"> math_suite = [] {
     for (int lane = 0; lane < V::size; ++lane) {
       expect(not std::signbit(core::abs(V(-T(0)))[lane])) << "lane=" << lane;
     }
+  } | all_simd_types{};
+
+  tag("fn:ansatz::core::sqrt") / tag("fn:ansatz::core::exp") / tag("fn:ansatz::core::log") /
+      "every lane has the same bits as a plain number"_test = []<class V>() {
+    using T = typename V::value_type;
+    using Limits = std::numeric_limits<T>;
+    std::vector<T> values{0,
+                          Limits::infinity(),
+                          Limits::quiet_NaN(),
+                          Limits::denorm_min(),
+                          Limits::min() / 4,
+                          Limits::min(),
+                          Limits::max(),
+                          1,
+                          Limits::epsilon()};
+    for (int i = 1; i <= 200; ++i) { values.push_back(T(i) * T(i) / T(97)); }
+    for (std::size_t i = values.size(); i-- > 0;) { values.push_back(-values[i]); }
+    const auto check = [&](const char* name, const auto& f) {
+      for (std::size_t first = 0; first < values.size(); ++first) {
+        const V x([&](int lane) {
+          return values[(first + static_cast<std::size_t>(lane)) % values.size()];
+        });
+        const V together = f(x);
+        for (int lane = 0; lane < V::size; ++lane) {
+          const T alone = f(x[lane]);
+          expect(std::isnan(alone) ? std::isnan(together[lane])
+                                   : bits(together[lane]) == bits(alone))
+              << name << "of" << x[lane] << "is" << together[lane] << "instead of" << alone;
+        }
+      }
+    };
+    check("sqrt", [](auto x) { return core::sqrt(x); });
+    check("exp", [](auto x) { return core::exp(x); });
+    check("log", [](auto x) { return core::log(x); });
   } | all_simd_types{};
 
   every_function / "a kernel agrees with plain numbers"_test = []<class V>() {
