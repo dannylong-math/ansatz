@@ -30,6 +30,15 @@
 #
 #   ansatz_test(ghost_tests.cpp NDEBUG RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 #
+# With ALPAKA, the file is built for loops that alpaka runs on a second thread, and starts only when
+# somebody waits for them (held_alpaka.hpp), under a name that ends with _alpaka. The file takes
+# its backend from tested_backend.hpp. Do so in addition for code that starts loops, or that the host
+# runs after a loop. A missing wait() then fails every time, but only if a test gets there with a loop
+# that was started and not waited for. The expected results are the same. It is only built if
+# ANSATZ_ALPAKA is on.
+#
+#   ansatz_test(vector_tests.cpp ALPAKA LIBRARIES ansatz::linalg)
+#
 # MPI runs during all of main, so tests create an ansatz::core::comm::Mpi whenever they need one.
 # An expectation that fails on any rank fails the test. After one with "<< fatal", mpirun stops
 # the other ranks. If ranks wait for each other forever, the test fails after TIMEOUT seconds.
@@ -107,11 +116,11 @@ function(set_mpi_properties name ranks)
     ENVIRONMENT "${mpi_environment}")
 endfunction()
 
-# ansatz_test(<file> [DERIVATIVES] [NDEBUG] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
+# ansatz_test(<file> [DERIVATIVES] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
 function(ansatz_test source)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;NDEBUG" "" "RANKS;LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;NDEBUG;ALPAKA" "" "RANKS;LIBRARIES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_LIBRARIES)
-    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [NDEBUG] [RANKS <number>...] LIBRARIES <target>...)")
+    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...)")
   endif()
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests "${source}")
   if(arg_DERIVATIVES AND NOT ANSATZ_DERIVATIVE_TESTS)
@@ -122,15 +131,26 @@ function(ansatz_test source)
     message(STATUS "Leaving out ${source}, as ANSATZ_MPI is off")
     return()
   endif()
+  if(arg_ALPAKA AND NOT ANSATZ_ALPAKA)
+    message(STATUS "Leaving out ${source} on alpaka, as ANSATZ_ALPAKA is off")
+    return()
+  endif()
 
   cmake_path(REMOVE_EXTENSION source LAST_ONLY OUTPUT_VARIABLE name)
   string(MAKE_C_IDENTIFIER "${name}" name)
   if(arg_NDEBUG)
     string(APPEND name _ndebug)
   endif()
+  if(arg_ALPAKA)
+    string(APPEND name _alpaka)
+  endif()
   add_executable(${name} "${source}")
   if(arg_NDEBUG)
     target_compile_definitions(${name} PRIVATE NDEBUG)
+  endif()
+  if(arg_ALPAKA)
+    target_compile_definitions(${name} PRIVATE ON_ALPAKA)
+    target_link_libraries(${name} PRIVATE ansatz::core_alpaka)
   endif()
   if(arg_RANKS)
     if(arg_NDEBUG) # not with a main that has assertions, as both hold the same inline functions
@@ -181,12 +201,14 @@ ansatz_test(guides/tensor_tests.cpp LIBRARIES ansatz::linalg ansatz::mesh ansatz
 ansatz_test(guides/tensor_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::tensor)
 
 if(ANSATZ_ALPAKA)
-  ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka ansatz::linalg)
+  ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka)
   ansatz_test(derivatives_in_loops_alpaka_tests.cpp DERIVATIVES LIBRARIES ansatz::core_alpaka)
+  ansatz_test(linalg/alpaka_algebra_tests.cpp LIBRARIES ansatz::core_alpaka ansatz::linalg)
 else()
   message(STATUS "Leaving out the tests of alpaka, as ANSATZ_ALPAKA is off")
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests
-               alpaka_tests.cpp derivatives_in_loops_alpaka_tests.cpp)
+               alpaka_tests.cpp derivatives_in_loops_alpaka_tests.cpp
+               linalg/alpaka_algebra_tests.cpp)
 endif()
 ansatz_test(agree_on_failure_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(available_memory_tests.cpp LIBRARIES ansatz::core)
@@ -345,6 +367,7 @@ ansatz_test(linalg/random_resizes_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ranks_in_step_tests.cpp RANKS 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/vector_algebra_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/vector_algebra_tests.cpp ALPAKA LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/vector_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(math_tests.cpp LIBRARIES ansatz::core)

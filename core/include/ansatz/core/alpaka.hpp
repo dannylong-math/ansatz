@@ -12,6 +12,7 @@
 
 #include <concepts>
 #include <cstddef>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -71,6 +72,14 @@ public:
     requires std::is_trivially_copyable_v<T>
   [[nodiscard]] auto allocate(std::size_t count) const {
     return Serial().allocate<T>(count);
+  }
+
+  /// How much memory this process can still get without swapping, see `Serial::available_memory`.
+  ///
+  /// @return The number of bytes, or nothing if it is not known.
+  // TODO: for a GPU, this is the free memory of the device.
+  [[nodiscard]] static std::optional<std::size_t> available_memory() {
+    return Serial::available_memory();
   }
 
   /// Copies numbers from one array to another.

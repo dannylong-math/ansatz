@@ -447,6 +447,9 @@ public:
   TypedArrayRecord(const TypedArrayRecord&) = delete;
   TypedArrayRecord& operator=(const TypedArrayRecord&) = delete;
   ~TypedArrayRecord() override {
+    // For the loops of this rank that still use the memory. They do not depend on other ranks, so
+    // this is right after an exception too.
+    if (is_allocated()) this->layout().registry->context().backend().wait();
     // Not if an exception ends it, as the memory then stays, see SharedMemory.
     const bool is_shared = this->layout().parts.node != nullptr && is_allocated();
     if (is_shared && std::uncaught_exceptions() == 0) {
@@ -603,8 +606,8 @@ struct NodeAccess {
 /// The numbers of one field on this rank. Its memory is planned by a `MemoryRegistry`.
 ///
 /// `Layout::create_array` creates one, `Layout::create_block` several. It cannot be copied. Moving
-/// it hands over the memory and the registration, and allocates nothing. Its end removes it from
-/// the registry.
+/// it hands over the memory and the registration, and allocates nothing. Its end waits for the loops
+/// on the backend, as they may still use the memory, and removes it from the registry.
 ///
 /// Programs work with the vectors of `ansatz::linalg`, which hold an array and add algebra.
 ///
@@ -617,7 +620,8 @@ public:
   /// All values: first those of the entries this rank owns, then those of the ghost entries.
   ///
   /// Get them anew for each loop instead of keeping them, as a change of the layout's size
-  /// replaces the memory.
+  /// replaces the memory. Loops that were started on the backend may still change them, so call its
+  /// `wait()` first if there are any.
   ///
   /// With `Sharing::in_place`, it first waits until no other rank reads them anymore. This is why
   /// values that were kept from before a pass must not be changed. The `const` form never waits.

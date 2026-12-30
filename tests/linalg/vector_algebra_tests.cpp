@@ -6,6 +6,7 @@
 #include "../allocation_counter.hpp"
 #include "../child_process.hpp"
 #include "../recording_backend.hpp"
+#include "../tested_backend.hpp"
 #include "../vector_checks.hpp"
 
 #include <algorithm>
@@ -25,7 +26,7 @@ namespace linalg = ansatz::linalg;
 using core::Lifetime;
 
 // Three vectors over one layout, with memory.
-template <class T, core::Backend B = core::backend::Serial>
+template <class T, core::Backend B = TestedBackend>
 struct Vectors {
   explicit Vectors(core::Shape shape, B backend = B())
       : context(backend),
