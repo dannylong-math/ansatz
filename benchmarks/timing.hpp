@@ -19,8 +19,8 @@ struct Variant {
   /// Name in the output.
   std::string name;
 
-  /// Does the work once. It calls `keep` on its result. It must not wait for other processes, as
-  /// each of them chooses on its own how often to repeat the work.
+  /// Does the work once. It calls `keep` on its result. If it waits for other processes, they have to
+  /// measure `Together`, or each of them chooses on its own how often to repeat the work.
   std::function<void()> run;
 };
 
@@ -31,6 +31,9 @@ struct Timing {
 
   /// Time that half of the rounds stay below. Far above `best`, the machine was busy.
   std::chrono::duration<double, std::nano> median;
+
+  /// Time that three quarters of the rounds stay below. It shows how much the times differ.
+  std::chrono::duration<double, std::nano> upper_quartile{};
 };
 
 /// How often to measure.
@@ -41,6 +44,16 @@ struct Repeats {
   /// Least time for one measurement. Shorter runs are repeated within it. It is much longer than
   /// the clock needs, and short enough that many measurements pass without an interruption.
   std::chrono::nanoseconds shortest_sample = std::chrono::microseconds(20);
+};
+
+/// How several processes measure the same work. By default there is only this one.
+struct Together {
+  /// Returns when all processes are here.
+  std::function<void()> start = [] {};
+
+  /// Returns the longest of the times that the processes took. It is the same on all of them, so
+  /// they repeat the work equally often.
+  std::function<std::chrono::nanoseconds(std::chrono::nanoseconds)> slowest = std::identity();
 };
 
 /// Makes the compiler believe that somebody reads the memory behind a pointer, and may change any
@@ -56,14 +69,17 @@ inline void keep(const void* result) { asm volatile("" : : "r"(result) : "memory
 /// @tparam Clock Clock to use, for tests.
 /// @param variants What to measure.
 /// @param repeats How often.
+/// @param together Connects the processes that do this at the same time, with the same arguments.
 /// @return Times of the variants, in the same order.
 /// @pre `repeats.rounds` is at least 1.
 template <class Clock = std::chrono::steady_clock>
-std::vector<Timing> time_in_turns(const std::vector<Variant>& variants, const Repeats& repeats) {
-  const auto time_of = [](const Variant& variant, std::size_t count) {
+std::vector<Timing> time_in_turns(const std::vector<Variant>& variants, const Repeats& repeats,
+                                  const Together& together = {}) {
+  const auto time_of = [&](const Variant& variant, std::size_t count) {
+    together.start();
     const auto start = Clock::now();
     for (std::size_t i = 0; i < count; ++i) variant.run();
-    return Clock::now() - start;
+    return together.slowest(Clock::now() - start);
   };
 
   std::vector<std::size_t> counts;
@@ -78,14 +94,17 @@ std::vector<Timing> time_in_turns(const std::vector<Variant>& variants, const Re
   for (std::size_t round = 0; round < repeats.rounds; ++round) {
     for (std::size_t i = 0; i < variants.size(); ++i) {
       variants[i].run();
-      times[i].push_back(time_of(variants[i], counts[i]) / static_cast<double>(counts[i]));
+      const Times::value_type time = time_of(variants[i], counts[i]);
+      times[i].push_back(time / static_cast<double>(counts[i]));
     }
   }
 
   std::vector<Timing> timings;
   for (Times& all : times) {
     std::ranges::sort(all);
-    timings.push_back({.best = all.front(), .median = all[all.size() / 2]});
+    timings.push_back({.best = all.front(),
+                       .median = all[all.size() / 2],
+                       .upper_quartile = all[all.size() * 3 / 4]});
   }
   return timings;
 }
