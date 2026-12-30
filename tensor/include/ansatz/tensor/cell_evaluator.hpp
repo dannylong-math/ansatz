@@ -145,6 +145,8 @@ concept Summable = std::is_trivially_copyable_v<T> &&
 ///
 /// where `at_u` and `fields` are `Fields` of the same type.
 ///
+/// For points that do not form a grid, `ansatz::tensor::PointEvaluator` has the same members.
+///
 /// @tparam Basis The nodes and the quadrature along each direction.
 /// @tparam Dimension Number of directions, from 1 to 3.
 /// @tparam Components Number of components of the field.
