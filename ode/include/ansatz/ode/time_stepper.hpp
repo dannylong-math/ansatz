@@ -32,6 +32,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -152,15 +153,7 @@ public:
   TimeStepper& add_explicit_residual(F residual) {
     if (explicit_residual_) core::fatal("the time stepper has an explicit residual already");
     reject_empty(residual, "explicit residual");
-    if constexpr (std::same_as<Output, Accumulate>) {
-      explicit_residual_ = [residual = std::move(residual)](double t, const V& u,
-                                                            V& u_dot) mutable -> EvaluationResult {
-        u_dot.zero();
-        return residual(t, u, u_dot);
-      };
-    } else {
-      explicit_residual_ = std::move(residual);
-    }
+    explicit_residual_ = with_output<Output>(std::move(residual));
     return *this;
   }
 
@@ -289,7 +282,7 @@ public:
     if (auto result = run_scheduled(u); !result) return result;
     while (statistics_.time < settings_.end_time) {
       PlannedStep planned{};
-      if (auto result = step_ssprk3(u, planned); !result) return result;
+      if (auto result = step(u, planned); !result) return result;
       ++statistics_.step;
       statistics_.time = planned.time;
       time_rest_ = planned.time_rest;
@@ -336,13 +329,43 @@ private:
     }
   }
 
+  /// Prepares a function for storage.
+  ///
+  /// @tparam Output What it does with its output, which is its last argument.
+  /// @param function The function.
+  /// @return A function that sets every entry of its output.
+  template <class Output, class F> static auto with_output(F function) {
+    if constexpr (std::same_as<Output, Overwrite>) {
+      return function;
+    } else {
+      return [function = std::move(function)](double t,
+                                              auto&... vectors) mutable -> EvaluationResult {
+        std::get<sizeof...(vectors) - 1>(std::tie(vectors...)).zero();
+        return function(t, vectors...);
+      };
+    }
+  }
+
+  /// Checks that something the method needs was added.
+  ///
+  /// @param is_there Whether it was.
+  /// @param name What it is, with its article.
+  /// @param add The function that adds it.
+  /// @throws core::FatalError if it is missing.
+  void require(bool is_there, std::string_view name, std::string_view add) const {
+    if (is_there) return;
+    core::fatal(std::format("the method {} needs {}: call {} before solve",
+                            to_string(settings_.method), name, add));
+  }
+
   /// Checks that everything the method needs is there.
   ///
   /// @throws core::FatalError if something is missing.
   void check_ready() const {
-    if (!explicit_residual_) {
-      core::fatal("the method " + std::string(to_string(settings_.method)) +
-                  " needs an explicit residual: call add_explicit_residual before solve");
+    switch (settings_.method) {
+    case Method::ssprk3:
+      require(bool(explicit_residual_), "an explicit residual", "add_explicit_residual");
+      break;
     }
     if (work_.empty()) {
       core::fatal("the time stepper has no memory: connect it to the registry before solve");
@@ -400,28 +423,37 @@ private:
   /// @param u_dot Receives its time derivative.
   /// @return Whether it succeeded on all ranks.
   core::Result<void, StepError> evaluate(double t, const V& u, V& u_dot) {
-    ++statistics_.explicit_residual_evaluations;
-    return agree(explicit_residual_(t, u, u_dot));
+    return agree(evaluate_here(t, u, u_dot));
   }
 
-  /// Starts a step: evaluates the explicit residual and the time step limit for the state, which
-  /// can share a message, and decides on the size of the step.
+  /// Calls the explicit residual, without a message about failures.
   ///
+  /// @param t The time.
   /// @param u The state.
   /// @param u_dot Receives its time derivative.
+  /// @return Whether it succeeded on this rank.
+  EvaluationResult evaluate_here(double t, const V& u, V& u_dot) {
+    ++statistics_.explicit_residual_evaluations;
+    return explicit_residual_(t, u, u_dot);
+  }
+
+  /// Starts a step: evaluates the time step limit for the state, and decides on the size of the
+  /// step.
+  ///
+  /// @param u The state.
+  /// @param evaluated Whether what the method computed for the same state succeeded on this rank.
+  ///   It shares its message with the limit.
   /// @param planned Receives the size of the step, and the time after it.
-  /// @return Whether it succeeded on all ranks.
-  core::Result<void, StepError> start_step(const V& u, V& u_dot, PlannedStep& planned) {
+  /// @return Whether all succeeded on all ranks.
+  core::Result<void, StepError> start_step(const V& u, EvaluationResult evaluated,
+                                           PlannedStep& planned) {
     double largest = settings_.time_step;
     if (!time_step_limit_) {
-      if (auto result = evaluate(statistics_.time, u, u_dot); !result) return result;
+      if (auto result = agree(std::move(evaluated)); !result) return result;
     } else {
-      ++statistics_.explicit_residual_evaluations;
       ++statistics_.time_step_limit_evaluations;
       double limit = std::numeric_limits<double>::infinity();
-      auto result = explicit_residual_(statistics_.time, u, u_dot).and_also([&] {
-        return limit_step(u, limit);
-      });
+      auto result = std::move(evaluated).and_also([&] { return limit_step(u, limit); });
       const bool failed = !result;
       // The largest of the negative limits, and whether there is a failure on any rank.
       std::array numbers{failed ? 0.0 : -limit, failed ? 1.0 : 0.0};
@@ -489,6 +521,31 @@ private:
     return core::ok();
   }
 
+  /// Changes and accepts a new state, by the functions for the last stage and for the step.
+  ///
+  /// @param t The time after the step.
+  /// @param next The new state.
+  /// @param u Receives it, unless a function fails.
+  /// @return Whether all succeeded on all ranks.
+  core::Result<void, StepError> finish_step(double t, V& next, V& u) {
+    if (auto result = postprocess(stage_postprocessors_, t, next); !result) return result;
+    if (auto result = postprocess(step_postprocessors_, t, next); !result) return result;
+    u = next;
+    return core::ok();
+  }
+
+  /// Takes one step.
+  ///
+  /// @param u The state, which stays as it is after a failure.
+  /// @param planned Receives the size of the step, and the time after it.
+  /// @return Whether it succeeded.
+  core::Result<void, StepError> step(V& u, PlannedStep& planned) {
+    switch (settings_.method) {
+    case Method::ssprk3: return step_ssprk3(u, planned);
+    }
+    std::unreachable();
+  }
+
   /// Takes one step with `Method::ssprk3`.
   ///
   /// @param u The state, which stays as it is after a failure.
@@ -499,8 +556,8 @@ private:
     V& stage = work_[0];
     V& u_dot = work_[1];
 
-    if (auto result = start_step(u, u_dot, planned); !result) return result;
     const double t = statistics_.time;
+    if (auto result = start_step(u, evaluate_here(t, u, u_dot), planned); !result) return result;
     const double dt = planned.dt;
     stage = u + number(dt) * u_dot;
     if (auto result = postprocess(stage_postprocessors_, planned.time, stage); !result) {
@@ -515,15 +572,7 @@ private:
     const bool is_changed = !stage_postprocessors_.empty() || !step_postprocessors_.empty();
     V& next = is_changed ? stage : u;
     next = number(1.0 / 3) * u + number(2.0 / 3) * stage + number(2 * dt / 3) * u_dot;
-    if (!is_changed) return core::ok();
-    if (auto result = postprocess(stage_postprocessors_, planned.time, stage); !result) {
-      return result;
-    }
-    if (auto result = postprocess(step_postprocessors_, planned.time, stage); !result) {
-      return result;
-    }
-    u = stage;
-    return core::ok();
+    return is_changed ? finish_step(planned.time, stage, u) : core::ok();
   }
 
   TimeStepperSettings settings_; ///< The options.
