@@ -99,8 +99,10 @@ Numbers<typename Grid::Number> run(const Grid& grid, const Inputs&... inputs) {
 
 const suite<"Jacobian action"> jacobian_action_suite = [] {
   // At a constant u, the derivative of the source is 3 u^2 v and that of the flux u^2 grad v.
-  tag("fn:ansatz::tensor::CellEvaluator") / tag("fn:ansatz::core::jvp") /
-      "around a constant state it is a sum of assembled matrices"_test = []<class G>() {
+  tag("fn:ansatz::tensor::CellEvaluator") / tag("fn:ansatz::tensor::PointEvaluator") /
+      tag("fn:ansatz::core::jvp") /
+      "around a constant state it is a sum of assembled matrices"_test =
+      []<class G>() {
         using T = G::Number;
         const G grid;
         const std::vector<double> mass = grid.mass_matrix();
@@ -113,10 +115,11 @@ const suite<"Jacobian action"> jacobian_action_suite = [] {
         constexpr double tolerance = std::same_as<T, float> ? 1e-6 : 1e-14;
         expect(that % largest_difference<T>(matrix, grid.size(), apply) < tolerance);
       } | std::tuple<Grid<1, 1, 1, double, 4>, Grid<2, 2, 1, double, 4>, Grid<2, 1, 1, float, 8>,
-                     Grid<3, 1, 1, double, 4>>{};
+                     Grid<3, 1, 1, double, 4>, FromList<Grid<2, 2, 1, double, 4>>,
+                     FromList<Grid<2, 1, 1, float, 8>>>{};
 
-  tag("fn:ansatz::tensor::CellEvaluator") / tag("fn:ansatz::core::jvp") /
-      "it is the derivative of the residual"_test = []<class G>() {
+  tag("fn:ansatz::tensor::CellEvaluator") / tag("fn:ansatz::tensor::PointEvaluator") /
+      tag("fn:ansatz::core::jvp") / "it is the derivative of the residual"_test = []<class G>() {
         const G grid;
         Numbers<double> u{std::vector<double>(grid.size())};
         Numbers<double> v = u;
@@ -143,6 +146,7 @@ const suite<"Jacobian action"> jacobian_action_suite = [] {
           expect(approx(got[i] / size, want / size, 1e-14)) << i;
         }
       } | std::tuple<Grid<1, 2, 2, double, 2>, Grid<2, 2, 2, double, 4>,
-                     Grid<2, 2, 2, double, 4, true>, Grid<3, 2, 2, double, 4>>{};
+                     Grid<2, 2, 2, double, 4, true>, Grid<3, 2, 2, double, 4>,
+                     FromList<Grid<2, 2, 2, double, 4>>, FromList<Grid<3, 1, 2, double, 4>>>{};
 };
 }  // namespace

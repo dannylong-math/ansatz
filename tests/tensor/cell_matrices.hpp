@@ -13,6 +13,7 @@
 #include <ansatz/sbp/quadrature.hpp>
 #include <ansatz/tensor/basis.hpp>
 #include <ansatz/tensor/cell_evaluator.hpp>
+#include <ansatz/tensor/point_evaluator.hpp>
 
 #include "../pass_checks.hpp"
 
@@ -129,6 +130,40 @@ struct Grid {
       return sum;
     });
   }
+};
+
+// The same grid, but its evaluator gets the points of the quadrature as a list, in the reverse order.
+template <class GridOfCells>
+struct FromList {
+  using Number = GridOfCells::Number;
+  using Real = GridOfCells::Real;
+  using Basis = GridOfCells::Basis;
+  static constexpr int lanes = GridOfCells::lanes;
+  static constexpr std::size_t count = GridOfCells::Evaluator::point_count;
+  using Evaluator =
+      ansatz::tensor::PointEvaluator<Basis, GridOfCells::dimension, GridOfCells::components, Real,
+                                     static_cast<int>(count) + 1>;
+
+  GridOfCells grid;
+  const decltype(GridOfCells::space)& space = grid.space;
+  std::vector<typename Evaluator::Place> places{count};
+  std::vector<Real> weights = std::vector<Real>(count, Real(1));
+  Evaluator evaluator = [this] {
+    for (std::size_t q = 0; q < count; ++q) {
+      std::size_t rest = count - 1 - q;
+      for (std::size_t d = 0; d < places[q].size(); ++d) {
+        const std::size_t along = rest % Basis::point_count;
+        places[q][d] = static_cast<Number>(Basis::points()[along]);
+        weights[q] *= static_cast<Number>(Basis::weights()[along]);
+        rest /= Basis::point_count;
+      }
+    }
+    return Evaluator(grid.cells.cell_size(), places, weights);
+  }();
+
+  [[nodiscard]] std::size_t size() const { return grid.size(); }
+  [[nodiscard]] std::vector<double> mass_matrix() const { return grid.mass_matrix(); }
+  [[nodiscard]] std::vector<double> stiffness_matrix() const { return grid.stiffness_matrix(); }
 };
 
 // The largest difference between an operator, called as apply(u, out), and a matrix. It is relative
