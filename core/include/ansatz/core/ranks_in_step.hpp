@@ -26,6 +26,7 @@ enum class Step : std::uint8_t {
   maximum,
   agreement,
   memory,
+  array_end,
 };
 
 [[nodiscard]] constexpr std::string_view to_string(Step step) noexcept {
@@ -39,6 +40,7 @@ enum class Step : std::uint8_t {
   case Step::maximum: return "a maximum over all ranks";
   case Step::agreement: return "agree_on_failure";
   case Step::memory: return "a layout with shared memory, or an allocation";
+  case Step::array_end: return "the end of an array in shared memory";
   }
   std::unreachable();
 }
@@ -49,12 +51,16 @@ using StepNumbers = std::array<std::int32_t, 2>;
 // Call it before the first message of a step. If a rank went another way, for example with an early
 // return after a failure, all ranks end with a fatal error instead of waiting forever. A rank that
 // starts nothing anymore is not noticed. Does nothing in builds without assertions.
+//
+// `which` tells steps of the same kind apart, such as the ends of two arrays.
 template <Communication C>
 void check_in_step([[maybe_unused]] const C& communication, [[maybe_unused]] Step step,
-                   [[maybe_unused]] std::source_location where = std::source_location::current()) {
+                   [[maybe_unused]] std::source_location where = std::source_location::current(),
+                   [[maybe_unused]] std::int32_t which = 0) {
 #ifndef NDEBUG
   if (communication.size() == 1) return;
-  const auto number = static_cast<std::int32_t>(step);
+  constexpr std::int32_t kinds = 256; // more than there are
+  const std::int32_t number = static_cast<std::int32_t>(step) + (kinds * which);
   StepNumbers numbers{number, -number}; // the largest and, with its sign changed, the smallest
   communication.max(numbers);
   if (numbers[0] == -numbers[1]) return;
