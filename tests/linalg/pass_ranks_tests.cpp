@@ -1,0 +1,318 @@
+#include <boost/ut.hpp>
+#include <ansatz/core/cell_batches.hpp>
+#include <ansatz/core/combine.hpp>
+#include <ansatz/core/communication.hpp>
+#include <ansatz/core/context.hpp>
+#include <ansatz/core/error.hpp>
+#include <ansatz/core/index.hpp>
+#include <ansatz/core/memory.hpp>
+#include <ansatz/core/mpi.hpp>
+#include <ansatz/core/run_pass.hpp>
+#include <ansatz/linalg/ghosts.hpp>
+#include <ansatz/linalg/vector.hpp>
+#include <ansatz/mesh/cartesian.hpp>
+
+#include "../pass_checks.hpp"
+#include "../recording_communication.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <span>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+using namespace boost::ut;
+namespace core = ansatz::core;
+namespace linalg = ansatz::linalg;
+using core::Combine;
+using core::EvaluationError;
+using core::backend::Serial;
+using core::comm::Mpi;
+using core::comm::Single;
+
+using Box = std::array<core::GlobalIndex, 2>;
+// With the second one, some of 3 or 4 ranks have no cells.
+constexpr Box large{7, 5};
+constexpr Box tiny{2, 1};
+
+// The first of the two values at each node.
+template <class Nodes>
+struct FirstValue {
+  static constexpr int size = 1;
+  Nodes nodes;
+  core::LocalIndex operator()(core::LocalIndex cell, int i) const { return 2 * nodes(cell, i); }
+};
+
+// A periodic box of square cells. The node at the lower corner of a cell has the number of the cell.
+template <core::Communication C>
+class Grid {
+ public:
+  template <class T>
+  using Vector = linalg::Vector<T, Serial, C>;
+
+  explicit Grid(const Box& cells)
+      : mesh_(context_.communication(), {.cells = cells}),
+        nodes_(registry_.create_layout(shape(2)), neighbors()),
+        cells_(registry_.create_layout(shape(1)), neighbors()) {
+    registry_.allocate();
+    for (core::LocalIndex cell = 0; cell < mesh_.owned_cells().end; ++cell) {
+      for (const int y : {0, 1}) {
+        for (const int x : {0, 1}) {
+          const core::LocalIndex node = mesh_.neighbor(cell, {x, y});
+          corners_.push_back(2 * node);
+          corners_.push_back((2 * node) + 1);
+        }
+      }
+      before_.push_back(mesh_.neighbor(cell, {-1, -1}));
+    }
+  }
+
+  [[nodiscard]] const core::Context<Serial, C>& context() const { return context_; }
+  template <int Lanes = 4>
+  [[nodiscard]] core::CellBatches<Lanes> batches() const {
+    return core::CellBatches<Lanes>(mesh_.owned_cells());
+  }
+  [[nodiscard]] core::LocalIndex owned_cells() const { return mesh_.owned_cells().end; }
+  // Two values at each of the four corners of a cell.
+  [[nodiscard]] Table<8> corners() const { return {corners_.data()}; }
+  // The cell diagonally below, or its node.
+  [[nodiscard]] Table<1> before() const { return {before_.data()}; }
+
+  // Two values for each node, from the global number of the value. Ghosts get a wrong value.
+  template <class Values>
+  [[nodiscard]] Vector<double> on_nodes(const Values& values) const {
+    return create<double>(nodes_, values);
+  }
+  // One value for each cell.
+  template <class Values>
+  [[nodiscard]] Vector<float> on_cells(const Values& values) const {
+    return create<float>(cells_, values);
+  }
+
+  // The values of all ranks, in the order of their global numbers.
+  [[nodiscard]] std::vector<double> collect(const Vector<double>& v) const {
+    const Box& cells = mesh_.box().cells;
+    std::vector<double> all(static_cast<std::size_t>(2 * cells[0] * cells[1]));
+    for (std::size_t i = 0; i < v.owned_values().size(); ++i) {
+      all[static_cast<std::size_t>(global(i, 2))] = v.owned_values()[i];
+    }
+    context_.communication().sum(all);
+    return all;
+  }
+
+ private:
+  [[nodiscard]] core::Shape shape(core::LocalIndex components) const {
+    return {.owned = mesh_.owned_cells().end,
+            .ghost = mesh_.ghost_cells().end - mesh_.ghost_cells().begin,
+            .components = components};
+  }
+
+  [[nodiscard]] std::vector<linalg::GhostNeighbor> neighbors() const {
+    std::vector<linalg::GhostNeighbor> result;
+    for (const auto& [rank, send, receive] : mesh_.neighbor_ranks()) {
+      result.push_back({.rank = rank, .send = send, .receive = receive});
+    }
+    return result;
+  }
+
+  [[nodiscard]] core::GlobalIndex global(std::size_t value, std::size_t components) const {
+    const auto entry = static_cast<core::LocalIndex>(value / components);
+    return (mesh_.global_index(entry) * static_cast<core::GlobalIndex>(components)) +
+           static_cast<core::GlobalIndex>(value % components);
+  }
+
+  template <class T, class Values>
+  [[nodiscard]] Vector<T> create(const linalg::Layout<Serial, C>& layout,
+                                 const Values& values) const {
+    auto v = layout.template create_vector<T>(core::Lifetime::persistent);
+    std::ranges::fill(v.values(), T(1000));
+    const std::span<T> owned = v.owned_values();
+    for (std::size_t i = 0; i < owned.size(); ++i) {
+      owned[i] = static_cast<T>(values(
+          global(i, static_cast<std::size_t>(layout.shape().components))));
+    }
+    return v;
+  }
+
+  core::Context<Serial, C> context_;
+  ansatz::mesh::CartesianMesh<2> mesh_;
+  core::MemoryRegistry<Serial, C> registry_{context_};
+  linalg::Layout<Serial, C> nodes_;
+  linalg::Layout<Serial, C> cells_;
+  std::vector<core::LocalIndex> corners_;
+  std::vector<core::LocalIndex> before_;
+};
+
+double wave(core::GlobalIndex i) { return std::sin(1.7 * static_cast<double>(i)); }
+double conductivity(core::GlobalIndex i) { return 1.0 + (0.25 * static_cast<double>(i % 3)); }
+double zero(core::GlobalIndex /*i*/) { return 0; }
+
+// Differences to the mean of the cell, times a coefficient that depends on the solution.
+struct Diffusion {
+  EvaluationError operator()(const auto& /*batch*/, const auto& in, auto& out) const {
+    const auto& [u, before, w, k_float] = in;
+    const core::Simd<double, 4> k([&](int lane) { return k_float[0][lane]; });
+    for (std::size_t c = 0; c < 2; ++c) {
+      const auto mean = 0.25 * (u[c] + u[c + 2] + u[c + 4] + u[c + 6]);
+      for (std::size_t i = c; i < 8; i += 2) {
+        out[i] = k * (w[0] + before[0] * before[0]) * (u[i] - mean);
+      }
+    }
+    return EvaluationError::none;
+  }
+};
+
+// Two steps of an explicit method, so that the second one reads values that the first one changed.
+template <core::Communication C>
+std::vector<double> diffuse(const Box& cells) {
+  const Grid<C> grid(cells);
+  auto u = grid.on_nodes(wave);
+  const auto w = grid.on_nodes(conductivity);  // of the same type as u, but another field
+  const auto k = grid.on_cells(conductivity);
+  auto residual = grid.on_nodes(zero);
+  for (int step = 0; step < 2; ++step) {
+    residual.zero();
+    const auto result = core::run_pass(
+        grid.context(), grid.batches(), Diffusion(),
+        std::tuple{core::gather_from(u, grid.corners()), core::gather_from(u, FirstValue{grid.before()}),
+                   core::gather_from(w, FirstValue{grid.before()}),
+                   core::gather_from(k, grid.before())},
+        core::scatter_into<Combine::add>(residual, grid.corners()));
+    expect(static_cast<bool>(result));
+    u += -0.1 * residual;
+  }
+  return grid.collect(u);
+}
+
+const suite<"passes on several ranks"> pass_ranks_suite = [] {
+  tag("fn:ansatz::core::run_pass") / "a sum is the same as on one rank"_test = [] {
+    constexpr double tolerance = 1e-14;
+    for (const Box& cells : {large, tiny}) {
+      const std::vector<double> got = diffuse<Mpi>(cells);
+      const std::vector<double> want = diffuse<Single>(cells);
+      for (std::size_t i = 0; i < want.size(); ++i) {
+        expect(approx(got[i], want[i], tolerance)) << "value" << i << "of" << want.size();
+      }
+    }
+  };
+
+  tag("fn:ansatz::core::run_pass") / "a largest value is the same as on one rank, also NaN"_test = [] {
+    const auto largest = []<core::Communication C>(const Box& cells, const C&) {
+      const Grid<C> grid(cells);
+      const auto u = grid.on_nodes([](core::GlobalIndex i) {
+        return i == 24 ? std::numeric_limits<double>::quiet_NaN() : wave(i) - 2;
+      });
+      auto result = grid.on_nodes([](core::GlobalIndex i) { return i % 5 == 0 ? -1.5 : -9.0; });
+      const auto copy = [](const auto& /*batch*/, const auto& in, auto& out) {
+        out.fill(std::get<0>(in)[0]);
+        return EvaluationError::none;
+      };
+      // Two passes, as the second one must not find the results of the first one in the ghosts.
+      for (int pass = 0; pass < 2; ++pass) {
+        expect(static_cast<bool>(core::run_pass(
+            grid.context(), grid.batches(), copy,
+            std::tuple{core::gather_from(u, FirstValue{PerCell()})},
+            core::scatter_into<Combine::max>(result, grid.corners()))));
+      }
+      return grid.collect(result);
+    };
+    for (const Box& cells : {large, tiny}) {
+      const std::vector<double> got = largest(cells, Mpi());
+      const std::vector<double> want = largest(cells, Single());
+      expect(that % std::ranges::count_if(want, [](double v) { return std::isnan(v); }) ==
+             (cells == large ? 8 : 0));
+      for (std::size_t i = 0; i < want.size(); ++i) {
+        expect(got[i] == want[i] or (std::isnan(got[i]) and std::isnan(want[i])))
+            << "value" << i << "is" << got[i] << "instead of" << want[i];
+      }
+    }
+  };
+
+  tag("fn:ansatz::core::run_pass") / "exchanges each field once"_test = [] {
+    const Grid<RecordingCommunication<Mpi>> grid(large);
+    const auto u = grid.on_nodes(wave);
+    const auto w = grid.on_nodes(conductivity);
+    const auto k = grid.on_cells(conductivity);
+    auto residual = grid.on_nodes(zero);
+    auto& log = *grid.context().communication().log;
+    log.reductions.clear();  // a layout checks its neighbors with one
+    const auto result = core::run_pass(
+        grid.context(), grid.batches(), Diffusion(),
+        std::tuple{core::gather_from(u, grid.corners()),
+                   core::gather_from(u, FirstValue{grid.before()}),
+                   core::gather_from(w, FirstValue{grid.before()}),
+                   core::gather_from(k, grid.before())},
+        core::scatter_into<Combine::add>(residual, grid.corners()));
+    expect(static_cast<bool>(result));
+    expect(that % log.exchanges == 4) << "u, w, k and the residual";
+    expect(log.reductions.empty()) << "the ranks agree on failures with a sum of the caller";
+  };
+
+  tag("fn:ansatz::core::run_pass") / "a failure on one rank does not stop the others"_test = [] {
+    const Grid<Mpi> grid(large);
+    constexpr core::GlobalIndex bad_cell = 17;
+    const auto u = grid.on_nodes(
+        [](core::GlobalIndex i) { return i == 2 * bad_cell ? -1.0 : static_cast<double>(i + 1); });
+    auto out = grid.on_nodes(zero);
+    // Each cell writes to the node diagonally below, which can belong to another rank.
+    const auto result = core::run_pass(
+        grid.context(), grid.batches<1>(), CopyPositive(),
+        std::tuple{core::gather_from(u, FirstValue{PerCell()})},
+        core::scatter_into<Combine::add>(out, FirstValue{grid.before()}));
+
+    const Mpi& ranks = grid.context().communication();
+    std::array failures{result ? 0.0 : 1.0};
+    ranks.sum(failures);
+    expect(that % failures[0] == 1.0);
+    if (not result) {
+      const std::string rank = " on rank " + std::to_string(ranks.rank());
+      expect(result.error().message.ends_with(ranks.size() > 1 ? rank : ")"))
+          << result.error().message;
+    }
+
+    const std::vector<double> values = grid.collect(out);
+    for (std::size_t cell = 0; cell < 35; ++cell) {
+      const std::size_t node = ((cell + 6) % 7) + (7 * ((cell / 7 + 4) % 5));
+      const double want = cell == bad_cell ? 0.0 : static_cast<double>((2 * cell) + 1);
+      expect(that % values[2 * node] == want) << "cell" << cell;
+    }
+  };
+
+  tag("fn:ansatz::core::run_pass") / "ranks without cells serve those that have some"_test = [] {
+    const Grid<Mpi> grid(large);
+    const Mpi& ranks = grid.context().communication();
+    const bool has_cells = ranks.rank() == ranks.size() - 1;
+    const auto u = grid.on_nodes(wave);
+    const auto here = grid.on_nodes([&](core::GlobalIndex) { return has_cells ? 1.0 : 0.0; });
+    auto out = grid.on_nodes(zero);
+    const auto result = core::run_pass(
+        grid.context(), core::CellBatches<4>({0, has_cells ? grid.owned_cells() : 0}),
+        [](const auto& /*batch*/, const auto& in, auto& local) {
+          local = std::get<0>(in);
+          return EvaluationError::none;
+        },
+        std::tuple{core::gather_from(u, grid.corners())},
+        core::scatter_into<Combine::add>(out, grid.corners()));
+    expect(static_cast<bool>(result));
+
+    constexpr double tolerance = 1e-14;
+    const std::vector<double> got = grid.collect(out);
+    const std::vector<double> computed = grid.collect(here);
+    for (std::size_t node = 0; node < 35; ++node) {
+      // It is a corner of its own cell and of those before it in each direction.
+      const std::size_t left = (node % 7 == 0) ? node + 6 : node - 1;
+      const std::size_t below = (node + 28) % 35;
+      const std::size_t both = (left + 28) % 35;
+      double cells = 0;
+      for (const std::size_t cell : {node, left, below, both}) cells += computed[2 * cell];
+      const double want = cells * wave(static_cast<core::GlobalIndex>(2 * node));
+      expect(approx(got[2 * node], want, tolerance)) << "node" << node;
+    }
+  };
+};
+}  // namespace

@@ -192,6 +192,8 @@ set_source_files_properties(linalg/small_derivatives_tests.cpp PROPERTIES COMPIL
 ansatz_test(linalg/small_lu_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_matrix_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_vector_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/pass_ranks_tests.cpp RANKS 1 2 3 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(linalg/vector_algebra_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/vector_tests.cpp LIBRARIES ansatz::linalg)
