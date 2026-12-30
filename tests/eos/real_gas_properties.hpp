@@ -18,35 +18,13 @@
 #include <tuple>
 
 #include "fugacity_reference.hpp"
+#include "interactions.hpp"
 #include "property_checks.hpp"
 
 namespace {
 using namespace boost::ut;
 using namespace property_checks;
 namespace reference = fugacity_reference;
-
-// Molecules that take up room, and attract each other less when it is warmer. The energy is
-// -c R T ln(1 - B) - A g(T), with c the sum of all rho_i, B that of b_i rho_i, A the square of that
-// of a_i rho_i, and g = 1 - T / 1000 + (T / 2000)^2.
-struct Interactions {
-  static constexpr std::size_t component_count = 3;
-  static constexpr std::array a{1.0, 0.8, 1.5};
-  static constexpr std::array b{4e-4, 5e-4, 1e-3};
-
-  template <core::Number Real>
-  Real helmholtz_density(const SmallVector<Real, 3>& rho, Real T) const {
-    Real c = 0;
-    Real filled = 0;
-    Real attraction = 0;
-    for (std::size_t i = 0; i < 3; ++i) {
-      c += rho[i];
-      filled += Real(b[i]) * rho[i];
-      attraction += Real(a[i]) * rho[i];
-    }
-    const Real g = 1 - T / 1000 + T * T / 4000000;
-    return -c * Real(eos::gas_constant) * T * core::log(1 - filled) - attraction * attraction * g;
-  }
-};
 
 // Derivative of the pressure by the temperature.
 double slope_of_pressure(const State<3>& state) {
