@@ -16,6 +16,7 @@ template <core::DistributedVector V> struct ImplicitFunctions {
   std::function<EvaluationResult(double, const V&, const V&, V&)> residual;
   std::function<EvaluationResult(double, const V&, const V&)> jvp_setup; // or empty
   std::function<EvaluationResult(double, const V&, const V&, const V&, const V&, V&)> jvp;
+  std::function<EvaluationResult(const V&, V&)> precondition; // or empty
 };
 
 // How often each of them was called.
@@ -60,6 +61,13 @@ template <core::DistributedVector V> struct StepEquation {
   V& u_dot;       // belongs to the state of the last jvp_setup, whatever else is called after it
   V& work;
   ImplicitCounts counts{};
+};
+
+// The same with a preconditioner, as an ansatz::nonlin::PreconditionedEquation. The stepper updates
+// it before the solve, and not the solver. So it is no ansatz::nonlin::PreconditionerSetup, and the
+// schedule of a solver does not apply to it.
+template <core::DistributedVector V> struct PreconditionedStepEquation : StepEquation<V> {
+  EvaluationResult precondition(const V& r, V& z) { return this->functions.precondition(r, z); }
 };
 
 } // namespace ansatz::ode::detail

@@ -158,6 +158,50 @@ struct StepStatistics {
   std::size_t jvp_evaluations = 0;      ///< How often the Jacobian was applied to a vector.
   std::size_t nonlinear_iterations = 0; ///< Iterations of the nonlinear solver in all steps.
   std::size_t linear_iterations = 0;    ///< Iterations of its linear solver in all steps.
+  /// Iterations of the nonlinear solver in its last solve. At the start of a step, that is the one
+  /// of the step before.
+  std::size_t nonlinear_iterations_last_step = 0;
+  /// Iterations of its linear solver in the last solve.
+  std::size_t linear_iterations_last_step = 0;
+  std::size_t state_updates = 0; ///< How often `update_state` of the preconditioner was called.
+  std::size_t shift_updates = 0; ///< How often `update_shift` of the preconditioner was called.
+  /// Number of steps since the last `update_state` of the preconditioner, or since the start.
+  std::size_t steps_since_state_update = 0;
+  /// The shift of the step, which is 1 / `dt`, as a fraction of the one at the last update of the
+  /// preconditioner. 1 before the first update.
+  double shift_ratio_since_update = 1;
+};
+
+/// The default schedule for `update_state` of a preconditioner: the state is updated when its data
+/// have a certain age. See `TimeStepper::add_preconditioner`.
+struct UpdateStateIfOutdated {
+  /// Largest number of steps with the same data. The default is that of SUNDIALS.
+  std::size_t max_age = 51;
+
+  /// Whether the data are too old for the next step.
+  ///
+  /// @param statistics The progress of the time stepper.
+  /// @return Whether an update is due.
+  [[nodiscard]] bool is_due(const StepStatistics& statistics) const {
+    return statistics.steps_since_state_update >= max_age;
+  }
+};
+
+/// The default schedule for `update_shift` of a preconditioner: the shift is updated when it
+/// differs too much. See `TimeStepper::add_preconditioner`.
+struct UpdateShiftIfOutdated {
+  /// Largest change of the shift since the last update, as a fraction of the shift then. The
+  /// default is that of ARKODE, a part of SUNDIALS, which compares the sizes of the steps. Here it
+  /// lets them change by a factor between 0.83 and 1.25.
+  double tolerance = 0.2;
+
+  /// Whether the shift of the next step differs too much.
+  ///
+  /// @param statistics The progress of the time stepper.
+  /// @return Whether an update is due.
+  [[nodiscard]] bool is_due(const StepStatistics& statistics) const {
+    return std::abs(statistics.shift_ratio_since_update - 1) > tolerance;
+  }
 };
 
 /// Integrates \f$\dot u = R(t, u)\f$ or \f$F(t, u, \dot u) = 0\f$ from a start time to an end time.
@@ -353,20 +397,90 @@ public:
   /// @return This stepper, to add more.
   /// @throws core::FatalError if there is one already.
   template <NonlinearSolver<detail::StepEquation<V>, V> S>
+    requires NonlinearSolver<S, detail::PreconditionedStepEquation<V>, V>
   TimeStepper& add_nonlinear_solver(S& solver) {
     if (solve_nonlinear_) core::fatal("the time stepper has a nonlinear solver already");
-    solve_nonlinear_ = [&solver](detail::StepEquation<V>& equation, V& u, const V& weights,
-                                 const V& residual_scale, StepStatistics& statistics) {
-      auto result =
-          solver.solve(equation, u,
-                       {.unknowns = &weights,
-                        .residual = &residual_scale,
-                        .max_step_length = std::numeric_limits<double>::infinity()});
-      const auto& solve = solver.last_statistics();
-      statistics.nonlinear_iterations += static_cast<std::size_t>(solve.step);
-      statistics.linear_iterations += static_cast<std::size_t>(solve.linear_iterations);
-      return std::move(result).transform_error(
-          [](auto /*error*/) { return StepError::nonlinear_solve_failed; });
+    solve_nonlinear_ = [&solver](detail::PreconditionedStepEquation<V>& preconditioned, V& u,
+                                 const V& weights, const V& residual_scale,
+                                 StepStatistics& statistics) {
+      const auto solve = [&](auto& equation) -> core::Result<void, StepError> {
+        return solver
+            .solve(equation, u,
+                   {.unknowns = &weights,
+                    .residual = &residual_scale,
+                    .max_step_length = std::numeric_limits<double>::infinity()})
+            .transform_error([](auto /*error*/) { return StepError::nonlinear_solve_failed; });
+      };
+      detail::StepEquation<V>& plain = preconditioned;
+      auto result = plain.functions.precondition ? solve(preconditioned) : solve(plain);
+      const auto& last = solver.last_statistics();
+      statistics.nonlinear_iterations_last_step = static_cast<std::size_t>(last.step);
+      statistics.linear_iterations_last_step = static_cast<std::size_t>(last.linear_iterations);
+      statistics.nonlinear_iterations += statistics.nonlinear_iterations_last_step;
+      statistics.linear_iterations += statistics.linear_iterations_last_step;
+      return result;
+    };
+    return *this;
+  }
+
+  /// Sets a preconditioner for the linear systems of an implicit method. The nonlinear solver hands
+  /// it to its linear solver.
+  ///
+  /// The stepper updates it before a solve, for the state at the start of the step with a time
+  /// derivative of 0, from which the solver starts. It does so in the first step, and then when a
+  /// schedule is due. The solver has no part in this, so a schedule of its own, such as that of
+  /// `ansatz::nonlin::NewtonSolver::set_refresh_schedule`, does not matter here.
+  ///
+  /// The schedules get the statistics with the size of the step to come. All ranks have to get the
+  /// same answers.
+  ///
+  /// ```cpp
+  /// stepper.add_preconditioner(diagonal);
+  /// stepper.add_preconditioner(diagonal, core::EverySteps(10), core::Always()); // or this
+  ///
+  /// // Or a schedule that reacts to slow solves
+  /// struct AfterHardSteps {
+  ///   bool is_due(const ode::StepStatistics& statistics) const {
+  ///     return statistics.linear_iterations_last_step > 100;
+  ///   }
+  /// };
+  /// ```
+  ///
+  /// @param preconditioner The preconditioner. This object refers to it, so it has to stay at its
+  ///   place in memory. If it has vectors, connect it to the registry as well.
+  /// @param state_schedule When to call its `update_state`, which includes `update_shift`. It is
+  ///   asked once for each step. The stepper keeps a copy.
+  /// @param shift_schedule When to call only its `update_shift`. It is asked again if a failed step
+  ///   is repeated with another size. The stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already.
+  template <Preconditioner<V> P,
+            core::Schedule<StepStatistics> StateSchedule = UpdateStateIfOutdated,
+            core::Schedule<StepStatistics> ShiftSchedule = UpdateShiftIfOutdated>
+    requires std::copy_constructible<StateSchedule> && std::copy_constructible<ShiftSchedule>
+  TimeStepper& add_preconditioner(P& preconditioner, StateSchedule state_schedule = {},
+                                  ShiftSchedule shift_schedule = {}) {
+    if (implicit_.precondition) core::fatal("the time stepper has a preconditioner already");
+    implicit_.precondition = [&preconditioner](const V& r, V& z) {
+      return preconditioner.apply(r, z);
+    };
+    if constexpr (HasStateUpdate<P, V>) {
+      updates_.state = [&preconditioner](double t, const V& u, const V& u_dot) {
+        return preconditioner.update_state(t, u, u_dot);
+      };
+    }
+    if constexpr (HasShiftUpdate<P>) {
+      updates_.shift = [&preconditioner](double shift) {
+        return preconditioner.update_shift(shift);
+      };
+    }
+    updates_.is_state_due = [schedule = std::move(state_schedule)](
+                                const StepStatistics& statistics) mutable {
+      return schedule.is_due(statistics);
+    };
+    updates_.is_shift_due = [schedule = std::move(shift_schedule)](
+                                const StepStatistics& statistics) mutable {
+      return schedule.is_due(statistics);
     };
     return *this;
   }
@@ -505,11 +619,13 @@ public:
     statistics_ = {.time = settings_.start_time};
     time_rest_ = 0;
     reduced_step_ = std::numeric_limits<double>::infinity();
+    updates_.is_missing = true;
     if (auto result = run_scheduled(u); !result) return result;
     while (statistics_.time < settings_.end_time) {
       PlannedStep planned{};
       if (auto result = step(u, planned); !result) return result;
       ++statistics_.step;
+      ++statistics_.steps_since_state_update;
       statistics_.time = planned.time;
       time_rest_ = planned.time_rest;
       if (auto result = run_scheduled(u); !result) return result;
@@ -535,6 +651,17 @@ private:
 
   /// How much longer than allowed a step may be, as a fraction of its size.
   static constexpr double rounding = 1e-6;
+
+  /// How and when the preconditioner is updated.
+  struct PreconditionerUpdates {
+    /// Updates what depends on the state. Empty if there is nothing.
+    std::function<EvaluationResult(double, const V&, const V&)> state;
+    std::function<EvaluationResult(double)> shift; ///< Updates the shift. Empty as well.
+    std::function<bool(const StepStatistics&)> is_state_due; ///< Asks the schedule for the state.
+    std::function<bool(const StepStatistics&)> is_shift_due; ///< Asks the schedule for the shift.
+    bool is_missing = true; ///< Whether both are due, whatever the schedules say.
+    double last_shift = 0;  ///< The shift of the last update.
+  };
 
   /// Where the next step ends.
   struct PlannedStep {
@@ -788,6 +915,7 @@ private:
                                std::format("a step of {} does not change the time {}", planned.dt,
                                            statistics_.time));
     }
+    ask_for_state_update(planned);
     for (bool is_repeated = false;; is_repeated = true) {
       auto result = try_step(u, planned, is_repeated);
       if (result) break;
@@ -839,6 +967,73 @@ private:
     return core::ok();
   }
 
+  /// Tells the schedules of the preconditioner how much the shift would change.
+  ///
+  /// @param planned The size of the step, and the time after it.
+  void compare_shift(const PlannedStep& planned) {
+    if (updates_.is_missing) return;
+    statistics_.shift_ratio_since_update = 1 / (planned.dt * updates_.last_shift);
+  }
+
+  /// Asks the schedule for the state of the preconditioner, once for each step. An update that is
+  /// due stays so if a try fails before it.
+  ///
+  /// @param planned The size of the first try, and the time after it.
+  void ask_for_state_update(const PlannedStep& planned) {
+    if (!implicit_.precondition) return;
+    compare_shift(planned);
+    if (updates_.is_state_due(statistics_) && updates_.state) updates_.is_missing = true;
+  }
+
+  /// Calls the updates of the preconditioner that are due before a try.
+  ///
+  /// @param u The state at the start of the step.
+  /// @param planned The size of the step, and the time after it.
+  /// @return Whether it succeeded on all ranks.
+  core::Result<void, StepError> update_preconditioner_if_due(const V& u,
+                                                             const PlannedStep& planned) {
+    if (!implicit_.precondition) return core::ok();
+    compare_shift(planned);
+    const bool is_shift_due = updates_.is_shift_due(statistics_);
+    if (updates_.is_missing) return update_preconditioner(u, planned, true);
+    if (is_shift_due) return update_preconditioner(u, planned, false);
+    return core::ok();
+  }
+
+  /// Updates the preconditioner for a step. It uses `work_[3]`.
+  ///
+  /// @param u The state at the start of the step.
+  /// @param planned The size of the step, and the time after it.
+  /// @param with_state Whether to update what depends on the state, and not only the shift.
+  /// @return Whether it succeeded on all ranks.
+  core::Result<void, StepError> update_preconditioner(const V& u, const PlannedStep& planned,
+                                                      bool with_state) {
+    const bool updates_state = with_state && updates_.state;
+    const double shift = 1 / planned.dt;
+    EvaluationResult result = core::ok();
+    if (updates_state) {
+      V& u_dot = work_[3];
+      u_dot.zero(); // The solver starts from u.
+      ++statistics_.state_updates;
+      result = std::move(result).and_also([&] { return updates_.state(planned.time, u, u_dot); });
+    }
+    if (updates_.shift) {
+      ++statistics_.shift_updates;
+      result = std::move(result).and_also([&] { return updates_.shift(shift); });
+    }
+    updates_.is_missing = true; // until all ranks have succeeded
+    if (updates_state || updates_.shift) {
+      if (auto agreed = agree(std::move(result)); !agreed) return agreed;
+    } else {
+      result.ignore();
+    }
+    updates_.is_missing = false;
+    updates_.last_shift = shift;
+    statistics_.shift_ratio_since_update = 1;
+    if (updates_state) statistics_.steps_since_state_update = 0;
+    return core::ok();
+  }
+
   /// Tries a step with `Method::backward_euler`.
   ///
   /// @param u The state, which stays as it is after a failure.
@@ -855,14 +1050,17 @@ private:
       residual_scale = static_cast<value_type>(planned.dt) * weights;
     }
 
+    auto updated = update_preconditioner_if_due(u, planned);
+    if (!updated) return updated;
+
     // After a failure, the solver leaves any state behind, so it does not work on that of the user.
     next = u;
-    detail::StepEquation<V> equation{.functions = implicit_,
-                                     .time = planned.time,
-                                     .dt = planned.dt,
-                                     .start = u,
-                                     .u_dot = work_[3],
-                                     .work = work_[4]};
+    detail::PreconditionedStepEquation<V> equation{{.functions = implicit_,
+                                                    .time = planned.time,
+                                                    .dt = planned.dt,
+                                                    .start = u,
+                                                    .u_dot = work_[3],
+                                                    .work = work_[4]}};
     auto solved = solve_nonlinear_(equation, next, weights, residual_scale, statistics_);
     statistics_.implicit_residual_evaluations += equation.counts.residual;
     statistics_.jvp_setup_evaluations += equation.counts.jvp_setup;
@@ -917,14 +1115,15 @@ private:
   /// Computes the time derivative. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, V&)> explicit_residual_;
   detail::ImplicitFunctions<V> implicit_; ///< The residual of implicit methods. Empty until added.
+  PreconditionerUpdates updates_;         ///< Those of the preconditioner. Unused without one.
   /// Computes the error weights. Empty if they follow from the settings.
   std::function<EvaluationResult(const V&, V&)> error_weights_;
   /// Computes the scale of the residual. Empty if it is that for \f$\dot u - R(t, u)\f$.
   std::function<EvaluationResult(double, const V&, const V&, V&)> residual_scale_;
   /// Calls the nonlinear solver with the scales of the unknowns and the residual, and counts its
   /// iterations. Empty if none was added.
-  std::function<core::Result<void, StepError>(detail::StepEquation<V>&, V&, const V&, const V&,
-                                              StepStatistics&)>
+  std::function<core::Result<void, StepError>(detail::PreconditionedStepEquation<V>&, V&, const V&,
+                                              const V&, StepStatistics&)>
       solve_nonlinear_;
   /// Limits the size of a step. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, double&)> time_step_limit_;
