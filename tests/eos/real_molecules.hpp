@@ -3,6 +3,7 @@
 
 #include <boost/ut.hpp>
 #include <ansatz/eos/gas_constant.hpp>
+#include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 
 #include <array>
@@ -13,6 +14,7 @@
 
 namespace real_molecules {
 
+using ansatz::linalg::SmallMatrix;
 using ansatz::linalg::SmallVector;
 
 struct Molecule {
@@ -20,7 +22,14 @@ struct Molecule {
   double critical_pressure;     // [Pa]
 };
 inline constexpr Molecule nitrogen{126.192, 3.3958e6};
+inline constexpr Molecule oxygen{154.581, 5.043e6};
 inline constexpr Molecule carbon_dioxide{304.1282, 7.3773e6};
+
+// The species of fugacity_reference.hpp as real molecules, and corrections for their pairs. Not
+// symmetric, as only the mean of both numbers of a pair counts.
+inline constexpr std::array mixture{nitrogen, oxygen, carbon_dioxide};
+inline constexpr SmallMatrix<double, 3, 3> pairs(
+    {{0, 0.05, -0.02}, {0.01, 0, 0.12}, {0.04, 0.1, 0}});
 
 // The residual Helmholtz energy at a state, as a fraction of c R T.
 template <std::size_t N>
