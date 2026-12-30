@@ -166,6 +166,36 @@ the residual is used:
 - To limit the work, set `.max_iterations` of the inner solver. With `.relative_tolerance = 0`, it uses
   that many iterations each time, unless it finds the exact solution or stops making progress.
 
+## Vectors of several blocks
+
+Some unknowns are several vectors that are solved for together, such as the solution at all nodes of
+a time slab, or the parts of a coupled problem. A `ansatz::linalg::BlockVector` holds them as its
+*blocks* and is a vector like any other, so all solvers and operators work on it. A
+`ansatz::linalg::BlockLayout` creates it:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="blocks" />
+
+- `u[k]` is one block, an ordinary `ansatz::linalg::Vector`. `u.blocks()` is a span of all of them.
+- For blocks of different sizes, give the `BlockLayout` a `std::vector` of layouts.
+- `dot` and the norms cover all blocks, and still send a single message.
+- A pass over cells takes one block at a time, as in `gather_from(u[k], map)`.
+- To solve with GMRES, include `<ansatz/linalg/block_basis.hpp>` as well.
+
+The equations of a slab connect its nodes by a small matrix, and the points in space by an operator.
+`ansatz::linalg::KroneckerOperator` is the Kronecker product of the two. This is the system for
+`u' = -A u`, where `A` is the `Conduction` from above:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="slab" />
+
+When the time step changes, call `derivative.set_matrix(1 / dt * slab.derivative())`, and compute the
+right side again, as it contains `dt` as well. Nothing has to be connected again. With an `ansatz::linalg::IdentityOperator`, the product needs no work vector. For
+equations with a mass matrix, put that in its place.
+
+If each pair of blocks has its own operator, `ansatz::linalg::BlockOperator` holds them in rows. A
+`ansatz::linalg::ZeroBlock` stands where there is none:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="grid" />
+
 ## Small vectors and matrices
 
 A kernel works with a few numbers at one point. `ansatz::linalg::SmallVector` and

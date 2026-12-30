@@ -5,6 +5,8 @@
 #include "../vector_archetypes.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <span>
 #include <string>
@@ -101,8 +103,14 @@ struct HeatCapacity {
 };
 //! [composed]
 
+#include <ansatz/linalg/block_basis.hpp>
+#include <ansatz/linalg/block_operator.hpp>
+#include <ansatz/linalg/block_vector.hpp>
 #include <ansatz/linalg/inner_solve.hpp>
+#include <ansatz/linalg/kronecker_operator.hpp>
 #include <ansatz/linalg/precision_cast.hpp>
+#include <ansatz/linalg/small_matrix.hpp>
+#include <ansatz/sbp/time_slab.hpp>
 
 namespace {
 using namespace boost::ut;
@@ -229,6 +237,83 @@ const suite<"linalg guide"> linalg_guide_suite = [] {
     storage.set_factor(2 / dt);
     expect(bool(outer.solve(a, preconditioner, b, x, 1e-12 * b.norm())));
     expect(that % x.values()[1] < 1 / (2 / dt));
+  };
+
+  tag("fn:ansatz::linalg::BlockVector") / tag("fn:ansatz::linalg::KroneckerOperator") /
+      "all nodes of a time slab are solved at once"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 100}));
+    const double dt = 0.1;
+    //! [blocks]
+    constexpr ansatz::sbp::TimeSlab<3> slab; // three points in time, in one step
+    const linalg::BlockLayout nodes(layout, slab.node_count);
+    auto u = nodes.create_vector<double>(core::Lifetime::persistent);
+    auto b = nodes.create_vector<double>(core::Lifetime::scratch);
+    registry.allocate();
+
+    // The solution before the slab, here 1 everywhere, is on the right side of the equations.
+    for (std::size_t k = 0; k < slab.node_count; ++k) {
+      std::ranges::fill(b[k].values(), slab.initial()[k] / dt);
+    }
+    //! [blocks]
+
+    //! [slab]
+    linalg::KroneckerOperator derivative(1 / dt * slab.derivative(), linalg::IdentityOperator(),
+                                         layout);
+    linalg::SmallMatrix<double, 3, 3> identity;
+    for (std::size_t k = 0; k < 3; ++k) identity[k, k] = 1;
+    linalg::SumOperator system(
+        derivative, linalg::KroneckerOperator(identity, Conduction{.c = 10}, layout), nodes);
+    linalg::Gmres solver({}, nodes);
+    registry.connect(system);
+    registry.connect(solver);
+
+    const auto result = solver.solve(system, b, u, 1e-10 * b.norm());
+    //! [slab]
+    expect(bool(result)) << fatal;
+    // The slowest wave in the rod shrinks by exp(-a t), where a is the smallest eigenvalue.
+    const double angle = 3.14159265358979 / 101;
+    const double a = 1 + 10 * 2 * (1 - std::cos(angle));
+    const auto expect_decay = [&](double step) {
+      double before = 0;
+      double after = 0;
+      for (std::size_t i = 0; i < 100; ++i) {
+        const double wave = std::sin(angle * static_cast<double>(i + 1));
+        before += wave;
+        for (std::size_t k = 0; k < 3; ++k) after += wave * slab.final()[k] * u[k].values()[i];
+      }
+      expect(approx(after / before, std::exp(-a * step), 1e-7)) << "step=" << step;
+    };
+    expect_decay(dt);
+
+    b *= 2; // it contains 1 / dt
+    derivative.set_matrix(2 / dt * slab.derivative());
+    expect(bool(solver.solve(system, b, u, 1e-10 * b.norm())));
+    expect_decay(dt / 2);
+  };
+
+  tag("fn:ansatz::linalg::BlockOperator") / "a system has one operator for each pair of parts"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::Layout layout(registry.create_layout({.owned = 100}));
+    registry.allocate();
+    //! [grid]
+    // Two rods, one after the other in the vector. The second one also gets heat from the first.
+    const linalg::BlockLayout rods(layout, 2);
+    const Conduction conduction{.c = 10};
+    linalg::BlockOperator both(
+        rods, linalg::BlockRow(conduction, linalg::ZeroBlock()),
+        linalg::BlockRow(linalg::ScaledOperator(-0.5, linalg::IdentityOperator()), conduction));
+    registry.connect(both);
+    //! [grid]
+    auto x = rods.create_vector<double>(core::Lifetime::scratch);
+    auto y = rods.create_vector<double>(core::Lifetime::scratch);
+    for (auto& rod : x.blocks()) std::ranges::fill(rod.values(), 1.0);
+    expect(bool(both.apply(x, y)));
+    expect(that % y[0].values()[50] == 1.0);
+    expect(that % y[1].values()[50] == 0.5);
+    expect(that % y[1].values()[0] == 10.5);
   };
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "the size can change during a run"_test = [] {
