@@ -32,6 +32,9 @@ namespace ansatz::linalg {
 /// `basis[j]` is a `Vector` to read from. It can be given to an operator, and its ghost values can
 /// be refreshed. Only `set` changes it.
 ///
+/// `multi_dot` and `Vector::add_scaled_basis` combine a vector with many of the basis at once. That
+/// is faster than a loop over the vectors, as main memory is used less.
+///
 /// The numbers may be less precise than those of the vectors that it works with, to save memory
 /// and time.
 ///
@@ -147,6 +150,8 @@ public:
 
 private:
   friend class Layout<B, C>;
+  template <core::RealNumber, core::Backend, core::Communication>
+  friend class Vector;
 
   /// Makes a basis of vectors that lie in one block.
   ///

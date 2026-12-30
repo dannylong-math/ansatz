@@ -147,7 +147,7 @@ ansatz_test(guides/core_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core
 ansatz_test(guides/linalg_small_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
 
 if(ANSATZ_ALPAKA)
-  ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka)
+  ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka ansatz::linalg)
 else()
   message(STATUS "Leaving out alpaka_tests.cpp, as ANSATZ_ALPAKA is off")
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests alpaka_tests.cpp)

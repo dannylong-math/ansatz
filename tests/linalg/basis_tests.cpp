@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -232,6 +233,57 @@ const suite<"basis"> basis_suite = [] {
     expect(that % count_allocations([&] { n.basis.multi_dot(n.x, products); }) == 0);
   };
 
+  tag("fn:ansatz::linalg::Vector::add_scaled_basis") / "adds a multiple of each vector"_test =
+      []<class Types>() {
+        for (const LocalIndex size : sizes) {
+          for (const int count : counts) {
+            Numbers<std::tuple_element_t<0, Types>, std::tuple_element_t<1, Types>> n(size, count);
+            std::vector<double> coefficients(static_cast<std::size_t>(count));
+            std::iota(coefficients.begin(), coefficients.end(), 1.0);
+            n.x.add_scaled_basis(coefficients, n.basis);
+            // i plus the sum of (j + 1) (j + i) for all j below the count.
+            const double sum = 0.5 * count * (count + 1.0);
+            const double constant = count * (count + 1.0) * (count - 1.0) / 3;
+            bool all_equal = true;
+            for (LocalIndex i = 0; i < size; ++i) {
+              all_equal = all_equal and
+                          static_cast<double>(n.x.values()[static_cast<std::size_t>(i)]) == constant + i * (sum + 1);
+            }
+            expect(all_equal) << "size=" << size << "count=" << count;
+            const auto ghosts = n.x.values().subspan(n.x.owned_values().size());
+            expect(std::ranges::count(ghosts, 1e9F) == std::ssize(ghosts)) << "they are left alone";
+          }
+        }
+      } | Precisions{};
+
+  tag("fn:ansatz::linalg::Vector::add_scaled_basis") / "is one loop that allocates nothing"_test = [] {
+    Numbers<double, double> n(3000, 40);
+    const std::vector<double> coefficients(35, 1.0);  // for the first vectors of the basis
+    const int loops_before = n.context.backend().log->loops;
+    expect(that % count_allocations([&] { n.x.add_scaled_basis(coefficients, n.basis); }) == 0);
+    expect(that % n.context.backend().log->loops == loops_before + 1);
+    expect(that % n.context.backend().log->last_loop_size > 1) << "all vectors of a chunk come before the next one";
+    expect(that % n.context.backend().log->last_loop_size < 3000);
+    expect(that % n.context.backend().log->finished_loops == loops_before + 1);
+    expect(that % n.x.values()[2] == 667.0) << "2 + the sum of (j + 2) for all j below 35";
+    n.x.add_scaled_basis({}, n.basis);
+    expect(that % n.x.values()[2] == 667.0) << "without coefficients nothing changes";
+  };
+
+  tag("fn:ansatz::linalg::Vector::add_scaled_basis") / "works in the higher precision"_test = [] {
+    Numbers<float, double> n(1, 1);
+    n.x.values()[0] = 1;
+    n.basis.set(0, 1, n.x);
+    n.x.add_scaled_basis(std::array{0x1p-40}, n.basis);
+    expect(that % n.x.values()[0] == 1 + 0x1p-40);
+
+    Numbers<double, float> m(1, 1);
+    m.x.values()[0] = 1;
+    m.basis.set(0, 1 + 0x1p-30, m.x);
+    m.x.add_scaled_basis(std::array{-1.0}, m.basis);
+    expect(that % m.x.values()[0] == -0x1p-30F) << "the difference is rounded, not the term";
+  };
+
   tag("fn:ansatz::linalg::Basis") / "follows its layout and can be moved"_test = [] {
     const core::Context context;
     core::MemoryRegistry registry(context);
@@ -257,7 +309,7 @@ const suite<"basis"> basis_suite = [] {
         const linalg::Layout layout(registry.create_layout({.owned = 2}));
         const linalg::Layout other(registry.create_layout({.owned = 2}));
         linalg::Basis basis = layout.create_basis<double>(3);
-        const auto x = other.create_vector<double>(Lifetime::scratch);
+        auto x = other.create_vector<double>(Lifetime::scratch);
         registry.allocate();
         use(basis, x);
       };
@@ -272,6 +324,13 @@ const suite<"basis"> basis_suite = [] {
     expect_asserts("more products than", run([](auto& basis, auto& /*x*/) {
                      std::array<double, 4> products{};
                      basis.multi_dot(basis[0], products);
+                   }));
+    expect_asserts("a different layout", run([](auto& basis, auto& x) {
+                     x.add_scaled_basis(std::array{1.0}, basis);
+                   }));
+    expect_asserts("more coefficients than", run([](auto& basis, auto& /*x*/) {
+                     auto y = basis.layout().template create_vector<double>(Lifetime::scratch);
+                     y.add_scaled_basis(std::array{1.0, 1.0, 1.0, 1.0}, basis);
                    }));
     expect_asserts("moved from", run([](auto& basis, auto& /*x*/) {
                      const linalg::Basis moved = take(basis);

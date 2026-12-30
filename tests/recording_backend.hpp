@@ -23,6 +23,7 @@ struct RecordingBackend {
     int finished_loops = 0;                                            // how many were waited for
     int reductions = 0;                                                // how many were started
     ansatz::core::LocalIndex last_reduction_size = 0;                  // how many indices it had
+    ansatz::core::LocalIndex last_loop_size = 0;                       // how many indices it had
     int copies = 0;                                                    // how many were started
     int finished_copies = 0;                                           // how many were waited for
     bool released_in_use = false;                                      // while loops may still run
@@ -63,6 +64,7 @@ struct RecordingBackend {
   template <class Body>
   void for_each(ansatz::core::IndexRange range, const Body& body) const {
     ++log->loops;
+    log->last_loop_size = range.end - range.begin;
     serial.for_each(range, body);
   }
   template <class T, class Combine, class Transform>
