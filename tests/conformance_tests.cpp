@@ -8,6 +8,8 @@
 #include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/core/vector.hpp>
+#include <ansatz/eos/concepts.hpp>
+#include <ansatz/eos/constant_heat_capacity.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/linalg/vector.hpp>
@@ -15,6 +17,7 @@
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
+namespace eos = ansatz::eos;
 namespace linalg = ansatz::linalg;
 
 static_assert(core::Vector<linalg::Vector<double>>);
@@ -30,6 +33,9 @@ static_assert(core::NumberArray<linalg::SmallVector<double, 3>>);
 static_assert(core::NumberArray<linalg::SmallVector<core::Simd<float, 8>, 3>>);
 static_assert(core::NumberMatrix<linalg::SmallMatrix<double, 3, 2>>);
 static_assert(core::NumberMatrix<linalg::SmallMatrix<core::Simd<float, 8>, 3, 2>>);
+
+static_assert(eos::IdealModel<eos::ConstantHeatCapacity<1>>);
+static_assert(eos::IdealModel<eos::ConstantHeatCapacity<3>>);
 
 const suite<"conformance"> conformance_suite = [] {
   "every type satisfies its concepts"_test = [] { expect(true) << "or this does not compile"; };
