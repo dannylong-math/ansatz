@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -52,13 +53,51 @@ struct NeighborOnNode {
   core::LocalIndex first_ghost = 0;      // its first ghost entry that this rank owns
 };
 
+// Where a rank reads its ghost values if it does not copy them.
+struct GhostPlaces {
+  // What they depend on. A change of the size can change both.
+  std::vector<core::LocalIndex> begins; // see core::detail::NodeParts
+  core::LocalIndex components = 0;
+  // For each ghost value, how many values behind the first one of this rank it is. This is the same
+  // in all vectors over a layout, whatever their type, and in all those of a basis.
+  std::vector<core::LocalIndex> places;
+};
+
 // The neighbors of a layout, checked and in order of their rank.
 struct GhostPattern {
   core::LocalIndex owned = 0; // sizes of the layout that it was made for
   core::LocalIndex ghost = 0;
   std::vector<GhostNeighbor> neighbors;
   std::vector<NeighborOnNode> on_node; // for each of the neighbors
+  mutable GhostPlaces in_place{};      // found when they are first needed
 };
+
+// Finds the places of the ghost values, once after each change of the layout.
+[[nodiscard]] inline std::span<const core::LocalIndex>
+find_ghost_places(const GhostPattern& pattern, const core::detail::NodeParts& parts,
+                  core::LocalIndex components) {
+  GhostPlaces& found = pattern.in_place;
+  if (found.components == components && found.begins == parts.begins) return found.places;
+  found = {.begins = parts.begins, .components = components, .places = {}};
+  found.places.resize(static_cast<std::size_t>(pattern.ghost) *
+                      static_cast<std::size_t>(components));
+  const core::LocalIndex here = parts.begins[static_cast<std::size_t>(parts.node->rank())];
+  for (std::size_t i = 0; i < pattern.neighbors.size(); ++i) {
+    const auto& [place, sources, first_ghost] = pattern.on_node[i];
+    const core::IndexRange ghosts = pattern.neighbors[i].receive;
+    // Messages from other nodes go to the ghost entries of this rank.
+    const bool is_on_node = place >= 0;
+    const core::LocalIndex begin =
+        is_on_node ? parts.begins[static_cast<std::size_t>(place)] - here : 0;
+    auto next = found.places.begin() + std::ptrdiff_t{ghosts.begin - pattern.owned} * components;
+    for (core::LocalIndex ghost = ghosts.begin; ghost < ghosts.end; ++ghost) {
+      const core::LocalIndex entry =
+          is_on_node ? sources[static_cast<std::size_t>(ghost - ghosts.begin)] : ghost;
+      for (core::LocalIndex c = 0; c < components; ++c) *next++ = begin + entry * components + c;
+    }
+  }
+  return found.places;
+}
 
 inline void check_sent_entries(const GhostNeighbor& neighbor, core::LocalIndex owned) {
   for (const core::LocalIndex entry : neighbor.send) {
@@ -194,12 +233,29 @@ template <core::RealNumber T>
   return start;
 }
 
+// The same for the values of the entries that are sent to other ranks, or read by them.
+template <core::RealNumber T>
+[[nodiscard]] std::uint64_t checksum_of_sent(const GhostPattern& pattern, const T* values,
+                                             std::size_t components) {
+  std::uint64_t sum = 0;
+  for (const GhostNeighbor& neighbor : pattern.neighbors) {
+    for (const core::LocalIndex entry : neighbor.send) {
+      const T* const first = values + (static_cast<std::size_t>(entry) * components);
+      sum = checksum(sum, std::span<const T>(first, components));
+    }
+  }
+  return sum;
+}
+
 } // namespace detail
 
 /// An exchange of ghost values that was started, and may not be done yet.
 ///
 /// `Vector::start_refresh_ghosts` and `Vector::start_combine_ghosts` return one. The vector has to
 /// exist, and keep its size, until the exchange is done. It may be moved.
+///
+/// The one from `Vector::start_reading` is only done at its end. Until then, this rank may read
+/// values of others.
 ///
 /// @tparam T Type of the numbers.
 /// @tparam C Type of the communication.
@@ -211,7 +267,10 @@ public:
   GhostExchange& operator=(GhostExchange&&) = delete;
 
   /// Finishes the exchange if nobody did, as other ranks count on it.
-  ~GhostExchange() { wait(); }
+  ~GhostExchange() {
+    wait();
+    if (fixed_ != nullptr && fixed_->reading != nullptr) fixed_->end_reading();
+  }
 
   /// Returns once the ghost values, or the values combined with them, are there. Does nothing
   /// when called again.
@@ -226,6 +285,11 @@ public:
   void wait() {
     Work& work = fixed_ != nullptr ? *fixed_ : work_;
     if (work.is_exchanging == nullptr) return;
+    if (work.reading != nullptr) {
+      work.reading->wait();
+      work.wait_for_messages();
+      return; // the end of this object ends the exchange
+    }
     work.finish();
     fixed_.reset();
   }
@@ -254,6 +318,10 @@ private:
     std::optional<Pending> messages{};                   ///< Those between nodes, once started.
     /// Orders the copies between ranks that share memory. Empty if they do not.
     std::unique_ptr<core::detail::SharedCopy> copy{};
+    /// Who may read the vector where it is. Null if ghost values are copied.
+    core::detail::ArrayReaders* readers = nullptr;
+    /// Orders reads and writes without copies. Null if ghost values are copied.
+    std::unique_ptr<core::detail::SharedRead> reading{};
     std::uint64_t checksum_at_start = 0; ///< Of what others read. Unused without assertions.
 
     /// Starts to exchange the values.
@@ -274,6 +342,9 @@ private:
 
     /// Copies ghost values from their owners on this node.
     void copy_from_node();
+
+    /// Says that this rank reads no more, and leaves the end of the others to the next change.
+    void end_reading();
 
     /// Computes a checksum of the values that other ranks read during the exchange.
     ///
@@ -352,7 +423,9 @@ void GhostExchange<T, C>::Work::start(const C& communication) {
                            : core::comm::Neighbor<T>{rank, packed, ghosts});
   }
   messages.emplace(communication.start_exchange(list));
-  if (values.node != nullptr) {
+  if (readers != nullptr) {
+    reading = values.node->start_read(values.memory);
+  } else if (values.node != nullptr) {
     copy = values.node->start_copy(values.memory, [this] { take_values(); });
   }
   *is_exchanging = true;
@@ -391,13 +464,22 @@ std::uint64_t GhostExchange<T, C>::Work::checksum_of_read_values() const {
                                                   static_cast<std::size_t>(pattern->ghost) *
                                                       components));
   }
-  std::uint64_t sum = 0;
-  for (const GhostNeighbor& neighbor : pattern->neighbors) {
-    for (const core::LocalIndex entry : neighbor.send) {
-      sum = detail::checksum(sum, std::span<const T>(at(entry), components));
+  return detail::checksum_of_sent<T>(*pattern, values.own, components);
+}
+
+template <core::RealNumber T, core::Communication C> void GhostExchange<T, C>::Work::end_reading() {
+  reading->end();
+  *is_exchanging = false;
+  is_exchanging.reset();
+  std::function<void()> check;
+#ifndef NDEBUG
+  check = [pattern = pattern, own = values.own, count = components, at_start = checksum_at_start] {
+    if (detail::checksum_of_sent<T>(*pattern, own, count) != at_start) {
+      detail::fail_change_in_exchange();
     }
-  }
-  return sum;
+  };
+#endif
+  readers->add(std::move(reading), std::move(check));
 }
 
 template <core::RealNumber T, core::Communication C>

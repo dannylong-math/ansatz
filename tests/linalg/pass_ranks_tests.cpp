@@ -50,6 +50,7 @@ using Box = std::array<core::GlobalIndex, 2>;
 // With the second one, some of 3 or 4 ranks have no cells.
 constexpr Box large{7, 5};
 constexpr Box tiny{2, 1};
+constexpr std::array with_shared_memory{core::Sharing::shared_copy, core::Sharing::in_place};
 
 // The first of the two values at each node.
 template <class Nodes>
@@ -256,8 +257,8 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
   };
 
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::Sharing") /
-      "results do not depend on how ranks share, bit by bit"_test = [] {
-    constexpr core::LayoutOptions shared{.sharing = core::Sharing::shared_copy};
+      "results do not depend on how ranks share, bit by bit"_test = [](core::Sharing sharing) {
+    const core::LayoutOptions shared{.sharing = sharing};
     const auto expect_same = [](const std::vector<double>& got, const std::vector<double>& want,
                                 int nodes) {
       const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
@@ -274,7 +275,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       // Without MPI, nobody can share, and nothing else changes.
       expect_same(diffuse<Single>(cells, shared), diffuse<Single>(cells), 0);
     }
-  };
+  } | with_shared_memory;
 
   // MPI libraries before version 4 do not know sockets. With others it depends on the library, and
   // on how the ranks were started.
@@ -297,8 +298,8 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
   };
 
   tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::Sharing") /
-      "only ranks on other nodes send messages"_test = [] {
-    constexpr core::LayoutOptions shared{.sharing = core::Sharing::shared_copy};
+      "only ranks on other nodes send messages"_test = [](core::Sharing sharing) {
+    const core::LayoutOptions shared{.sharing = sharing};
     for (const int nodes : {1, 2, 4}) {
       const Grid<PretendedNodes> grid(large, shared, PretendedNodes(nodes));
       const auto u = grid.on_nodes(wave);
@@ -319,7 +320,7 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       expect(that % *ranks.messages == 2 * static_cast<std::size_t>(elsewhere))
           << "once for u and once for the results, nodes=" << nodes;
     }
-  };
+  } | with_shared_memory;
 
   tag("fn:ansatz::core::run_pass") / "exchanges each field once"_test = [] {
     const Grid<RecordingCommunication<Mpi>> grid(large);

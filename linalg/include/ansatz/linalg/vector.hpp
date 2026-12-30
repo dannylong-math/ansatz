@@ -288,6 +288,37 @@ public:
   /// @pre No other exchange of this vector is on its way.
   GhostExchange<T, C> start_refresh_ghosts() const { return start_exchange(std::nullopt); }
 
+  /// Starts to get ghost values for a loop that finds them with `ghost_places`.
+  ///
+  /// `ansatz::core::run_pass` uses it, so programs do not have to. With `core::Sharing::in_place`,
+  /// ghost values from the same node are not copied: the loop reads them where their owners have
+  /// them. Otherwise it is the same as `start_refresh_ghosts`.
+  ///
+  /// The loop starts after `wait()`, and ends before the object that is returned. Then the owners
+  /// can change their values. Until then, a rank only starts to read other vectors or to refresh
+  /// them, and waits only for these. Otherwise ranks could wait for each other forever.
+  ///
+  /// @return Waits for the ghost values. Its end says that this rank reads them no more.
+  /// @throws core::FatalError if the layout does not know where its ghost values come from.
+  /// @pre No other exchange of this vector is on its way.
+  GhostExchange<T, C> start_reading() const {
+    if (!core::detail::NodeAccess::reads_in_place(layout_)) return start_refresh_ghosts();
+    core::detail::ArrayReaders& readers = core::detail::NodeAccess::readers(array_);
+    readers.wait(); // for those of the last time, as there is one place to remember them
+    return start_exchange(std::nullopt, &readers);
+  }
+
+  /// Where to read each ghost value after `start_reading`.
+  ///
+  /// @return For each ghost value, how many numbers behind the first one of `values()` it is, or in
+  ///   front of it if negative. Empty if all are in `values()`. Valid until the layout changes.
+  /// @throws core::FatalError if the layout does not know where its ghost values come from.
+  [[nodiscard]] std::span<const core::LocalIndex> ghost_places() const {
+    if (!core::detail::NodeAccess::reads_in_place(layout_)) return {};
+    return detail::find_ghost_places(*layout_.ghosts(), core::detail::NodeAccess::parts(layout_),
+                                     layout_.shape().components);
+  }
+
   /// Gives the ghost entries values that change nothing in `combine_ghosts`.
   ///
   /// Call it before the first loop that writes results to ghost entries, as they may hold copies of
@@ -324,7 +355,10 @@ public:
   /// @return Waits for the values, and then combines them.
   /// @throws core::FatalError if the layout does not know whom its ghost entries belong to.
   /// @pre No other exchange of this vector is on its way.
-  GhostExchange<T, C> start_combine_ghosts(core::Combine combine) { return start_exchange(combine); }
+  GhostExchange<T, C> start_combine_ghosts(core::Combine combine) {
+    core::detail::NodeAccess::readers(array_).wait(); // as this changes the values
+    return start_exchange(combine);
+  }
 
   /// @}
 
@@ -640,14 +674,18 @@ private:
   /// Starts to exchange ghost values.
   ///
   /// @param combine How they change the values of the owner, or nothing to replace them.
+  /// @param readers Remembers who reads this vector, if ranks read it without a copy.
   /// @return Waits for the exchange.
-  [[nodiscard]] GhostExchange<T, C> start_exchange(std::optional<core::Combine> combine) const {
+  [[nodiscard]] GhostExchange<T, C>
+  start_exchange(std::optional<core::Combine> combine,
+                 core::detail::ArrayReaders* readers = nullptr) const {
     return GhostExchange<T, C>(layout_.context().communication(),
                                {.pattern = layout_.ghosts(),
                                 .values = core::detail::NodeAccess::values(array_),
                                 .components = static_cast<std::size_t>(layout_.shape().components),
                                 .combine = combine,
-                                .is_exchanging = is_exchanging_});
+                                .is_exchanging = is_exchanging_,
+                                .readers = readers});
   }
 
   /// Adds one part over all ranks.
