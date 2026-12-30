@@ -2,6 +2,8 @@
 #pragma once
 
 #include <boost/ut.hpp>
+#include <ansatz/core/backend.hpp>
+#include <ansatz/core/communication.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
@@ -17,10 +19,12 @@
 #include <ansatz/tensor/cell_evaluator.hpp>
 #include <ansatz/tensor/point_fields.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <utility>
 #include <vector>
 
 namespace flow_on_box {
@@ -46,14 +50,17 @@ mesh::CartesianMesh<D> box(core::GlobalIndex cells_per_side) {
 }
 
 // The state, its time derivative, and the residual between them. The mesh has to outlive it.
-template <class Physics, int D, int Order>
+template <class Physics, int D, int Order, class C = core::comm::Single>
 class Flow {
 public:
   using T = Physics::value_type;
+  using Vector = linalg::Vector<T, core::backend::Serial, C>;
   static constexpr std::size_t components = D + 2;
 
-  Flow(const mesh::CartesianMesh<D>& cells, const Physics& physics)
-      : cells_(&cells), space_(cells), residual_(physics, space_, layout_) {
+  Flow(const mesh::CartesianMesh<D>& cells, const Physics& physics, C communication = {})
+      : cells_(&cells), space_(cells),
+        context_(core::backend::Serial(), std::move(communication)),
+        residual_(physics, space_, layout_) {
     registry_.connect(residual_);
     registry_.allocate();
   }
@@ -68,6 +75,8 @@ public:
   }
 
   // For a stepper that is created elsewhere, such as an implicit one.
+  [[nodiscard]] const auto& context() const { return context_; }
+  [[nodiscard]] const auto& space() const { return space_; }
   [[nodiscard]] auto& registry() { return registry_; }
   [[nodiscard]] const auto& layout() const { return layout_; }
   [[nodiscard]] auto& residual() { return residual_; }
@@ -87,8 +96,8 @@ public:
     boost::ut::expect(stepper.statistics().step == static_cast<std::size_t>(steps));
   }
 
-  // The square root of the integral of the squared error, with two points more than nodes in each
-  // direction.
+  // On one rank, the square root of the integral of the squared error, with two points more than
+  // nodes in each direction.
   [[nodiscard]] State<D> error(const auto& exact) const {
     using Rule = ansatz::tensor::LagrangeBasis<sbp::Lobatto, Order + 1, sbp::Gauss, Order + 3>;
     const ansatz::tensor::CellEvaluator<Rule, D, D + 2, double> evaluator(cells_->cell_size());
@@ -112,18 +121,18 @@ public:
     return sum;
   }
 
-  // The integral of each component, with the rule of the nodes.
-  [[nodiscard]] State<D> totals() const {
-    const ansatz::tensor::CellEvaluator<Line, D, D + 2, double> evaluator(cells_->cell_size());
+  // The sum of each component over the nodes of all ranks, times the diagonal mass matrix. That is
+  // its integral.
+  [[nodiscard]] State<D> totals() {
+    Vector one = layout_.template create_vector<T>(core::Lifetime::persistent);
+    Vector inverse_mass = layout_.template create_vector<T>(core::Lifetime::persistent);
+    std::ranges::fill(one.values(), T(1));
+    boost::ut::expect(static_cast<bool>(residual_.divide_by_mass(one, inverse_mass)));
     State<D> sum{};
-    for (core::LocalIndex cell = 0; cell < cells_->owned_cells().end; ++cell) {
-      for (int i = 0; i < cell_nodes; ++i) {
-        const auto first = static_cast<std::size_t>(space_.index_map()(cell, i));
-        for (std::size_t c = 0; c < components; ++c) {
-          sum[c] += evaluator.weight(static_cast<std::size_t>(i)) * u_.values()[first + c];
-        }
-      }
+    for (std::size_t i = 0; i < u_.owned_values().size(); ++i) {
+      sum[i % components] += u_.owned_values()[i] / inverse_mass.owned_values()[i];
     }
+    context_.communication().sum(sum);
     return sum;
   }
 
@@ -159,12 +168,13 @@ private:
 
   const mesh::CartesianMesh<D>* cells_;
   Space space_;
-  core::Context<> context_;
-  core::MemoryRegistry<> registry_{context_};
-  linalg::Layout<> layout_{registry_.create_layout(space_.shape())};
-  linalg::Vector<T> u_ = layout_.template create_vector<T>(core::Lifetime::persistent);
-  linalg::Vector<T> u_dot_ = layout_.template create_vector<T>(core::Lifetime::scratch);
-  phys::CellResidual<Physics, Space> residual_;
+  core::Context<core::backend::Serial, C> context_;
+  core::MemoryRegistry<core::backend::Serial, C> registry_{context_};
+  linalg::Layout<core::backend::Serial, C> layout_{registry_.create_layout(space_.shape()),
+                                                   space_.ghost_neighbors()};
+  Vector u_ = layout_.template create_vector<T>(core::Lifetime::persistent);
+  Vector u_dot_ = layout_.template create_vector<T>(core::Lifetime::scratch);
+  phys::CellResidual<Physics, Space, core::backend::Serial, C> residual_;
 };
 
 }  // namespace flow_on_box
