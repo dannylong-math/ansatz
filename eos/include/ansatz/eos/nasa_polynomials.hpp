@@ -19,16 +19,17 @@
 
 namespace ansatz::eos::detail {
 
-// Data of one species. The coefficients of each range are those of the class Nasa7.
+// Data of one species. The coefficients of each range are those of the class Nasa9.
 template <std::size_t Ranges> struct NasaSpecies {
   double molar_mass;
   double reference_pressure;
   std::array<double, Ranges + 1> temperatures;
-  std::array<std::array<double, 7>, Ranges> coefficients;
+  std::array<std::array<double, 9>, Ranges> coefficients;
 };
 
-// Ideal gas whose heat capacities are polynomials, others in each range of temperatures.
-template <std::size_t N, std::size_t Ranges> class NasaPolynomials {
+// Ideal gas whose heat capacities are polynomials, others in each range of temperatures. The terms
+// 1 / T^2 and 1 / T of a heat capacity only count if HasInverse is set.
+template <std::size_t N, std::size_t Ranges, bool HasInverse> class NasaPolynomials {
 public:
   explicit NasaPolynomials(const std::array<NasaSpecies<Ranges>, N>& species) {
     for (std::size_t i = 0; i < N; ++i) {
@@ -39,7 +40,7 @@ public:
       upper_ = std::min(upper_, s.temperatures.back());
       for (std::size_t range = 0; range < Ranges; ++range) {
         if (range > 0) boundaries_[range - 1][i] = s.temperatures[range];
-        const Factors factors = energy_factors(s.coefficients[range], s.reference_pressure);
+        const auto factors = energy_factors(s.coefficients[range], s.reference_pressure);
         for (std::size_t k = 0; k < terms; ++k) factors_[range][i][k] = factors[k];
       }
     }
@@ -67,8 +68,10 @@ public:
     }
     const Real log_T = core::log(T);
     const Real powers = sums[3] + T * (sums[4] + T * (sums[5] + T * sums[6]));
-    return sums[0] + T * (sums[1] * (1 - log_T) + sums[2] + T * powers +
-                          Real(gas_constant) * mixing(rho));
+    Real energy = sums[0] + T * (sums[1] * (1 - log_T) + sums[2] + T * powers +
+                                 Real(gas_constant) * mixing(rho));
+    if constexpr (HasInverse) energy += sums[7] * log_T + sums[8] / T;
+    return energy;
   }
 
   template <core::Number Real> ANSATZ_FUNCTION auto is_valid(const Real& T) const {
@@ -77,25 +80,28 @@ public:
 
 private:
   // The energy per mole is the sum of these terms, each with a factor:
-  // 1, T (1 - ln T), T, T^2, T^3, T^4, T^5.
-  static constexpr std::size_t terms = 7;
+  // 1, T (1 - ln T), T, T^2, T^3, T^4, T^5, ln T, 1 / T.
+  static constexpr std::size_t terms = HasInverse ? 9 : 7;
   using Factors = std::array<double, terms>;
 
   // From h - T s - R T, where the entropy is that at a concentration of 1 mol/m^3.
-  static Factors energy_factors(const std::array<double, 7>& a, double reference_pressure) {
-    Factors factors{a[5],
-                    a[0] - 1,
-                    -a[6] - std::log(reference_pressure / gas_constant),
-                    -a[1] / 2,
-                    -a[2] / 6,
-                    -a[3] / 12,
-                    -a[4] / 20};
+  static std::array<double, 9> energy_factors(const std::array<double, 9>& a,
+                                              double reference_pressure) {
+    std::array<double, 9> factors{a[1] + a[7],
+                                  a[2] - 1,
+                                  -a[8] - std::log(reference_pressure / gas_constant),
+                                  -a[3] / 2,
+                                  -a[4] / 6,
+                                  -a[5] / 12,
+                                  -a[6] / 20,
+                                  a[1],
+                                  -a[0] / 2};
     for (double& factor : factors) factor *= gas_constant;
     return factors;
   }
 
-  static double reduced_heat_capacity(const std::array<double, 7>& a, double T) {
-    return a[0] + T * (a[1] + T * (a[2] + T * (a[3] + T * a[4])));
+  static double reduced_heat_capacity(const std::array<double, 9>& a, double T) {
+    return (a[0] / T + a[1]) / T + a[2] + T * (a[3] + T * (a[4] + T * (a[5] + T * a[6])));
   }
 
   static void check(std::size_t i, const NasaSpecies<Ranges>& s) {

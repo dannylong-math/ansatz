@@ -7,6 +7,7 @@
 #include <ansatz/eos/nasa_polynomials.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <limits>
@@ -129,13 +130,16 @@ private:
   converted(const std::array<Nasa7Species, N>& species) {
     std::array<detail::NasaSpecies<2>, N> all;
     for (std::size_t i = 0; i < N; ++i) {
-      const auto& [molar_mass, reference_pressure, temperatures, coefficients] = species[i];
-      all[i] = {molar_mass, reference_pressure, temperatures, coefficients};
+      const Nasa7Species& s = species[i];
+      all[i] = {s.molar_mass, s.reference_pressure, s.temperatures, {}};
+      for (std::size_t range = 0; range < 2; ++range) {
+        std::ranges::copy(s.coefficients[range], all[i].coefficients[range].begin() + 2);
+      }
     }
     return all;
   }
 
-  detail::NasaPolynomials<N, 2> polynomials_; ///< Energies in both ranges.
+  detail::NasaPolynomials<N, 2, false> polynomials_; ///< Energies in both ranges.
 };
 
 } // namespace ansatz::eos

@@ -115,12 +115,16 @@ const suite<"valid states"> valid_states_suite = [] {
 
   // At 299 K, only the nitrogen that is missing in the second state has no data.
   tag("fn:ansatz::eos::EquationOfState::is_valid") / tag("fn:ansatz::eos::Nasa7::is_valid") /
+      tag("fn:ansatz::eos::Nasa9::is_valid") /
       "rejects temperatures outside of the tables"_test = []<class Real>() {
     const auto gas = fluids::Nasa7Mixture::gas();
     const SmallVector<double, 3> good{30, 8, 2};
     expect_answer<Real>(false, gas, good, good, 299.999, "too cold");
     expect_answer<Real>(false, gas, good, {0, 8, 2}, 299.999, "too cold for a missing species");
     expect_answer<Real>(false, gas, good, good, 3500.001, "too hot");
+    const auto hot = fluids::Nasa9Mixture::gas();
+    expect_answer<Real>(false, hot, good, good, 199.999, "too cold");
+    expect_answer<Real>(false, hot, good, good, 20000.01, "too hot");
   } | all_types{};
 
   tag("fn:ansatz::eos::EquationOfState::is_valid") / "asks both parts of the fluid"_test =
