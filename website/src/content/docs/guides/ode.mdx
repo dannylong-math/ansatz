@@ -1,0 +1,131 @@
+---
+title: ode
+description: Integration in time with explicit and implicit steps, and with a number of unknowns that can change.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::ode::TimeStepper` takes a state from a start time to an end time. You supply functions that
+describe the equation, and `ansatz::ode::Method` chooses how to step:
+
+| Method | Order | Each step |
+| --- | --- | --- |
+| `ssprk3` | 3 | evaluates the time derivative three times. It has to be small enough to be stable. |
+| `backward_euler` | 1 | solves an equation. Stability does not limit its size. |
+| `radau_slab` | up to 2n - 1 | the same for the states at n times of the step together. |
+
+The example is the temperature `u` in a rod where a reaction releases heat: `u' = u_xx + e^u`, with
+`u = 0` at both ends.
+
+## Explicit steps
+
+An explicit method needs one function, which computes the time derivative:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="explicit-residual" />
+
+All functions here return `core::ok()`, or `core::recoverable(...)` if they cannot compute their result.
+The output of a residual or a product is 0 before each call, so the function can add to it. The stepper
+creates its vectors when it is connected to the registry. The guide of
+[`linalg`](/ansatz/guides/linalg/) shows how to create `registry`, `layout` and the vector `u`:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="explicit" />
+
+`stepper.statistics()` has the number of steps, of evaluations and more.
+
+### Size of the steps
+
+Each step has the size `.time_step`, unless `add_time_step_limit` asks for a smaller one:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="limit" />
+
+On several ranks, the smallest limit counts.
+
+### Functions that run after a step
+
+<CppSnippet file="guides/ode_tests.cpp" tag="postprocessors" />
+
+- `add_stage_postprocessor` and `add_step_postprocessor` take functions that may change the new state,
+  for example to keep it positive. They can run again for an earlier time, so they must not write files.
+- `add_postprocessor` takes functions that only read the state, for output. A
+  [schedule](/ansatz/guides/core/#schedules) says when. Steps end exactly at the times that it asks for.
+
+### Failed steps
+
+If a step fails, the stepper goes back to the state before it and tries a quarter of the size. The next
+steps grow back slowly. `ansatz::ode::TimeStepperSettings` has the numbers. If the smallest step fails too, the
+run ends with a `ansatz::core::FatalError`.
+
+`solve` returns a failure if a smaller step cannot help, for example if a function for output fails. To
+find a bad state in time, check it in `add_step_postprocessor`, as above.
+
+## Implicit steps
+
+Implicit methods take the equation as a residual that is 0 for the solution, and a function for the
+product of its Jacobian with a vector. Neither depends on the method or the size of the step:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="implicit-residual" />
+
+`ansatz::core::jvp` can calculate the product with Enzyme.
+
+Each step needs a nonlinear solver, which needs a linear one, see
+[`nonlin`](/ansatz/guides/nonlin/). Create both with `slab_layout()`, and they work for each implicit method:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="implicit" />
+
+The headers are `<ansatz/linalg/gmres.hpp>`, `<ansatz/linalg/block_basis.hpp>` and
+`<ansatz/nonlin/newton_solver.hpp>`.
+
+- `.relative_tolerance` and `.absolute_tolerance` say which errors in the unknowns the solver may leave.
+  They do not change the size of the steps. If unknowns have different units, use `add_error_weights`.
+- If the residual is not of the form `u_dot - f(t, u)`, for example with a mass matrix, also call
+  `add_residual_scale`. Otherwise the result can be wrong without an error.
+
+### Preconditioners
+
+A preconditioner solves the linear system roughly, so that the linear solver needs fewer iterations.
+It has up to three functions:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="preconditioner" />
+
+<CppSnippet file="guides/ode_tests.cpp" tag="use-preconditioner" />
+
+`update_state` is for the expensive part. The stepper calls it from time to time: when the data are old,
+when solves get slower, and after a failed solve. `update_shift` follows when the size of the step has
+changed by much. Pass schedules to `add_preconditioner` to change this.
+
+### Several times at once
+
+`radau_slab` solves for `.slab_nodes` states together, and so its vectors take that much more memory. The
+functions above work without a change, and are called for one node after the other.
+
+`add_jvp_setup` adds a function that prepares for the products at a new state. With backward Euler, one
+setup serves several products. In a slab, each node has a state of its own, so a setup for one node runs
+again **before every product**, which hardly ever saves time. Either leave it out, or give both functions a second form
+that takes all nodes in one call:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="all-nodes" />
+
+<CppSnippet file="guides/ode_tests.cpp" tag="use-all-nodes" />
+
+Then there is one setup for all products at a state. A form with a wrong signature is ignored, so check it with
+`static_assert`, as here. The residual can have such a form too, see `ansatz::ode::SlabImplicitResidual`.
+
+## Changing the number of unknowns
+
+A resize event changes the size between two steps, for example when the mesh changes:
+
+<CppSnippet file="guides/ode_tests.cpp" tag="resize" />
+
+- `registry.resize` converts all persistent vectors over the layout with the same function, not only the
+  state. So create the state as `core::Lifetime::persistent`.
+- An event runs after the functions of `add_step_postprocessor` and before output, which sees the new size.
+- The size of the steps stays the same, unless `add_time_step_limit` asks for a smaller one. Explicit steps
+  on a finer mesh need such a limit. The preconditioner is updated before the next step.
+- Vectors that your functions keep between steps have to be persistent, or be computed again. Here, the
+  setup does that.
+- `ansatz::phys::CellResidual` lists what else has to follow a new mesh, and in which order.
+- A failure of an event ends the run.
+- On several ranks, all of them call `resize`, and then `layout.replace_neighbors(...)` if there are ghost
+  values. A rank with a failure does so too, and returns the failure afterwards.
+
+Do not change the size in any other function of the stepper.

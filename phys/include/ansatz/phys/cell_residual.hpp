@@ -142,7 +142,8 @@ template <class Physics>
 /// layout.replace_neighbors(space.ghost_neighbors());
 /// ```
 ///
-/// Auxiliary fields get their new sizes and neighbors during `resize`.
+/// Auxiliary fields get their new sizes and neighbors during `resize`. If `transfer` needs the old
+/// mesh and space, keep them, for example with `const Space old = std::exchange(space, ...)`.
 ///
 /// A residual stops with a `core::FatalError` if the sizes do not fit each other. It cannot notice
 /// physics with an old size of the cells, or physics of a mesh that was split between ranks in
