@@ -12,6 +12,20 @@
 
 namespace ansatz::nonlin {
 
+/// How far Newton's method goes along the step that it gets from the linear system.
+///
+/// In both cases, a step that is longer than `NewtonSettings::max_step_length` is shortened first.
+/// If the residual cannot be computed after it, the step is halved, up to four times.
+enum class Strategy : std::uint8_t {
+  /// All of the way. The guess has to be close enough to the solution.
+  full_step,
+  /// Until the residual has fallen enough, which works from more guesses. Two conditions decide: the
+  /// residual falls by at least `NewtonSettings::sufficient_decrease`, and not by more than
+  /// `NewtonSettings::curvature`, as a longer step would then be better. It can get stuck where the
+  /// norm of the residual has a local minimum, with `SolveError::line_search_failed`.
+  line_search,
+};
+
 /// How accurately Newton's method solves the linear system of each step.
 ///
 /// The *forcing term* is the largest norm of the linear residual, as a fraction of the norm of the
@@ -33,6 +47,7 @@ enum class Forcing : std::uint8_t {
 /// SUNDIALS. Those of both tolerances are meant for `double`, so set larger ones for vectors of
 /// `float`.
 struct NewtonSettings {
+  Strategy strategy = Strategy::full_step; ///< How far to go in each step.
   /// Largest entry of the scaled residual that counts as solved. The default is the cube root of
   /// the rounding error of `double`.
   double residual_tolerance = 6.055454452393343e-06;
@@ -70,6 +85,14 @@ struct NewtonSettings {
   /// well, it is 1000 times the norm of the scaled guess, but at least 1. That is too short for a
   /// guess of 0 if the scaled solution is much larger than 1, so set it in this case.
   double max_step_length = 0;
+  /// How much a step of a line search has to gain: half of the square of the scaled residual falls
+  /// by at least this fraction of what its slope at the start promises.
+  double sufficient_decrease = 1e-4;
+  /// If it falls by more than this fraction, a line search tries a longer step.
+  double curvature = 0.9;
+  /// How many steps in one solve may be too short by `curvature` because the residual is too large
+  /// after each longer one. With more, the solve fails with `SolveError::line_search_failed`.
+  int max_short_steps = 10;
 };
 
 namespace detail {
@@ -83,6 +106,10 @@ inline NewtonSettings checked(const NewtonSettings& s) {
   if (!(s.max_step_length >= 0)) {
     core::fatal("the largest step of Newton's method has to be positive, or 0 for the default");
   }
+  if (!(s.sufficient_decrease > 0 && s.sufficient_decrease < s.curvature && s.curvature < 1)) {
+    core::fatal("a line search needs a sufficient decrease above 0 and a larger curvature below 1");
+  }
+  if (s.max_short_steps < 0) core::fatal("the number of short steps cannot be negative");
   if (s.max_iterations < 1) core::fatal("Newton's method needs at least one iteration");
   const auto is_fraction = [](double x) { return x > 0 && x < 1; };
   if (!is_fraction(s.forcing_constant)) {

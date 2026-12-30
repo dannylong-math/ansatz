@@ -303,6 +303,37 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(that % largest_residual(newton.u) < 1e-5);
   };
 
+  tag("fn:ansatz::nonlin::NewtonSettings::require_linear_tolerance") /
+      "does not matter if the equation failed"_test = [] {
+    // GMRES has made progress before it restarts for the second time.
+    FailsAt<CircleAndHyperbola> equation{.equation = {}, .function = Function::jvp, .failing_call = 4};
+    Newton newton({5.0, 2.0}, {.first_forcing_term = 1e-6}, {.restart = 1, .start_from_zero = true});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::evaluation_failed);
+    expect(that % newton.solver.last_statistics().step == 0);
+    expect(newton.gmres.last_statistics().residual_norm < newton.gmres.last_statistics().initial_residual_norm);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::max_step_length") / "also limits a step that a search lengthens"_test = [] {
+    // Twice the step would be allowed by the residual, but only 1.5 times by the length.
+    UnitSlope equation{[](double u) { return u == 1 ? 1.0 : 0.3; }};
+    Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search,
+                          .max_iterations = 1,
+                          .max_step_length = 1.5,
+                          .curvature = 0.2});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::max_iterations);
+    expect(that % newton.u.values()[0] == -0.5);
+    expect(that % newton.solver.last_statistics().residual_evaluations == 3);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::max_step_length") / "may be reached often, but not five times in a row"_test = [] {
+    // From 100, three of the longest steps, one of 0.5, and then three more.
+    UnitSlope equation{[](double u) { return u > 97 ? 5.0 : u > 96.6 ? 0.5 : u > 94 ? 5.0 : 0.0; }};
+    Newton newton({100.0}, {.max_step_length = 1});
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    expect(that % newton.solver.last_statistics().step == 7);
+    expect(that % newton.u.values()[0] == 93.5);
+  };
+
   tag("fn:ansatz::nonlin::NewtonSolver::solve") /
       "after a failure of the equation, u is the last good state"_test = [] {
     Newton expected({5.0, 2.0}, {.max_iterations = 1});
@@ -441,6 +472,130 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect_error(newton.solver.solve(equation, newton.u), SolveError::line_search_failed);
     expect(that % newton.solver.last_statistics().step == 5);
     expect(that % newton.u.values()[0] == -2.5);
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "shortens a step that makes the residual larger"_test = [] {
+    // atan(u) = 0. The full step from 2 leads to -3.5, and the next ones ever further away.
+    struct Arctangent : NoSolution {
+      using Vector = linalg::Vector<double>;
+      Evaluation residual(const Vector& u, Vector& out) {
+        out.values()[0] = std::atan(u.values()[0]);
+        return core::ok();
+      }
+      Evaluation jvp(const Vector& u, const Vector& v, Vector& out) {
+        out.values()[0] = v.values()[0] / (1 + u.values()[0] * u.values()[0]);
+        return core::ok();
+      }
+    } equation;
+    Newton full({2.0});
+    expect(not full.solver.solve(equation, full.u));
+    Newton newton({2.0}, {.strategy = nonlin::Strategy::line_search});
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    expect(approx(newton.u.values()[0], 0.0, 1e-5));
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "a search can pass states without a residual"_test = [] {
+    // The full step from 1 leads to 0, where the residual is large. Between 0 and 0.94 there is none.
+    UnitSlope equation{[](double u) {
+      if (u == 0) { return 10.0; }
+      return u > 0.94 ? u : std::numeric_limits<double>::quiet_NaN();
+    }};
+    Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search, .max_iterations = 1});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::max_iterations);
+    expect(that % newton.u.values()[0] > 0.94);
+    expect(that % newton.u.values()[0] < 0.96);
+    expect(that % newton.solver.last_statistics().residual_max == newton.u.values()[0]);
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "says why it found no step"_test = [] {
+    // States between 0 and the limit have no residual. The first one that is tried after 0 is 0.8.
+    for (const double limit : {0.0, 0.85, 1.0}) {
+      UnitSlope equation{[&](double u) {
+        if (u == 1) { return 1.0; }
+        return u > limit or u == 0 ? 2.0 : std::numeric_limits<double>::quiet_NaN();
+      }};
+      Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search});
+      const auto result = newton.solver.solve(equation, newton.u);
+      expect_error(result, SolveError::line_search_failed);
+      expect(that % result.error().message.contains("not finite") == (limit == 1)) << result.error().message;
+      expect(that % newton.u.values()[0] == 1.0);
+      expect(that % newton.solver.last_statistics().residual_max == 1.0);
+      expect(that % newton.solver.last_statistics().step == 0);
+    }
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "ends without a smallest step"_test = [] {
+    UnitSlope equation{[](double u) { return u == 1 ? 1.0 : 2.0; }};
+    Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search, .step_tolerance = 0});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::step_too_small);
+    expect(that % newton.u.values()[0] == 1.0);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::max_short_steps") / "ends a solve with steps that are too short"_test = [] {
+    // From 1, no state between 0.5 and 0 is good. Those before are so good that a longer step
+    // should be possible, but the search finds none.
+    UnitSlope equation{[](double u) {
+      if (u == 1) { return 1.0; }
+      return u > 0.5 ? 0.1 : 10.0;
+    }};
+    for (const auto [most, error] :
+         {std::pair(1, SolveError::max_iterations), std::pair(0, SolveError::line_search_failed)}) {
+      Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search,
+                            .max_iterations = 1,
+                            .max_short_steps = most});
+      expect_error(newton.solver.solve(equation, newton.u), error);
+      expect(that % newton.solver.last_statistics().step == 1);
+      expect(approx(newton.u.values()[0], 0.5, 1e-9));
+    }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::max_short_steps") / "counts them in the whole solve"_test = [] {
+    // Short steps to 0.5 and 0.38, and a full one to 0.4 in between.
+    UnitSlope equation{[](double u) {
+      if (u == 1) { return 1.0; }
+      if (u > 0.5) { return 0.1; }
+      if (u > 0.398 and u < 0.41) { return 0.05; }
+      return u > 0.38 and u < 0.398 ? 0.005 : 10.0;
+    }};
+    Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search, .max_iterations = 3, .max_short_steps = 1});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::line_search_failed);
+    expect(that % newton.solver.last_statistics().step == 3);
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "ends if the residual fails from some call on"_test = [] {
+    int calls = 0;  // the first three lead to a search between 0.9 and 0
+    UnitSlope equation{[&](double u) {
+      if (++calls > 3) { return std::numeric_limits<double>::quiet_NaN(); }
+      return u == 1 ? 1.0 : u > 0.5 ? 0.1 : 10.0;
+    }};
+    Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::line_search_failed);
+    expect(that % newton.u.values()[0] == 1.0);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::sufficient_decrease") / "is how much a step has to gain"_test = [] {
+    // The full step reduces half of the square of the residual from 0.5 to 0.405, and the slope
+    // promises to reduce it by 1. A shorter step gains less.
+    UnitSlope equation{[](double u) { return 0.9 + 0.1 * u; }};
+    for (const auto [fraction, error] :
+         {std::pair(0.09, SolveError::max_iterations), std::pair(0.2, SolveError::line_search_failed)}) {
+      Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search,
+                            .max_iterations = 1,
+                            .sufficient_decrease = fraction});
+      expect_error(newton.solver.solve(equation, newton.u), error);
+    }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::curvature") / "is the gain that asks for a longer step"_test = [] {
+    // The full step gains 0.5 times what the slope promises. Twice the step gains nothing.
+    UnitSlope equation{[](double u) { return u; }};
+    for (const auto [fraction, u] : {std::pair(0.6, 0.0), std::pair(0.4, -0.5)}) {
+      Newton newton({1.0}, {.strategy = nonlin::Strategy::line_search,
+                            .max_iterations = 1,
+                            .curvature = fraction});
+      newton.solver.solve(equation, newton.u).ignore();
+      expect(that % newton.u.values()[0] == u) << "fraction=" << fraction;
+    }
   };
 
   tag("fn:ansatz::nonlin::NewtonSettings::step_tolerance") / "is the largest step that is too small"_test = [] {
@@ -589,6 +744,10 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(throws<core::FatalError>([&] { create({.guess_tolerance = -1}); }));
     expect(throws<core::FatalError>([&] { create({.max_step_length = -1}); }));
     expect(throws<core::FatalError>([&] { create({.max_step_length = nan}); }));
+    expect(throws<core::FatalError>([&] { create({.sufficient_decrease = 0}); }));
+    expect(throws<core::FatalError>([&] { create({.sufficient_decrease = 0.95}); })) << "above the curvature";
+    expect(throws<core::FatalError>([&] { create({.curvature = 1}); }));
+    expect(throws<core::FatalError>([&] { create({.max_short_steps = -1}); }));
 
     Newton newton({2.0});
     Ones equation;

@@ -121,8 +121,9 @@ concept LinearSolver =
 /// Why a system of nonlinear equations was not solved.
 enum class [[nodiscard]] SolveError : std::uint8_t {
   max_iterations, ///< The largest number of iterations was not enough.
-  /// No step was good: the residual could not be computed after it, however short it was, or five
-  /// steps in a row had the largest length that is allowed.
+  /// No step was good. The residual could not be computed after it, or did not fall, however short
+  /// the step was. Or the settings allow no more steps of the largest length, or of those that a
+  /// line search left too short.
   line_search_failed,
   /// The last step was tiny, but the residual is still too large. The iteration makes no progress.
   step_too_small,

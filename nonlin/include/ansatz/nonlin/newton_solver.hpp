@@ -22,6 +22,7 @@
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector.hpp>
+#include <ansatz/nonlin/line_search.hpp>
 #include <ansatz/nonlin/newton_settings.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
 
@@ -116,17 +117,17 @@ struct LinearModel {
 /// as `ansatz::linalg::Gmres`, solves the systems, and not more accurately than useful, as set by
 /// `NewtonSettings::forcing`.
 ///
-/// Steps are always taken as they are, so the guess has to be close enough to the solution. There
-/// are two exceptions. A step has a largest length, see `NewtonSettings::max_step_length`. If the
-/// residual cannot be computed or is not finite after a step, the step is halved, up to four times.
+/// `NewtonSettings::strategy` says how far to go along \f$-d\f$. By default it is always the full step,
+/// so the guess has to be close enough to the solution. A line search works from more guesses.
 ///
 /// Success means that the residual is small: the largest entry decides, and not an average. A small
 /// step alone is a failure, as the iteration may have stalled.
 ///
 /// Norms are sums of squares, so a residual with a norm above 1e154 counts as not finite.
 ///
-/// Apart from those of the equation and the linear solver, each step sends five messages. Each
-/// time a step is halved, it sends a few more.
+/// Apart from those of the equation and the linear solver, each step sends five messages. A line
+/// search that does not take the full step sends another one, and each further state that is tried
+/// one more, or a few if it has no residual.
 ///
 /// Create it, add a linear solver, and connect both to the registry. It can solve any number of
 /// equations over its layout.
@@ -220,7 +221,6 @@ public:
       core::fatal("Newton's method has no memory: connect it to the registry before solve");
     }
     statistics_ = {};
-    storage_->step.zero();
     const auto guess_norm = evaluate(equation, u, scales.residual);
     if (!guess_norm) return core::Failure(guess_norm.error());
     accept(guess_norm.value(), scales.residual);
@@ -231,8 +231,12 @@ public:
     if (statistics_.residual_max <= tolerance) return core::ok();
     const double max_length = largest_length(u, scales);
     int longest_steps = 0; // in a row
+    int short_steps = 0;
     while (!(statistics_.residual_max <= tolerance)) {
       tolerance = settings_.residual_tolerance;
+      if (short_steps > settings_.max_short_steps) {
+        return failure(SolveError::line_search_failed, "took too many steps that are too short");
+      }
       if (statistics_.step > 0 && statistics_.relative_step <= settings_.step_tolerance) {
         return failure(SolveError::step_too_small, "makes no progress");
       }
@@ -245,18 +249,21 @@ public:
       auto computed = compute_step(equation, u, scales, forcing_term);
       if (!computed) return core::Failure(computed.error());
       detail::LinearModel& model = computed.value();
-      if (model.length > max_length) shorten_step(model, max_length / model.length);
-      const auto norm = try_step(equation, u, scales.residual, model);
-      if (!norm) return core::Failure(norm.error());
+      const auto taken = take_step(equation, u, scales, model, max_length);
+      if (!taken) return core::Failure(taken.error());
+      const auto [part, norm, is_short] = taken.value();
 
+      // What the state really changes by, which is 0 for a step that is lost to rounding.
+      storage_->step = u - storage_->trial;
       u = storage_->trial;
-      forcing_term = detail::next_forcing_term(
-          settings_, forcing_term, norm.value() / model.residual_norm, model.ratio_after(1));
+      forcing_term = detail::next_forcing_term(settings_, forcing_term, norm / model.residual_norm,
+                                               model.ratio_after(part));
       ++statistics_.step;
-      statistics_.step_norm = model.length;
-      accept(norm.value(), scales.residual);
+      statistics_.step_norm = part * model.length;
+      accept(norm, scales.residual);
       statistics_.relative_step = relative_size(storage_->step, u, scales.unknowns);
-      longest_steps = model.length > 0.99 * max_length ? longest_steps + 1 : 0;
+      longest_steps = statistics_.step_norm > 0.99 * max_length ? longest_steps + 1 : 0;
+      if (is_short) ++short_steps;
       monitors_.notify(statistics_);
     }
     return core::ok();
@@ -277,6 +284,13 @@ private:
     V residual; ///< \f$G\f$ at the last state that was tried.
     V step;     ///< What a step subtracts from the state.
     V trial;    ///< The state after the step. Work space at other times.
+  };
+
+  /// How far a step went.
+  struct TakenStep {
+    double part;   ///< Which part of the step was taken.
+    double norm;   ///< Norm of the residual after it.
+    bool is_short; ///< Whether a longer step should have been better, but none was found.
   };
 
   /// Computes the residual at a state, in `storage_->residual`.
@@ -331,30 +345,69 @@ private:
     model.shorten(part);
   }
 
-  /// Computes the state after the step, in `storage_->trial`, and its residual. As long as there is
-  /// no residual, it halves the step.
+  /// Finds the next state, in `storage_->trial`, and computes its residual.
   ///
   /// @param equation The equation.
   /// @param u The state before the step.
-  /// @param scale Scale of the residual, or null.
-  /// @param model What the step promises.
-  /// @return The norm of the residual, or a failure if there was none after several attempts.
-  core::Result<double, SolveError> try_step(auto& equation, const V& u, const V* scale,
-                                            detail::LinearModel& model) {
-    constexpr int max_attempts = 5;
-    for (int attempt = 1;; ++attempt) {
-      storage_->trial = u - storage_->step;
-      auto norm = evaluate(equation, storage_->trial, scale);
-      if (norm) return norm;
-      if (attempt == max_attempts) {
-        core::Failure<SolveError> failure = std::move(norm).error();
-        failure.error_code = SolveError::line_search_failed;
-        failure.message = "Newton's method found no state with a residual after " +
-                          std::to_string(statistics_.step) + " steps: " + failure.message;
-        return failure;
-      }
-      shorten_step(model, 0.5);
+  /// @param scales Scales for the norms.
+  /// @param model What the step promises. If the step is shortened first, so is the model.
+  /// @param max_length Largest 2-norm of a scaled step.
+  /// @return How far it went, or a failure if no step is good. The same on all ranks.
+  core::Result<TakenStep, SolveError> take_step(auto& equation, const V& u, const Scales<V>& scales,
+                                                detail::LinearModel& model, double max_length) {
+    double max_part = max_length / model.length;
+    if (model.length > max_length) {
+      shorten_step(model, max_part);
+      max_part = 1;
     }
+    const auto norm_after = [&](double part) {
+      storage_->trial = u - static_cast<typename V::value_type>(part) * storage_->step;
+      return evaluate(equation, storage_->trial, scales.residual);
+    };
+    constexpr int max_attempts = 5;
+    auto first = norm_after(1);
+    for (int attempt = 1; !first; ++attempt) {
+      if (attempt == max_attempts) return no_step(std::move(first).error().message);
+      shorten_step(model, 0.5);
+      max_part = 1;
+      first = norm_after(1);
+    }
+    double norm = first.value();
+    const auto half_of_square = [](double x) { return 0.5 * x * x; };
+    detail::LineSearch search{.start = half_of_square(model.residual_norm),
+                              .slope = -model.product,
+                              .decrease = settings_.sufficient_decrease,
+                              .curvature = settings_.curvature,
+                              .max_part = max_part};
+    if (settings_.strategy == Strategy::full_step || search.accepts(half_of_square(norm))) {
+      return TakenStep{.part = 1, .norm = norm, .is_short = false};
+    }
+
+    search.min_part =
+        settings_.step_tolerance / relative_size(storage_->step, u, scales.unknowns);
+    std::string reason; // why the last state has no residual
+    const auto found = search.run(half_of_square(norm), [&](double part) {
+      auto next = norm_after(part);
+      if (!next) {
+        reason = std::move(next).error().message;
+        return std::numeric_limits<double>::infinity();
+      }
+      reason.clear();
+      norm = next.value();
+      return half_of_square(norm);
+    });
+    if (!found.is_found) {
+      return no_step(reason.empty() ? "the residual does not get smaller" : reason);
+    }
+    return TakenStep{.part = found.part, .norm = norm, .is_short = found.is_short};
+  }
+
+  /// Describes why there is no step.
+  ///
+  /// @param reason What is wrong with all of them.
+  /// @return The failure.
+  [[nodiscard]] core::Failure<SolveError> no_step(const std::string& reason) const {
+    return failure(SolveError::line_search_failed, "found no good step, as " + reason);
   }
 
   /// Solves the linear system for the next step, in `storage_->step`.

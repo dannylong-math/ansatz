@@ -77,7 +77,9 @@ struct RecordingGmres {
 
 nonlin::NewtonSettings settings_for(const kinsol::Settings& settings) {
   using nonlin::Forcing;
-  return {.residual_tolerance = settings.residual_tolerance,
+  return {.strategy = settings.strategy == kinsol::Strategy::line_search ? nonlin::Strategy::line_search
+                                                                         : nonlin::Strategy::full_step,
+          .residual_tolerance = settings.residual_tolerance,
           .step_tolerance = settings.step_tolerance,
           .max_iterations = settings.max_iterations,
           .forcing = settings.forcing == kinsol::Forcing::choice_1   ? Forcing::choice_1
@@ -86,7 +88,8 @@ nonlin::NewtonSettings settings_for(const kinsol::Settings& settings) {
           .forcing_constant = settings.forcing_constant,
           .forcing_gamma = settings.forcing_gamma,
           .forcing_alpha = settings.forcing_alpha,
-          .max_step_length = settings.max_step_length};
+          .max_step_length = settings.max_step_length,
+          .max_short_steps = settings.max_beta_failures};
 }
 
 // What our solver did with one of the stored problems.
@@ -105,7 +108,8 @@ const kinsol::Run& find_run(std::string_view name) {
   return *run;
 }
 
-Outcome solve(const kinsol::Run& run) {
+// With `failing_residual`, the residual fails once more than it does in the problem, at this call.
+Outcome solve(const kinsol::Run& run, int failing_residual = 0) {
   const auto problem = kinsol::make_problem(run.problem);
   const auto& start = problem->start();
   const int restart = run.settings.krylov_dimension;
@@ -126,8 +130,10 @@ Outcome solve(const kinsol::Run& run) {
   auto residual_scale = newton.create();
   Newton<>::set(unknown_scale, start.unknown_scale);
   Newton<>::set(residual_scale, start.residual_scale);
+  FailsAt<Equation&> with_failure{
+      .equation = equation, .function = Function::residual, .failing_call = failing_residual};
   const auto result =
-      solver.solve(equation, newton.u, {.unknowns = &unknown_scale, .residual = &residual_scale});
+      solver.solve(with_failure, newton.u, {.unknowns = &unknown_scale, .residual = &residual_scale});
   outcome.is_solved = bool(result);
   if (not result) { outcome.error = result.error().error_code; }
   outcome.last = solver.last_statistics();
@@ -186,13 +192,13 @@ void expect_same_result(const Outcome& got, const kinsol::Run& run) {
       << run.name;
 }
 
-void expect_same_run(std::string_view name) {
+void expect_same_run(std::string_view name, int saved_residuals = 0) {
   const kinsol::Run& run = find_run(name);
   const Outcome got = solve(run);
   expect(that % got.is_solved == (run.return_name == "KIN_SUCCESS")) << name;
   expect_same_iterations(got, run, run.iterations.size());
   expect_same_result(got, run);
-  expect(that % got.residual_evaluations == run.residual_evaluations) << name;
+  expect(that % got.residual_evaluations == run.residual_evaluations - saved_residuals) << name;
 }
 
 const suite<"newton solver and KINSOL"> newton_solver_kinsol_suite = [] {
@@ -221,6 +227,44 @@ const suite<"newton solver and KINSOL"> newton_solver_kinsol_suite = [] {
     // Each trial state is outside of the domain, so no step is taken.
     expect_same_run("logarithm_far_full_newton");
     expect(that % solve(find_run("logarithm_far_full_newton")).error == SolveError::line_search_failed);
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "with every forcing term"_test = [] {
+    for (const auto* const name : {"rosenbrock_line_search_choice_1", "rosenbrock_line_search_choice_2",
+                                   "rosenbrock_line_search_constant", "robertson_line_search"}) {
+      expect_same_run(name);
+    }
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "lengthens a step that is too short"_test = [] {
+    expect_same_run("short_step");
+    // KINSOL gives up if it cannot compute the residual during a search. We count this as a
+    // residual that is too large, which the third one is here. So nothing changes.
+    const kinsol::Run& run = find_run("short_step");
+    const Outcome got = solve(run, 3);
+    expect(got.is_solved);
+    expect_same_iterations(got, run, run.iterations.size());
+    expect_same_result(got, run);
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "states without a residual"_test = [] {
+    // In the first iteration, KINSOL halves the step. Then it tries to lengthen it, but only to the
+    // same length, and computes the same residual again. We do not.
+    expect_same_run("logarithm_line_search", 1);
+    expect_same_run("logarithm_far_line_search");
+    expect(that % solve(find_run("logarithm_far_line_search")).error == SolveError::line_search_failed);
+  };
+
+  tag("fn:ansatz::nonlin::Strategy::line_search") / "gets stuck near a local minimum"_test = [] {
+    // The Jacobian is singular there. From the seventh iteration on, the steps are rounding errors
+    // of it, cut to the largest length, so they are not the same in any two programs.
+    const kinsol::Run& run = find_run("freudenstein_roth_line_search");
+    const Outcome got = solve(run);
+    expect(not got.is_solved);
+    expect(that % got.error == SolveError::line_search_failed);
+    expect_same_iterations(got, run, 6);
+    expect(approx(got.last.residual_norm, run.final_residual_norm, accuracy * run.final_residual_norm));
+    expect(approx(got.last.residual_max, run.final_residual_max, accuracy * run.final_residual_max));
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "too few iterations"_test = [] {

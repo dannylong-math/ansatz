@@ -191,10 +191,12 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
   } | std::vector{Function::jvp_setup, Function::jvp, Function::precondition};
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") /
-      "a failure at a trial state on one rank shortens the step on all"_test = [] {
+      "a failure at a trial state on one rank shortens the step on all"_test = [](nonlin::Strategy strategy) {
     // The first call is at the guess, which has to succeed.
     for (int call = 2;; ++call) {
-      Problem<Recording> problem;
+      Problem<Recording> problem({.strategy = strategy});
+      // From here, the first steps are far too long.
+      for (double& x : problem.u.owned_values()) { x = 0.01; }
       const bool is_last = problem.chain.rank + 1 == problem.chain.size;
       FailsAt<Chain> equation{.equation = problem.chain,
                               .function = Function::residual,
@@ -206,10 +208,12 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
       expect(is_same(statistics.step));
       expect(is_same(statistics.residual_norm));
       expect(is_same(statistics.step_norm));
+      expect(that % equation.calls == statistics.residual_evaluations);
+      const bool has_search = statistics.residual_evaluations > statistics.step + 2;
+      expect(that % has_search == (strategy == nonlin::Strategy::line_search)) << "call=" << call;
       if (equation.calls < call) { break; }
-      expect(that % statistics.residual_evaluations == statistics.step + 2) << "call=" << call;
     }
-  };
+  } | std::vector{nonlin::Strategy::full_step, nonlin::Strategy::line_search};
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a failure at the guess on one rank ends the solve"_test = [] {
     Problem<Recording> problem;
