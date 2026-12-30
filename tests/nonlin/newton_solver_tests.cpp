@@ -198,19 +198,32 @@ const suite<"newton solver"> newton_solver_suite = [] {
 
   tag("fn:ansatz::nonlin::Scales::unknowns") / "is how a step is measured"_test = [] {
     CircleAndHyperbola equation;
-    const nonlin::NewtonSettings settings{.step_tolerance = 10, .max_iterations = 1};
-    Newton newton({5.0, 2.0}, settings);
-    expect_error(newton.solver.solve(equation, newton.u), SolveError::step_too_small);
+    Newton newton({5.0, 2.0}, {.max_iterations = 1});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::max_iterations);
     const double dx = newton.u.values()[0] - 5;
     const double dy = newton.u.values()[1] - 2;
     expect(approx(newton.solver.last_statistics().step_norm, std::hypot(dx, dy), 1e-14));
 
-    Newton scaled({5.0, 2.0}, settings);
+    Newton scaled({5.0, 2.0}, {.max_iterations = 1});
     auto scale = scaled.create();
     scaled.set(scale, {100, 200});
     expect_error(scaled.solver.solve(equation, scaled.u, {.unknowns = &scale}),
                  SolveError::max_iterations);
     expect(approx(scaled.solver.last_statistics().step_norm, std::hypot(100 * dx, 200 * dy), 1e-11));
+  };
+
+  tag("fn:ansatz::nonlin::NonlinearSolveStatistics::relative_step") /
+      "is the largest step, relative to the size of the unknown"_test = [] {
+    NoSolution equation;  // steps from 99 to 98
+    Newton newton({99.0}, {.max_iterations = 1});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::max_iterations);
+    expect(approx(newton.solver.last_statistics().relative_step, 1 / (1 + 98.0), 1e-15));
+
+    auto scale = newton.create();
+    newton.set(scale, {4});
+    newton.set(newton.u, {-1});  // to -2
+    expect_error(newton.solver.solve(equation, newton.u, {.unknowns = &scale}), SolveError::max_iterations);
+    expect(approx(newton.solver.last_statistics().relative_step, 1 / (0.25 + 2), 1e-15));
   };
 
   tag("fn:ansatz::nonlin::NewtonSettings::max_iterations") / "ends a solve"_test = [] {
@@ -315,11 +328,20 @@ const suite<"newton solver"> newton_solver_suite = [] {
   };
 
   tag("fn:ansatz::nonlin::NewtonSettings::step_tolerance") / "is the largest step that is too small"_test = [] {
-    Newton newton({0.0}, {.step_tolerance = 1, .max_iterations = 3});
+    // From 0 to -1, which is 1 / (1 + 1) of the size of the unknown.
+    Newton newton({0.0}, {.step_tolerance = 0.5, .max_iterations = 3});
     NoSolution equation;
     expect_error(newton.solver.solve(equation, newton.u), SolveError::step_too_small);
     expect(that % newton.solver.last_statistics().step == 1);
     expect(that % newton.solver.last_statistics().step_norm == 1.0);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::step_tolerance") / "suits unknowns of any size"_test = [] {
+    // Rounding keeps the residual of the large root of u^3 = 1e30 above the tolerance.
+    Newton large({3e10});
+    Cubes equation{.b = {1.1e30}};
+    expect_error(large.solver.solve(equation, large.u), SolveError::step_too_small);
+    expect(approx(large.u.values()[0], std::cbrt(1.1e30), 1e-3));
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a preconditioner can fail"_test = [] {
@@ -350,6 +372,8 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(approx(seen[0].residual_norm, std::sqrt(20.0), 1e-14)) << "of 4 and 10 - 12";
     expect(that % seen[1].step == 1);
     expect(that % seen[1].step_norm > 0.0);
+    expect(that % seen[0].relative_step == 0.0);
+    expect(that % seen[1].relative_step > 0.0);
     expect(that % seen[1].jvp_evaluations >= seen[1].linear_iterations);
     expect(that % seen.back().residual_max == last.residual_max);
     expect(that % even.size() == static_cast<std::size_t>(last.step) / 2 + 1);

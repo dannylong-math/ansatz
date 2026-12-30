@@ -42,13 +42,11 @@ struct NewtonSettings {
   /// Largest entry of the scaled residual that counts as solved. The default is the cube root of
   /// the rounding error of `double`.
   double residual_tolerance = 6.055454452393343e-06;
-  /// Largest 2-norm of a scaled step after which the solver gives up with
-  /// `SolveError::step_too_small`, unless the residual is small. The default is the square of the
-  /// other one.
+  /// Largest step after which the solver gives up with `SolveError::step_too_small`, unless the
+  /// residual is small. The default is the square of the other one.
   ///
-  /// It is absolute, and suits unknowns of about size 1. With much smaller ones, a useful step
-  /// counts as tiny. With much larger ones, rounding errors keep the steps above it, and a solve
-  /// without progress uses all iterations. `Scales::unknowns` avoids both.
+  /// It is compared with `NonlinearSolveStatistics::relative_step`, so 1e-10 means that no unknown
+  /// changed by more than that fraction of its size, or of its typical size if it is close to 0.
   double step_tolerance = 3.666852862501022e-11;
   int max_iterations = 200; ///< Most steps in one solve.
   /// How accurately the linear system of each step is solved: the largest norm of its residual, as
@@ -113,7 +111,7 @@ template <class V> struct LinearSystem {
 ///
 /// Norms are sums of squares, so a residual with a norm above 1e154 counts as not finite.
 ///
-/// Apart from those of the equation and the linear solver, each step sends three messages.
+/// Apart from those of the equation and the linear solver, each step sends four messages.
 ///
 /// Create it, add a linear solver, and connect both to the registry. It can solve any number of
 /// equations over its layout.
@@ -219,7 +217,7 @@ public:
     monitors_.notify(statistics_);
 
     while (!(statistics_.residual_max <= settings_.residual_tolerance)) {
-      if (statistics_.step > 0 && statistics_.step_norm <= settings_.step_tolerance) {
+      if (statistics_.step > 0 && statistics_.relative_step <= settings_.step_tolerance) {
         return failure(SolveError::step_too_small, "makes no progress");
       }
       if (statistics_.step == settings_.max_iterations) {
@@ -231,6 +229,7 @@ public:
       trial = u - storage_->step;
       if (auto evaluated = evaluate(equation, trial, scales); !evaluated) return evaluated;
       u = trial;
+      statistics_.relative_step = relative_size(storage_->step, u, scales.unknowns);
       ++statistics_.step;
       monitors_.notify(statistics_);
     }
@@ -251,7 +250,7 @@ private:
   struct Storage {
     V residual; ///< \f$G\f$ at the last state that was tried.
     V step;     ///< What a step subtracts from the state.
-    V trial;    ///< The state after the step.
+    V trial;    ///< The state after the step. Work space at other times.
   };
 
   /// Computes the residual at a state, in `storage_->residual`, and the norms.
@@ -322,6 +321,24 @@ private:
     return failure;
   }
 
+  /// The largest entry of a step relative to that of the state. It uses `storage_->trial`.
+  ///
+  /// @param step The step.
+  /// @param u The state.
+  /// @param scale Scale of the unknowns, or null.
+  /// @return The largest \f$\lvert s_i \rvert / (1 / d_i + \lvert u_i \rvert)\f$ for the scale \f$d\f$.
+  double relative_size(const V& step, const V& u, const V* scale) {
+    V& weights = storage_->trial;
+    if (scale == nullptr) {
+      weights.set_error_weights(u, 1, 1);
+    } else {
+      weights.set_product(*scale, u);
+      weights.set_error_weights(weights, 1, 1);
+      weights.set_product(*scale, weights);
+    }
+    return static_cast<double>(step.weighted_max_norm(weights));
+  }
+
   /// What this rank adds to the 2-norm of a scaled vector.
   ///
   /// @param x The vector.
@@ -354,7 +371,7 @@ private:
     message << "Newton's method " << reason << ": after " << statistics_.step
             << " steps, the largest entry of the residual is " << statistics_.residual_max
             << ", and the tolerance " << settings_.residual_tolerance
-            << ". The norm of the last step is " << statistics_.step_norm;
+            << ". Relative to the unknowns, the last step was " << statistics_.relative_step;
     return core::recoverable(error, message.str());
   }
 
