@@ -15,6 +15,13 @@
 # "derivatives" and links to ansatz::derivatives. Tests of the same code that need no derivatives go in a file of their own, so that they run in every
 # preset.
 #
+# The counters of the preset coverage are atomic, for tests with threads. They make derivatives 20 to
+# 30 times slower. For whole simulations, FAST_COVERAGE turns that off. Never use it with threads or
+# ALPAKA, and not by default: Enzyme 0.0.320 then gets some derivatives wrong, for example in
+# linalg/small_derivatives_tests.cpp.
+#
+#   ansatz_test(run_tests.cpp DERIVATIVES FAST_COVERAGE LIBRARIES ansatz::phys)
+#
 # A file whose tests run on several MPI ranks lists how many:
 #
 #   ansatz_test(ghost_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
@@ -116,11 +123,11 @@ function(set_mpi_properties name ranks)
     ENVIRONMENT "${mpi_environment}")
 endfunction()
 
-# ansatz_test(<file> [DERIVATIVES] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
+# ansatz_test(<file> [DERIVATIVES] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
 function(ansatz_test source)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;NDEBUG;ALPAKA" "" "RANKS;LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;FAST_COVERAGE;NDEBUG;ALPAKA" "" "RANKS;LIBRARIES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_LIBRARIES)
-    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...)")
+    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [FAST_COVERAGE] [NDEBUG] [ALPAKA] [RANKS <number>...] LIBRARIES <target>...)")
   endif()
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests "${source}")
   if(arg_DERIVATIVES AND NOT ANSATZ_DERIVATIVE_TESTS)
@@ -180,6 +187,9 @@ function(ansatz_test source)
   if(arg_DERIVATIVES)
     target_link_libraries(${name} PRIVATE ansatz::derivatives)
     set_property(TEST ${tests} APPEND PROPERTY LABELS derivatives)
+  endif()
+  if(arg_FAST_COVERAGE AND CPP_CHECKS STREQUAL "coverage")
+    target_compile_options(${name} PRIVATE -fprofile-update=single)
   endif()
 endfunction()
 
@@ -468,7 +478,7 @@ ansatz_test(phys/flux_jacobian_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/flux_jacobian_tests.cpp DERIVATIVES
             LIBRARIES ansatz::mesh ansatz::phys ansatz::tensor)
-ansatz_test(phys/implicit_advection_diffusion_runs_tests.cpp DERIVATIVES
+ansatz_test(phys/implicit_advection_diffusion_runs_tests.cpp DERIVATIVES FAST_COVERAGE
             LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
                       ansatz::tensor)
 ansatz_test(phys/implicit_steps_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
