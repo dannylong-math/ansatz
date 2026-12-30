@@ -1,0 +1,114 @@
+---
+title: linalg
+description: Vectors that are distributed over the ranks of a run.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::linalg` holds vectors that are as large as the solution.
+
+## All memory from one place
+
+Vectors are created first and get their memory later, all at once. You can see what the memory
+is used for, and a run that needs more than the computer has ends right there with an error.
+
+Memory limits of a batch system or a container are not known to the library. A run that exceeds
+such a limit also ends there, but the system stops it without a message. Compare the printed
+total of a smaller run with your limit.
+
+A `ansatz::core::MemoryRegistry` knows every vector. A `ansatz::linalg::Layout` says how many
+entries a rank holds and how many components each has, and creates the vectors:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="allocate" />
+
+This prints:
+
+```text
+22.9 MiB in total
+  (no client): 4.6 MiB persistent, 0.0 MiB scratch, arrays: 1
+  stepper: 0.0 MiB persistent, 13.7 MiB scratch, arrays: 3
+  spare arrays for changes of size: 4.6 MiB
+```
+
+- A *persistent* vector carries information, like the solution. The contents of a *scratch*
+  vector only matter for a while.
+- Every vector has 20% more memory than it needs, so that it can grow. Set `.headroom` in
+  `ansatz::core::LayoutOptions`, the second argument of `create_layout`, for another share.
+  When the size changes, a persistent vector is converted into a *spare* one, so the total
+  contains one of these for each layout and number type.
+- A vector created after `allocate()` gets its memory at once.
+- A vector cannot be copied into a new one by accident. Create one with the layout, and assign
+  to it: `v = u`. Moving a vector allocates nothing.
+
+An object that needs vectors of its own has a function `create_storage`, which the registry calls
+when the object is connected:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="client" />
+
+Create the registry before everything that uses it, so that it ends last.
+
+## Changing the size during a run
+
+When the mesh changes, so does the number of unknowns. `resize` gives a layout its new size, and
+applies one *transfer* to every persistent vector over it, also to those inside of solvers:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="resize" />
+
+- The transfer gets the values that this rank owns. The new ones are 0 before. Exchange the ghost
+  values afterwards.
+- The transfer must not use other vectors over the same layout, not even as work space, as their
+  memory changes at the same time.
+- Scratch vectors lose their contents.
+- As long as the vectors have room to grow, nothing is allocated. Otherwise they get new memory,
+  one after the other. In both cases, spans from `values()` that were taken before are no longer
+  valid.
+- An object with a public function `after_resize()` is told when it is all done, for example to
+  mark a preconditioner as out of date. It must not move while it is connected. If it ends before
+  the last `resize`, disconnect it first with `registry.disconnect(object)`.
+
+## Algebra
+
+Sums of vectors are written as in mathematics. Each statement is one loop, however many terms it
+has, and creates no vector on the way:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="algebra" />
+
+This function works for every type that satisfies the concept `ansatz::core::Vector`, which lists
+all functions and operators. An algorithm that creates vectors of its own asks for
+`ansatz::core::DistributedVector` instead.
+
+A vector type of your own gets the operators from `ansatz::core::VectorOperators`.
+
+## Several ranks
+
+In a run with many processes, each rank owns a part of every vector. `dot` and the norms cover all
+parts, so all ranks call them together and get the same result.
+
+A loop often needs values that belong to another rank. Each rank keeps copies of them in *ghost
+entries*, behind the entries that it owns. The layout has to know where they come from. A
+`ansatz::linalg::GhostNeighbor` says which entries to send to another rank, and which ghost entries
+to receive from it:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="neighbors" />
+
+List each rank once. With two ranks, the next one is also the previous one.
+
+The ghost values are up to date after `refresh_ghosts()`, until the owner changes its values:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="refresh" />
+
+The other direction is `combine_ghosts`. If a loop adds results for entries of other ranks to its
+ghost entries, `r.combine_ghosts(core::Combine::add)` adds them to the values of the owners.
+
+Both have a form that does not wait, so that you can work while the messages travel. See
+`start_refresh_ghosts` of `ansatz::linalg::Vector`.
+
+## Fewer messages
+
+On many ranks, waiting for sums takes much of the time. Every `dot` and every norm sends a message of
+its own, but `ansatz::core::sum_over_ranks` sends one for any number of results. A count of failures
+can travel with them, so that all ranks agree on what to do next:
+
+<CppSnippet file="guides/linalg_mpi_tests.cpp" tag="shared-sum" />
+
+With `ansatz::core::start_sum_over_ranks`, other work can be done until the results are needed.

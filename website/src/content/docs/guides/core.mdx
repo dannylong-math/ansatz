@@ -1,0 +1,111 @@
+---
+title: core
+description: Types that every other namespace builds on.
+---
+
+import { CppSnippet } from "varde/components";
+
+`ansatz::core` holds what every other namespace builds on.
+
+## Two kinds of index
+
+In a run with several ranks, each cell or unknown has two numbers: a `ansatz::core::GlobalIndex`,
+which is unique across all ranks, and a `ansatz::core::LocalIndex`, which a rank uses for what it
+holds itself. Local indices are smaller, so most index data stays compact. An index map
+translates one to the other:
+
+<CppSnippet file="guides/core_tests.cpp" tag="index-types" />
+
+Both types are signed, so differences can be negative. Their sizes are
+[settings of the build](https://github.com/dannylong-math/ansatz#settings).
+
+## Loops
+
+A `ansatz::core::Context` says where a program computes. Create one at the start of `main`, and
+pass it on by reference. By default it runs ordinary loops in a single process.
+
+`ansatz::core::for_each` runs a function for each index of a range. The function returns an error
+code, and the loop turns the codes into one `ansatz::core::Result`:
+
+<CppSnippet file="guides/core_tests.cpp" tag="for-each" />
+
+If several indices fail, the result names the smallest, for example `invalid_state at index 2`. It
+is the same in every run.
+
+An error that nobody can recover from is thrown with `ansatz::core::fatal`. Once a context exists,
+an exception that nobody catches is printed and ends the run.
+
+## Passes over cells
+
+`ansatz::core::run_pass` runs a kernel for every cell of a grid, a batch of cells at once. For each
+batch, it collects the values of the cells from the fields that the kernel reads, and combines the
+results of neighboring cells in the field that it writes: their sum or their maximum. A map says
+where the values of a cell are.
+
+<CppSnippet file="guides/core_tests.cpp" tag="run-pass" />
+
+A kernel that needs memory for intermediate results states it as its type `Scratch`. An
+`ansatz::core::KernelScratch` lets the memory registry allocate it once, and it appears in the
+report. Other kernels leave out both.
+
+If the number of cells is no multiple of the lanes, the last batch repeats a cell in the lanes that
+are left, and drops their results. If a kernel fails, the message names the batch and its cells,
+such as `invalid_state in batch 1 (cells 4, 5, 6, 7)`.
+
+## Many processes
+
+With MPI, a program runs as many processes, called ranks, and each holds a part of the data. A
+context with `ansatz::core::comm::Mpi`, from `<ansatz/core/mpi.hpp>`, connects them:
+
+<CppSnippet file="guides/core_mpi_tests.cpp" tag="mpi-context" />
+
+Code that takes the type of the context as a template parameter works the same with one process
+and with many. All results that are needed at the same time travel in one message, and so can the
+number of ranks on which something failed:
+
+<CppSnippet file="guides/core_mpi_tests.cpp" tag="sum" />
+
+An exception that nobody catches on one rank ends all of them, and the message names the rank.
+Do not catch such an error while the context exists: the other ranks may be waiting for this one,
+and destroying the context waits for them, so the run would hang. A handler that has to be there
+ends the run itself, with `ansatz::core::comm::Mpi::end_run`.
+
+See `ansatz::core::Communication` for the exchange of messages between ranks.
+
+MPI is a [setting of the build](https://github.com/dannylong-math/ansatz#settings), and this is
+the only header that needs it.
+
+## Derivatives
+
+A model states one function, and its derivatives follow. They are exact, as
+[Enzyme](https://enzyme.mit.edu) derives them from the compiled code. Here everything comes from
+the Helmholtz energy per volume of an ideal gas:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="energy" />
+
+`ansatz::core::gradient` gives the derivatives of one number by all inputs. What the lambda
+captures is held constant, here the temperature:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="pressure" />
+
+A second derivative is the derivative of a derivative. `ansatz::core::jvp` differentiates along
+one direction, and gives the value as well:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="heat-capacity" />
+
+`ansatz::core::jacobian` gives all derivatives of several results, as a small matrix.
+
+The same code works with `ansatz::core::Simd` as `Real`, where each lane is a point of its own.
+Programs that take derivatives link to the CMake target <code>ansatz::derivatives</code> or
+<code>ansatz::ansatz</code>, and need a build with `-O1` or higher, but not `-Os`.
+
+## Schedules
+
+A schedule decides when something is due, such as output. It is asked after each step, and sees
+the statistics of the loop:
+
+<CppSnippet file="guides/core_tests.cpp" tag="schedule" />
+
+`run(100, EverySteps(10))` records every tenth residual. `ansatz::core::EverySteps` works with all
+statistics that have a member `step`, and `ansatz::core::Always` with any. For other rules, write
+a class with a function `is_due`, see `ansatz::core::Schedule`.

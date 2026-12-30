@@ -1,0 +1,579 @@
+/// @file
+/// Vectors that are distributed over the ranks of a run, and the layouts that create them.
+#pragma once
+
+#include <ansatz/core/backend.hpp>
+#include <ansatz/core/combine.hpp>
+#include <ansatz/core/communication.hpp>
+#include <ansatz/core/error.hpp>
+#include <ansatz/core/index.hpp>
+#include <ansatz/core/memory.hpp>
+#include <ansatz/core/sum_over_ranks.hpp>
+#include <ansatz/core/vector_operators.hpp>
+#include <ansatz/linalg/ghosts.hpp>
+
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <concepts>
+#include <cstddef>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace ansatz::linalg {
+
+template <core::RealNumber T, core::Backend B = core::backend::Serial,
+          core::Communication C = core::comm::Single>
+class Vector;
+
+/// The size of one kind of vector, and the only way to create one.
+///
+/// ```cpp
+/// const linalg::Layout layout(registry.create_layout({.owned = cells, .components = 5}));
+/// linalg::Vector u = layout.create_vector<double>(core::Lifetime::persistent);
+/// ```
+///
+/// Like `ansatz::core::Layout`, it is a handle: copies are cheap and refer to the same layout,
+/// so solvers keep a copy. It can be passed wherever that one is expected.
+///
+/// @tparam B Type of the backend.
+/// @tparam C Type of the communication.
+template <core::Backend B = core::backend::Serial, core::Communication C = core::comm::Single>
+class Layout : public core::Layout<B, C> {
+public:
+  /// Adds the creation of vectors to a layout of the registry.
+  ///
+  /// @param sizes How much of a vector this rank holds.
+  explicit Layout(core::Layout<B, C> sizes) noexcept : core::Layout<B, C>(std::move(sizes)) {}
+
+  /// Also says where ghost values come from, so that they can be exchanged.
+  ///
+  /// All ranks create it together, each with its own neighbors. If a rank lists another one, that
+  /// one has to list it as well, or an exchange waits forever. Builds with assertions check this,
+  /// for which all ranks communicate.
+  ///
+  /// The values of one entry have to be next to each other in the vectors: component `c` of entry
+  /// `i` is number `i * components + c`.
+  ///
+  /// @param sizes How much of a vector this rank holds.
+  /// @param neighbors The ranks to exchange with, in any order, each of them once.
+  /// @throws core::FatalError if a rank does not exist or is listed twice, if an entry to send is
+  ///   not owned, or if the entries to receive are not exactly the ghost entries.
+  /// @pre Each rank expects as many entries from another one as that one sends to it.
+  // TODO: replace the neighbors after a change of the size.
+  Layout(core::Layout<B, C> sizes, std::vector<GhostNeighbor> neighbors)
+      : core::Layout<B, C>(std::move(sizes)),
+        ghosts_(detail::make_ghost_pattern(this->shape(), this->context().communication(),
+                                           std::move(neighbors))) {}
+
+  /// Creates a vector and registers it.
+  ///
+  /// It gets its memory from `ansatz::core::MemoryRegistry::allocate`, or at once if that was
+  /// called before. All ranks create the same vectors in the same order.
+  ///
+  /// @tparam T Type of the numbers.
+  /// @param lifetime Whether its contents survive a change of the layout's size.
+  /// @return The vector. All values are 0 once it has memory.
+  /// @throws core::FatalError if it is allocated at once and there is not enough memory, or if a
+  ///   `ansatz::core::LocalIndex` cannot count its values.
+  template <core::RealNumber T>
+  [[nodiscard]] Vector<T, B, C> create_vector(core::Lifetime lifetime) const {
+    return Vector<T, B, C>(*this, this->template create_array<T>(lifetime));
+  }
+
+private:
+  template <core::RealNumber, core::Backend, core::Communication>
+  friend class Vector;
+
+  /// The neighbors, after a check that they fit the size.
+  ///
+  /// @return What to exchange with whom.
+  /// @throws core::FatalError if there are ghost entries that come from nowhere.
+  [[nodiscard]] const std::shared_ptr<const detail::GhostPattern>& ghosts() const {
+    static const auto nobody = std::make_shared<const detail::GhostPattern>();
+    const core::Shape& shape = this->shape();
+    if (!ghosts_ && shape.ghost == 0) return nobody;
+    if (!ghosts_ || ghosts_->owned != shape.owned || ghosts_->ghost != shape.ghost) {
+      core::fatal("ghost values cannot be exchanged, as the layout was created without neighbors "
+                  "or changed its size");
+    }
+    return ghosts_;
+  }
+
+  std::shared_ptr<const detail::GhostPattern> ghosts_; ///< Null if it was created without neighbors.
+};
+
+/// A vector of which each rank holds a part.
+///
+/// `Layout::create_vector` creates one. There is no copy constructor, so that no large memory
+/// is used without a plan. Moving a vector hands over its memory and allocates nothing.
+///
+/// Algebra reads like mathematics. Each statement runs one loop over the values that this rank
+/// owns, and allocates nothing:
+///
+/// ```cpp
+/// y = a * x + b * z;
+/// y += a * x;
+/// const double length = y.norm();
+/// ```
+///
+/// It satisfies `ansatz::core::DistributedVector`, which lists all functions and operators. All
+/// vectors in a statement have the same layout, and the one on the left may also be on the right.
+/// Ghost values are neither used nor changed. Only `y = x` also works between `float` and `double`.
+///
+/// `dot` and the norms are those of the whole vector. All ranks call them together, as each sends
+/// one message. To get several results with a single message, see `local_dot`.
+///
+/// @tparam T Type of the numbers.
+/// @tparam B Type of the backend.
+/// @tparam C Type of the communication.
+template <core::RealNumber T, core::Backend B, core::Communication C>
+class Vector : public core::VectorOperators<Vector<T, B, C>> {
+public:
+  using value_type = T;             ///< Type of the numbers.
+  using layout_type = Layout<B, C>; ///< Type of the layout.
+
+  /// Computes a sum of vectors, as in `y = a * x + b * z`.
+  using core::VectorOperators<Vector>::operator=;
+
+  /// Not possible. Create a vector with the layout, and assign to it.
+  Vector(const Vector&) = delete;
+
+  /// Takes over the memory and the registration of another vector.
+  ///
+  /// @param other The vector, which can then only be assigned to by a move, or end.
+  Vector(Vector&& other) noexcept = default;
+
+  /// Copies the values of the entries that this rank owns.
+  ///
+  /// Ghost values are not copied, so exchange them before they are read.
+  ///
+  /// @param other The vector to copy.
+  /// @return This vector.
+  /// @pre Both vectors have the same layout and have memory, and neither was moved from.
+  Vector& operator=(const Vector& other) {
+    if (this != &other) copy(other);
+    return *this;
+  }
+
+  /// Copies the values of the entries that this rank owns, and rounds them if necessary.
+  ///
+  /// @tparam S Type of the numbers of the other vector.
+  /// @param other The vector to copy.
+  /// @return This vector.
+  /// @pre Both vectors have the same layout and have memory, and neither was moved from.
+  template <core::RealNumber S>
+    requires(!std::same_as<S, T>)
+  Vector& operator=(const Vector<S, B, C>& other) {
+    copy(other);
+    return *this;
+  }
+
+  /// Takes over the memory and the registration of another vector, and gives up its own.
+  ///
+  /// @param other The vector, which can then only be assigned to by a move, or end.
+  /// @return This vector.
+  Vector& operator=(Vector&& other) noexcept = default;
+
+  /// Releases the memory and removes the vector from the registry.
+  ~Vector() = default;
+
+  /// What determines its size.
+  ///
+  /// @return The layout that created it.
+  [[nodiscard]] const layout_type& layout() const noexcept { return layout_; }
+
+  /// @name Values
+  /// The numbers on this rank. Get them anew for each loop instead of keeping them, as a change
+  /// of the layout's size replaces the memory.
+  /// @{
+
+  /// All values: first those of the entries this rank owns, then those of the ghost entries.
+  ///
+  /// @return The values.
+  /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
+  [[nodiscard]] std::span<T> values() { return array_.values(); }
+
+  /// All values, to read only.
+  ///
+  /// @return The values.
+  /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
+  [[nodiscard]] std::span<const T> values() const { return array_.values(); }
+
+  /// The values of the entries that this rank owns.
+  ///
+  /// @return The values, without those of ghost entries.
+  /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
+  [[nodiscard]] std::span<T> owned_values() { return values().first(owned_size()); }
+
+  /// The values of the entries that this rank owns, to read only.
+  ///
+  /// @return The values, without those of ghost entries.
+  /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
+  [[nodiscard]] std::span<const T> owned_values() const { return values().first(owned_size()); }
+
+  /// @}
+
+  /// @name Ghost values
+  /// The exchange of ghost values with the ranks that own them. All ranks start the same exchanges
+  /// in the same order. Several can be on their way at once, but only one for each vector.
+  ///
+  /// The layout has to know the neighbors.
+  /// @{
+
+  /// Gives each ghost entry the values that its owner has now.
+  ///
+  /// Owners do not change their values from the refresh until the loop that reads the ghost values
+  /// has ended. After a change, ghost values are not valid until the next refresh.
+  ///
+  /// It works for a `const` vector, as it does not change what the vector stands for.
+  ///
+  /// @throws core::FatalError if the layout does not know where its ghost values come from.
+  void refresh_ghosts() const { start_refresh_ghosts().wait(); }
+
+  /// Starts what `refresh_ghosts` does, and returns without waiting.
+  ///
+  /// Ghost values are not used until it is done. Owners do not change their values from the start
+  /// until the loop that reads the ghost values has ended. After a change, ghost values are not
+  /// valid until the next refresh.
+  ///
+  /// @return Waits for the ghost values.
+  /// @throws core::FatalError if the layout does not know where its ghost values come from.
+  /// @pre No other exchange of this vector is on its way.
+  GhostExchange<T, C> start_refresh_ghosts() const { return start_exchange(std::nullopt); }
+
+  /// Combines the values of ghost entries into those of their owners.
+  ///
+  /// This is for loops that write results for entries of other ranks to the ghost entries. The
+  /// owner starts with its own value and takes those of the other ranks in the order of their
+  /// numbers, so the result is the same each time.
+  ///
+  /// A loop combines its results with what the ghost entries hold, so these have to be 0 before it
+  /// for `core::Combine::add`, and minus infinity for `core::Combine::max`. This function leaves
+  /// them so. Set them yourself in all other cases, or old values count as results:
+  ///
+  /// - after `refresh_ghosts`
+  /// - after a change between `add` and `max`
+  /// - for `max`, in a new vector and after a resize, as ghost values are then 0
+  ///
+  /// @param combine How they are combined.
+  /// @throws core::FatalError if the layout does not know whom its ghost entries belong to.
+  void combine_ghosts(core::Combine combine) { start_combine_ghosts(combine).wait(); }
+
+  /// Starts what `combine_ghosts` does, and returns without waiting.
+  ///
+  /// Until it is done, the vector is neither read nor changed.
+  ///
+  /// @param combine How they are combined.
+  /// @return Waits for the values, and then combines them.
+  /// @throws core::FatalError if the layout does not know whom its ghost entries belong to.
+  /// @pre No other exchange of this vector is on its way.
+  GhostExchange<T, C> start_combine_ghosts(core::Combine combine) { return start_exchange(combine); }
+
+  /// @}
+
+  /// @name Algebra
+  /// The named functions behind the operators, and reductions.
+  /// @{
+
+  /// Sets all values that this rank owns to 0.
+  void zero() {
+    T* const y = owned_values().data();
+    for_each_owned([y](core::LocalIndex i) { y[i] = 0; });
+  }
+
+  /// Copies the values of the entries that this rank owns, like `y = x`.
+  ///
+  /// @param x The vector to copy.
+  /// @pre Both vectors have the same layout and have memory, and neither was moved from.
+  void copy(const Vector& x) {
+    // Comes first, as it reports a vector that was moved from or has no memory.
+    const T* const from = x.owned_values().data();
+    const std::span<T> to = owned_values();
+    check_layout(x);
+    if (this == &x) return;
+    const B& backend = layout_.context().backend();
+    backend.copy(from, to.size(), to.data());
+    backend.wait();
+  }
+
+  /// Copies the values of the entries that this rank owns from a vector of another precision,
+  /// like `y = x`.
+  ///
+  /// @tparam S Type of the numbers of the other vector.
+  /// @param x The vector to copy. Values too large for this one become infinite.
+  /// @pre Both vectors have the same layout and have memory, and neither was moved from.
+  template <core::RealNumber S>
+    requires(!std::same_as<S, T>)
+  void copy(const Vector<S, B, C>& x) {
+    T* const y = owned_values().data();
+    const S* const from = x.owned_values().data();
+    check_layout(x);
+    for_each_owned([y, from](core::LocalIndex i) { y[i] = static_cast<T>(from[i]); });
+  }
+
+  /// Multiplies all values by a number, like `y *= a`.
+  ///
+  /// @param a The number.
+  // TODO(blas): scal.
+  void scale(T a) {
+    T* const y = owned_values().data();
+    for_each_owned([y, a](core::LocalIndex i) { y[i] *= a; });
+  }
+
+  /// Adds a multiple of a vector, like `y += a * x`.
+  ///
+  /// @param a What `x` is multiplied by.
+  /// @param x The vector to add. It may be this one.
+  /// @pre Both vectors have the same layout.
+  // TODO(blas): axpy.
+  void add_scaled(T a, const Vector& x) {
+    T* const y = owned_values().data();
+    const T* const values = x.owned_values().data();
+    check_layout(x);
+    for_each_owned([y, a, values](core::LocalIndex i) { y[i] += a * values[i]; });
+  }
+
+  /// Computes a sum of vectors in one loop, like `y = a * x + b * z`.
+  ///
+  /// It is fastest with up to 8 terms, or if their number is known at compile time, as it is for
+  /// the operators.
+  ///
+  /// @tparam N Number of terms, or `std::dynamic_extent`.
+  /// @param coefficients What each vector is multiplied by. Without any, the result is 0.
+  /// @param vectors The vectors to add. This one may be among them.
+  /// @pre There are as many vectors as coefficients, and all have the same layout.
+  template <std::size_t N>
+  void set_linear_combination(std::span<const T, N> coefficients,
+                              std::span<const Vector* const, N> vectors) {
+    assert(coefficients.size() == vectors.size() && "each vector needs one coefficient");
+    T* const y = owned_values().data();
+    for (const Vector* vector : vectors) check_layout(*vector);
+    if (vectors.empty()) {
+      zero();
+    } else if constexpr (N == std::dynamic_extent) {
+      const bool done = [&]<std::size_t... K>(std::index_sequence<K...>) {
+        return ((vectors.size() == K + 1 &&
+                 (set_linear_combination(coefficients.template first<K + 1>(),
+                                         vectors.template first<K + 1>()),
+                  true)) ||
+                ...);
+      }(std::make_index_sequence<8>());
+      if (done) return;
+      // TODO(benchmarks): this looks up the memory of each vector for every index, which is slow.
+      // TODO: a GPU cannot run it, as the loop captures spans of pointers to objects on the host.
+      for_each_owned([y, coefficients, vectors](core::LocalIndex i) {
+        T sum = coefficients[0] * vectors[0]->owned_values().data()[i];
+        for (std::size_t k = 1; k < vectors.size(); ++k) {
+          sum += coefficients[k] * vectors[k]->owned_values().data()[i];
+        }
+        y[i] = sum;
+      });
+    } else {
+      // TODO(benchmarks): the compiler uses SIMD only if this vector is not one of the terms, as it
+      // cannot tell that sharing memory is harmless here.
+      std::array<T, N> c;
+      std::array<const T*, N> v;
+      for (std::size_t k = 0; k < N; ++k) {
+        c[k] = coefficients[k];
+        v[k] = vectors[k]->owned_values().data();
+      }
+      for_each_owned([y, c, v](core::LocalIndex i) {
+        T sum = c[0] * v[0][i];
+        for (std::size_t k = 1; k < N; ++k) sum += c[k] * v[k][i];
+        y[i] = sum;
+      });
+    }
+  }
+
+  /// The sum of the products of the values of all ranks.
+  ///
+  /// Like the norms, it adds up in `double` also for vectors of `float`. All ranks call it
+  /// together, and all get the same result.
+  ///
+  /// @param x The other vector. It may be this one.
+  /// @return The dot product.
+  /// @pre Both vectors have the same layout.
+  [[nodiscard]] T dot(const Vector& x) const { return over_ranks(local_dot(x)); }
+
+  /// The 2-norm.
+  ///
+  /// @return The square root of the sum of the squares on all ranks.
+  [[nodiscard]] T norm() const { return over_ranks(local_norm()); }
+
+  /// The weighted root mean square norm: that of the values of all ranks times their weights.
+  ///
+  /// With the weights 1 / (tolerance of the value), a norm below 1 means that an error is within
+  /// its tolerance on average.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The norm, or 0 for a vector without values.
+  /// @pre Both vectors have the same layout.
+  [[nodiscard]] T wrms_norm(const Vector& weights) const {
+    return over_ranks(local_wrms_norm(weights));
+  }
+
+  /// The largest absolute value on any rank after multiplication with the weights.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The norm, or 0 for a vector without values. NaN if one of the products is.
+  /// @pre Both vectors have the same layout.
+  // TODO: in a form that shares a message with other maxima, once a solver needs several.
+  [[nodiscard]] T weighted_max_norm(const Vector& weights) const {
+    check_layout(weights);
+    const T* const x = owned_values().data();
+    const T* const w = weights.owned_values().data();
+    // A comparison with NaN is false, so std::max would lose one.
+    const auto larger = [](double a, double b) { return b > a || std::isnan(b) ? b : a; };
+    const double largest = reduce_owned(larger, [x, w](core::LocalIndex i) {
+      return static_cast<double>(std::abs(x[i] * w[i]));
+    });
+    // The maximum over the ranks may lose a NaN as well, so whether there is one travels along.
+    const bool is_nan = std::isnan(largest);
+    std::array<double, 2> numbers{is_nan ? 0.0 : largest, is_nan ? 1.0 : 0.0};
+    layout_.context().communication().max(numbers);
+    return numbers[1] > 0 ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(numbers[0]);
+  }
+
+  /// @}
+
+  /// @name Parts of shared sums
+  /// What this rank adds to a dot product or norm. Give several to `ansatz::core::sum_over_ranks`
+  /// to get all results with one message, or to `ansatz::core::start_sum_over_ranks` to work on
+  /// something else while it travels.
+  /// @{
+
+  /// The part of this rank in `dot`.
+  ///
+  /// @param x The other vector. It may be this one.
+  /// @return The sum of the products on this rank.
+  /// @pre Both vectors have the same layout.
+  // TODO(blas): dot.
+  [[nodiscard]] core::LocalSum<T> local_dot(const Vector& x) const {
+    return {{sum_of_products(x)}};
+  }
+
+  /// The part of this rank in `norm`.
+  ///
+  /// @return The sum of the squares on this rank.
+  // TODO(blas): nrm2.
+  [[nodiscard]] core::LocalNorm<T> local_norm() const { return {{sum_of_products(*this)}}; }
+
+  /// The part of this rank in `wrms_norm`.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The sum of the squares on this rank, and how many there are.
+  /// @pre Both vectors have the same layout.
+  [[nodiscard]] core::LocalRootMeanSquare<T> local_wrms_norm(const Vector& weights) const {
+    check_layout(weights);
+    const T* const x = owned_values().data();
+    const T* const w = weights.owned_values().data();
+    const double sum = reduce_owned(std::plus<>(), [x, w](core::LocalIndex i) {
+      const double scaled = static_cast<double>(x[i]) * static_cast<double>(w[i]);
+      return scaled * scaled;
+    });
+    return {{sum, static_cast<double>(owned_size())}};
+  }
+
+  /// @}
+
+private:
+  friend class Layout<B, C>;
+
+  /// Combines a layout with an array over it.
+  ///
+  /// @param layout The layout.
+  /// @param array Holds the values.
+  Vector(layout_type layout, core::Array<T, B, C> array)
+      : layout_(std::move(layout)), array_(std::move(array)) {}
+
+  /// How many values belong to this rank.
+  ///
+  /// @return The number of values, without those of ghost entries.
+  [[nodiscard]] std::size_t owned_size() const {
+    const core::Shape& shape = layout_.shape();
+    return static_cast<std::size_t>(shape.owned) * static_cast<std::size_t>(shape.components);
+  }
+
+  /// Checks that a vector can be combined with this one.
+  ///
+  /// @param x The other vector, of any precision.
+  template <core::RealNumber S>
+  void check_layout([[maybe_unused]] const Vector<S, B, C>& x) const {
+    assert(layout_ == x.layout() && "vectors with different layouts were combined");
+  }
+
+  /// The local indices of the values that this rank owns.
+  ///
+  /// @return The range, starting at 0.
+  [[nodiscard]] core::IndexRange owned_range() const {
+    return {.begin = 0, .end = static_cast<core::LocalIndex>(owned_size())};
+  }
+
+  /// Starts to exchange ghost values.
+  ///
+  /// @param combine How they change the values of the owner, or nothing to replace them.
+  /// @return Waits for the exchange.
+  [[nodiscard]] GhostExchange<T, C> start_exchange(std::optional<core::Combine> combine) const {
+    // Ghost values are copies, which may be renewed in a vector that is not changed. Its memory is
+    // never const.
+    T* const all = const_cast<T*>(values().data());
+    return GhostExchange<T, C>(layout_.context().communication(), layout_.ghosts(), all,
+                               layout_.shape().components, is_exchanging_, combine);
+  }
+
+  /// Adds one part over all ranks.
+  ///
+  /// @param part What this rank adds.
+  /// @return The result.
+  [[nodiscard]] T over_ranks(const core::LocalPart auto& part) const {
+    return std::get<0>(core::sum_over_ranks(layout_.context(), part));
+  }
+
+  /// Runs a loop over the values that this rank owns, and waits for it.
+  ///
+  /// @param body Called with each local index.
+  // TODO: without waiting, once a backend gains from it. Reading values() then has to wait.
+  template <class Body>
+  void for_each_owned(const Body& body) {
+    const B& backend = layout_.context().backend();
+    backend.for_each(owned_range(), body);
+    backend.wait();
+  }
+
+  /// Combines one number for each value that this rank owns.
+  ///
+  /// @param combine Makes one number out of two.
+  /// @param transform Called with each local index. Returns the number for it.
+  /// @return All numbers combined, or 0 if there are none.
+  template <class Combine, class Transform>
+  [[nodiscard]] double reduce_owned(const Combine& combine, const Transform& transform) const {
+    return layout_.context().backend().reduce(owned_range(), 0.0, combine, transform);
+  }
+
+  /// The dot product on this rank.
+  ///
+  /// @param other The other vector.
+  /// @return The sum of the products of the values that this rank owns.
+  [[nodiscard]] double sum_of_products(const Vector& other) const {
+    check_layout(other);
+    const T* const x = owned_values().data();
+    const T* const y = other.owned_values().data();
+    return reduce_owned(std::plus<>(), [x, y](core::LocalIndex i) {
+      return static_cast<double>(x[i]) * static_cast<double>(y[i]);
+    });
+  }
+
+  layout_type layout_;         ///< Determines the size.
+  core::Array<T, B, C> array_; ///< Holds the values.
+  /// Whether an exchange of ghost values is on its way. Shared with it, as this object may move.
+  std::shared_ptr<bool> is_exchanging_ = std::make_shared<bool>(false);
+};
+
+} // namespace ansatz::linalg

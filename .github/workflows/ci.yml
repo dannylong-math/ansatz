@@ -35,6 +35,7 @@ jobs:
       - run: cmake --build --preset ${{ matrix.preset }}
       - run: ctest --preset ${{ matrix.preset }} --no-tests=error
 
+  # Has neither MPI nor alpaka, so this also checks that ansatz builds without them.
   homebrew:
     name: ${{ matrix.preset }} (Homebrew)
     runs-on: ubuntu-latest
@@ -81,13 +82,36 @@ jobs:
       - name: Export for Codecov
         working-directory: build/coverage
         run: |
-          # Empty as long as the only library code that runs is in derivative tests, which
-          # this preset leaves out.
           "$(dirname "$CXX")/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
             -ignore-filename-regex='.*/(tests|_deps)/.*' @cpp-checks-objects.txt > coverage.lcov
+          test -s coverage.lcov
       - uses: codecov/codecov-action@v7
         with:
           files: build/coverage/coverage.lcov
           disable_search: true
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  # Checks the documentation comments and builds the site. Nothing is published.
+  website:
+    runs-on: ubuntu-latest
+    env:
+      ASTRO_TELEMETRY_DISABLED: 1
+      VARDE_LIBCLANG: /usr/lib/llvm-22
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Install Clang and the headers of MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-22 libclang1-22 libopenmpi-dev
+      - run: website/setup.sh
+      - run: npm run lint
+        working-directory: website
+      - run: npm run build
+        working-directory: website

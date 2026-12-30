@@ -14,3 +14,9 @@ Checks: >-
   -performance-enum-size,
   -performance-avoid-endl,
   -concurrency-mt-unsafe
+CheckOptions:
+  # Rejects (void)f(), which would hide a dropped Result. Dropping one is written f().ignore().
+  # The rest is the default.
+  bugprone-unused-return-value.CheckedReturnTypes: >-
+    ^::ansatz::core::Result$;^::std::error_code$;^::std::error_condition$;^::std::errc$;^::std::expected$;^::boost::system::error_code$
+  bugprone-unused-return-value.AllowCastToVoid: false
