@@ -262,6 +262,7 @@ ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(linalg/basis_ranks_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/basis_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/block_basis_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/block_solvers_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin)
 ansatz_test(linalg/block_vector_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/composed_operators_ranks_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
