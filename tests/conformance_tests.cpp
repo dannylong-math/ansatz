@@ -5,7 +5,10 @@
 // checked by functions like check_vector, in the tests of the type.
 
 #include <boost/ut.hpp>
+#include <ansatz/core/derivatives.hpp>
+#include <ansatz/core/simd.hpp>
 #include <ansatz/core/vector.hpp>
+#include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/linalg/vector.hpp>
 
 namespace {
@@ -17,6 +20,13 @@ static_assert(core::Vector<linalg::Vector<double>>);
 static_assert(core::Vector<linalg::Vector<float>>);
 static_assert(core::DistributedVector<linalg::Vector<double>>);
 static_assert(core::DistributedVector<linalg::Vector<float>>);
+
+static_assert(core::SmallVector<linalg::SmallVector<double, 3>>);
+static_assert(core::SmallVector<linalg::SmallVector<float, 1>>);
+static_assert(core::SmallVector<linalg::SmallVector<core::Simd<double, 4>, 3>>);
+static_assert(core::SmallVector<linalg::SmallVector<core::Simd<float, 8>, 3>>);
+static_assert(core::NumberArray<linalg::SmallVector<double, 3>>);
+static_assert(core::NumberArray<linalg::SmallVector<core::Simd<float, 8>, 3>>);
 
 const suite<"conformance"> conformance_suite = [] {
   "every type satisfies its concepts"_test = [] { expect(true) << "or this does not compile"; };
