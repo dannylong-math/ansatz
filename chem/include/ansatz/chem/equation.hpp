@@ -7,6 +7,7 @@
 ///
 /// 2 * H2 + O2 <=> 2 * H2O   // a reaction in both directions
 /// 2 * H + M <=> H2 + M      // one that needs a collision with any molecule
+/// H + OH (+M) <=> H2O (+M)  // the same, but less so at high pressure
 /// ```
 #pragma once
 
@@ -23,13 +24,23 @@
 /// Amounts are molar concentrations, and all numbers are in SI units.
 namespace ansatz::chem {
 
+/// How the molecules of an equation collide with any other one.
+enum class ThirdBody {
+  none,      ///< Not at all.
+  collision, ///< `+ M`: the rate is proportional to the concentration of `M`.
+  falloff    ///< `(+M)`: only the rate constant depends on it, and is limited.
+};
+
 /// One side of an equation: how many molecules of each species take part.
 /// @tparam N Number of species.
-/// @tparam ThirdBody Whether the side ends with `+ M`.
-template <std::size_t N, bool ThirdBody = false> struct Side {
+/// @tparam third_body Whether the side ends with `+ M` or `(+M)`.
+template <std::size_t N, ThirdBody third_body = ThirdBody::none> struct Side {
   /// Number of molecules of each species [-].
   std::array<int, N> counts{};
 };
+
+/// `+M` in parentheses, see `M`.
+struct FalloffMolecule {};
 
 /// The name of a species in equations. `species` creates them.
 /// @tparam Index Its place among the concentrations.
@@ -47,6 +58,12 @@ struct Species {
     side.counts[Index] = 1;
     return side;
   }
+
+  /// One molecule of it at the end of a side with `(+M)`, such as `H2O (+M)`.
+  /// @return The side.
+  constexpr Side<N, ThirdBody::falloff> operator()(FalloffMolecule /*unused*/) const {
+    return {Side<N>(*this).counts};
+  }
 };
 
 /// Stands for any molecule in an equation, see `M`.
@@ -54,14 +71,26 @@ struct AnyMolecule {};
 
 /// Any molecule, which takes part in a collision and leaves it unchanged. It is the last on both
 /// sides of an equation: `2 * H + M <=> H2 + M`.
+///
+/// Tables write `(+M)` if the reaction needs fewer collisions at high pressure. Do the same:
+/// `H + OH (+M) <=> H2O (+M)`. Such an equation belongs to a rate constant with a limit at low and
+/// one at high pressure, and `+ M` to all others.
 inline constexpr AnyMolecule M;
+
+/// The `+M` in `H2O (+M)`.
+/// @return What the last species of a side takes in parentheses.
+constexpr FalloffMolecule operator+(AnyMolecule /*unused*/) { return {}; }
 
 /// The equation of a reaction that runs in both directions.
 /// @tparam N Number of species.
-/// @tparam ThirdBody Whether it needs a collision with any molecule, `M`.
-template <std::size_t N, bool ThirdBody> struct Equation {
-  static constexpr std::size_t species_count = N;   ///< Number of species.
-  static constexpr bool has_third_body = ThirdBody; ///< Whether both sides end with `+ M`.
+/// @tparam third_body Whether it needs a collision with any molecule, `M`.
+template <std::size_t N, ThirdBody third_body> struct Equation {
+  /// Number of species.
+  static constexpr std::size_t species_count = N;
+  /// Whether both sides end with `+ M` or `(+M)`.
+  static constexpr bool has_third_body = third_body != ThirdBody::none;
+  /// Whether both sides end with `(+M)`.
+  static constexpr bool is_falloff = third_body == ThirdBody::falloff;
 
   Side<N> reactants; ///< Left side, without `M`.
   Side<N> products;  ///< Right side, without `M`.
@@ -69,8 +98,8 @@ template <std::size_t N, bool ThirdBody> struct Equation {
 
 namespace detail {
 
-template <std::size_t N, bool ThirdBody>
-constexpr Side<N, ThirdBody> as_side(const Side<N, ThirdBody>& side) {
+template <std::size_t N, ThirdBody third_body>
+constexpr Side<N, third_body> as_side(const Side<N, third_body>& side) {
   return side;
 }
 template <std::size_t Index, std::size_t N>
@@ -87,6 +116,15 @@ template <class A, class B>
 concept SameMechanism = Molecules<A> && Molecules<B> && requires(const A& a, const B& b) {
   requires std::same_as<decltype(as_side(a)), decltype(as_side(b))>;
 };
+
+// The number in front of a species.
+template <std::integral Count> constexpr int molecule_count(Count count) {
+  const int molecules = static_cast<int>(count);
+  if (molecules < 1 || static_cast<Count>(molecules) != count) {
+    core::fatal("the number of molecules of a species has to be at least 1 and fit into an int");
+  }
+  return molecules;
+}
 
 } // namespace detail
 
@@ -106,20 +144,34 @@ template <std::size_t N> constexpr auto species() {
   }(std::make_index_sequence<N>());
 }
 
+/// @name Several molecules
 /// Several molecules of a species, such as `2 * H`.
+/// @{
+
+/// Molecules in the middle of a side, or at the end of one without `(+M)`.
 /// @param count How many, an integer of at least 1. `1.5 * O2` does not compile [-].
 /// @param species The species.
 /// @return A side of an equation.
 template <std::integral Count, std::size_t Index, std::size_t N>
 constexpr Side<N> operator*(Count count, const Species<Index, N>& species) {
-  const int molecules = static_cast<int>(count);
-  if (molecules < 1 || static_cast<Count>(molecules) != count) {
-    core::fatal("the number of molecules of a species has to be at least 1 and fit into an int");
-  }
   Side<N> side = species;
-  side.counts[Index] = molecules;
+  side.counts[Index] = detail::molecule_count(count);
   return side;
 }
+
+/// Molecules at the end of a side with `(+M)`, such as `2 * OH (+M)`.
+/// @param count How many, an integer of at least 1 [-].
+/// @param last One molecule of the species, with `(+M)`.
+/// @return A side of an equation.
+template <std::integral Count, std::size_t N>
+constexpr Side<N, ThirdBody::falloff> operator*(Count count,
+                                                const Side<N, ThirdBody::falloff>& last) {
+  Side<N, ThirdBody::falloff> side = last;
+  for (int& molecules : side.counts) molecules *= detail::molecule_count(count);
+  return side;
+}
+
+/// @}
 
 /// The molecules of both, such as `H + O2`.
 /// @param a A species, or some molecules.
@@ -139,12 +191,24 @@ constexpr auto operator+(const A& a, const B& b) {
 /// @return A side of an equation.
 template <detail::Molecules A> constexpr auto operator+(const A& a, AnyMolecule /*unused*/) {
   return []<std::size_t N>(const Side<N>& side) {
-    return Side<N, true>{side.counts};
+    return Side<N, ThirdBody::collision>{side.counts};
   }(detail::as_side(a));
 }
 
+/// Molecules in front of the last ones of a side with `(+M)`, such as `H + OH (+M)`.
+/// @param a A species, or some molecules.
+/// @param last The last ones.
+/// @return A side of an equation.
+template <detail::Molecules A, std::size_t N>
+  requires detail::SameMechanism<A, Side<N>>
+constexpr Side<N, ThirdBody::falloff> operator+(const A& a,
+                                                const Side<N, ThirdBody::falloff>& last) {
+  return {(a + Side<N>{last.counts}).counts};
+}
+
 /// @name Equations
-/// Both sides of a reaction, such as `H + O2 <=> O + OH`. Either both end with `+ M` or none.
+/// Both sides of a reaction, such as `H + O2 <=> O + OH`. Either both end with `+ M`, or both with
+/// `(+M)`, or none.
 /// @{
 
 /// A reaction between the molecules that it names.
@@ -155,7 +219,7 @@ template <class A, class B>
   requires detail::SameMechanism<A, B>
 constexpr auto operator<=>(const A& reactants, const B& products) {
   return []<std::size_t N>(const Side<N>& left, const Side<N>& right) {
-    return Equation<N, false>{left, right};
+    return Equation<N, ThirdBody::none>{left, right};
   }(detail::as_side(reactants), detail::as_side(products));
 }
 
@@ -163,9 +227,10 @@ constexpr auto operator<=>(const A& reactants, const B& products) {
 /// @param reactants Left side.
 /// @param products Right side.
 /// @return The equation.
-template <std::size_t N>
-constexpr Equation<N, true> operator<=>(const Side<N, true>& reactants,
-                                        const Side<N, true>& products) {
+template <std::size_t N, ThirdBody third_body>
+  requires(third_body != ThirdBody::none)
+constexpr Equation<N, third_body> operator<=>(const Side<N, third_body>& reactants,
+                                              const Side<N, third_body>& products) {
   return {{reactants.counts}, {products.counts}};
 }
 
