@@ -219,6 +219,7 @@ ansatz_test(guides/mesh_mpi_tests.cpp RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(guides/nonlin_tests.cpp LIBRARIES ansatz::nonlin)
 ansatz_test(guides/ode_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin ansatz::ode)
+ansatz_test(guides/phys_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(guides/sbp_tests.cpp LIBRARIES ansatz::sbp)
 ansatz_test(guides/tensor_tests.cpp LIBRARIES ansatz::linalg ansatz::mesh ansatz::tensor)
 ansatz_test(guides/tensor_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::tensor)
