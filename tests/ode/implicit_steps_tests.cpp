@@ -43,6 +43,7 @@ struct DiagonalSolver {
   struct Scales {
     const Vector* unknowns;
     const Vector* residual;
+    double max_step_length;
   };
   template <class E>
   core::Result<void, nonlin::SolveError> solve(E& equation, Vector& u, const Scales& scales) {
@@ -273,7 +274,7 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
                                    Vector& out) -> ode::EvaluationResult {
           ++residuals;
           // The solver has changed its state twice by then.
-          if (t == 0.5 and ++calls_in_second_step == 3) {
+          if (t == 0.5 and ++calls_in_second_step >= 3) {
             return core::recoverable(core::EvaluationError::invalid_state, "negative density");
           }
           return implicit_entrywise<double>([](double, double x, double x_dot) { return x_dot + 4 * x * x; })(
@@ -284,12 +285,24 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
     const auto result = stepper.solve(s.u);
     expect(not result) << fatal;
     expect(result.error().error_code == ode::StepError::nonlinear_solve_failed);
-    expect(that % result.error().message == "negative density"sv);
+    expect(result.error().message.contains("negative density")) << result.error().message;
     expect(that % stepper.statistics().step == 1U);
     expect(that % stepper.statistics().time == 0.25);
     expect(that % stepper.statistics().nonlinear_iterations > 1U) << "also those of the failed solve";
     expect(that % stepper.statistics().implicit_residual_evaluations == residuals);
     expect(approx(s.u.owned_values()[0], 1.0, tolerance)) << "u + u^2 = 2";
+  };
+
+  // The step is 1e5 times as long as the acceptable error, which is all that is known of a size here.
+  tag("fn:ansatz::ode::TimeStepper::add_nonlinear_solver") / "solves steps from a state of 0"_test = [] {
+    ImplicitSetup<double> s;
+    ode::TimeStepper stepper({.end_time = 0.1, .time_step = 0.1, .method = backward_euler}, s.layout);
+    stepper.add_implicit_residual(implicit_entrywise<double>([](double, double u, double u_dot) { return u_dot + u - 1; }))
+        .add_jvp(jvp_entrywise<double>([](double, double, double v, double v_dot) { return v_dot + v; }));
+    s.connect_and_start(stepper, 0, 0);
+    const auto result = stepper.solve(s.u);
+    expect(bool(result)) << (result ? "" : result.error().message);
+    expect(approx(s.u.owned_values()[0], 0.1 / 1.1, tolerance));
   };
 
   tag("fn:ansatz::ode::TimeStepper::solve") / "too few iterations are a failure"_test = [] {

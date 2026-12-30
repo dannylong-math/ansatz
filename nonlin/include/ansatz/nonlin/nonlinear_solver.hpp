@@ -121,12 +121,16 @@ concept LinearSolver =
 /// Why a system of nonlinear equations was not solved.
 enum class [[nodiscard]] SolveError : std::uint8_t {
   max_iterations, ///< The largest number of iterations was not enough.
+  /// No step was good: the residual could not be computed after it, however short it was, or five
+  /// steps in a row had the largest length that is allowed.
+  line_search_failed,
   /// The last step was tiny, but the residual is still too large. The iteration makes no progress.
   step_too_small,
   /// The linear solver did not reduce the linear residual at all, or missed its tolerance although
   /// the settings require it.
   linear_solve_failed,
-  /// A function of the equation reported a failure, or the residual is not finite.
+  /// A function of the equation reported a failure at the state that the solver has reached, or at
+  /// the guess, or the residual of the guess is not finite.
   evaluation_failed,
 };
 
@@ -137,6 +141,7 @@ enum class [[nodiscard]] SolveError : std::uint8_t {
 [[nodiscard]] constexpr std::string_view to_string(SolveError error) noexcept {
   switch (error) {
   case SolveError::max_iterations: return "max_iterations";
+  case SolveError::line_search_failed: return "line_search_failed";
   case SolveError::step_too_small: return "step_too_small";
   case SolveError::linear_solve_failed: return "linear_solve_failed";
   case SolveError::evaluation_failed: return "evaluation_failed";

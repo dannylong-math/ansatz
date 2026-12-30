@@ -86,6 +86,7 @@ const suite<"nonlinear solver"> nonlinear_solver_suite = [] {
   tag("fn:ansatz::nonlin::to_string") / "errors have names"_test = [] {
     const auto name = [](SolveError error) { return std::string(to_string(error)); };
     expect(that % name(SolveError::max_iterations) == std::string("max_iterations"));
+    expect(that % name(SolveError::line_search_failed) == std::string("line_search_failed"));
     expect(that % name(SolveError::step_too_small) == std::string("step_too_small"));
     expect(that % name(SolveError::linear_solve_failed) == std::string("linear_solve_failed"));
     expect(that % name(SolveError::evaluation_failed) == std::string("evaluation_failed"));

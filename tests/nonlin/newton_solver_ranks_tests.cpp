@@ -162,7 +162,7 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
     const auto& statistics = problem.solver.last_statistics();
     // GMRES sends two for each iteration, and two more for each solve.
     const int of_gmres = 2 * statistics.linear_iterations + 2 * statistics.step;
-    const int of_guess = 2;
+    const int of_guess = 3;
     expect(that % (log.reductions.size() - before) ==
            static_cast<std::size_t>(5 * statistics.step + of_guess + of_gmres));
   };
@@ -188,7 +188,40 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
       expect(that % equation.calls == call) << "nobody goes on";
       expect(is_same(problem.solver.last_statistics().step));
     }
-  } | std::vector{Function::residual, Function::jvp_setup, Function::jvp, Function::precondition};
+  } | std::vector{Function::jvp_setup, Function::jvp, Function::precondition};
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") /
+      "a failure at a trial state on one rank shortens the step on all"_test = [] {
+    // The first call is at the guess, which has to succeed.
+    for (int call = 2;; ++call) {
+      Problem<Recording> problem;
+      const bool is_last = problem.chain.rank + 1 == problem.chain.size;
+      FailsAt<Chain> equation{.equation = problem.chain,
+                              .function = Function::residual,
+                              .failing_call = call,
+                              .is_failing = is_last};
+      const auto result = problem.solver.solve(equation, problem.u);
+      expect(bool(result)) << "call=" << call << fatal;
+      const auto& statistics = problem.solver.last_statistics();
+      expect(is_same(statistics.step));
+      expect(is_same(statistics.residual_norm));
+      expect(is_same(statistics.step_norm));
+      if (equation.calls < call) { break; }
+      expect(that % statistics.residual_evaluations == statistics.step + 2) << "call=" << call;
+    }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a failure at the guess on one rank ends the solve"_test = [] {
+    Problem<Recording> problem;
+    FailsAt<Chain> equation{.equation = problem.chain,
+                            .function = Function::residual,
+                            .failing_call = 1,
+                            .is_failing = problem.chain.rank == 0};
+    const auto result = problem.solver.solve(equation, problem.u);
+    expect(not result) << fatal;
+    expect(that % result.error().error_code == SolveError::evaluation_failed);
+    expect(that % equation.calls == 1);
+  };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "NaN on one rank ends the solve on all"_test = [] {
     Problem<Recording> problem;

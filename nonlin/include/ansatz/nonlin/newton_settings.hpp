@@ -62,6 +62,14 @@ struct NewtonSettings {
   /// The guess counts as solved only if its residual is below this fraction of
   /// `residual_tolerance`. So one step is taken from a guess that is only just good enough.
   double guess_tolerance = 0.01;
+
+  /// Largest 2-norm of a scaled step. Longer ones are shortened to it. After five of them in a row,
+  /// the solver gives up with `SolveError::line_search_failed`.
+  ///
+  /// 0 stands for `Scales::max_step_length`, which time steppers set to infinity. If that is 0 as
+  /// well, it is 1000 times the norm of the scaled guess, but at least 1. That is too short for a
+  /// guess of 0 if the scaled solution is much larger than 1, so set it in this case.
+  double max_step_length = 0;
 };
 
 namespace detail {
@@ -71,6 +79,9 @@ inline NewtonSettings checked(const NewtonSettings& s) {
   if (!(s.residual_tolerance >= 0) || !(s.step_tolerance >= 0) || !(s.min_linear_tolerance >= 0) ||
       !(s.guess_tolerance >= 0)) {
     core::fatal("the tolerances of Newton's method have to be 0 or positive");
+  }
+  if (!(s.max_step_length >= 0)) {
+    core::fatal("the largest step of Newton's method has to be positive, or 0 for the default");
   }
   if (s.max_iterations < 1) core::fatal("Newton's method needs at least one iteration");
   const auto is_fraction = [](double x) { return x > 0 && x < 1; };

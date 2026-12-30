@@ -310,7 +310,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expected.solver.solve(plain, expected.u).ignore();
     // The first call after one step.
     for (const auto [function, call] :
-         {std::pair(Function::residual, 3), std::pair(Function::jvp_setup, 2),
+         {std::pair(Function::jvp_setup, 2),
           std::pair(Function::jvp, expected.solver.last_statistics().jvp_evaluations + 1)}) {
       FailsAt<CircleAndHyperbola> equation{.equation = {}, .function = function, .failing_call = call};
       Newton newton({5.0, 2.0});
@@ -367,16 +367,80 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(std::isnan(statistics.residual_norm));
   };
 
-  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a step to a state without a residual is undone"_test = [] {
-    Newton newton({10.0});
-    Logarithm equation;
-    expect_error(newton.solver.solve(equation, newton.u), SolveError::evaluation_failed);
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "shortens a step to a state without a residual"_test = [] {
+    Newton newton({10.0}, {.max_iterations = 1});
+    Logarithm equation;  // which returns NaN there, and reports no failure
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::max_iterations);
     const auto& statistics = newton.solver.last_statistics();
-    expect(that % newton.u.values()[0] == 10.0);
+    expect(approx(statistics.step_norm, 10 * std::log(10.0) / 4, 1e-13)) << "halved twice";
+    expect(approx(newton.u.values()[0], 10 - statistics.step_norm, 1e-13));
+    expect(that % statistics.residual_evaluations == 4);
+
+    Newton to_the_end({10.0});
+    expect(bool(to_the_end.solver.solve(equation, to_the_end.u)));
+    expect(approx(to_the_end.u.values()[0], 1.0, 1e-5));
+
+    Newton with_failure({5.0, 2.0});
+    FailsAt<CircleAndHyperbola> fails{.equation = {}, .function = Function::residual, .failing_call = 3};
+    expect(bool(with_failure.solver.solve(fails, with_failure.u))) << "also if the failure is reported";
+    expect(that % largest_residual(with_failure.u) < 1e-5);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "gives up if no step leads to a residual"_test = [] {
+    struct OnlyAtGuess : NoSolution {
+      Evaluation residual(const linalg::Vector<double>& u, linalg::Vector<double>& out) {
+        out.values()[0] = 1;
+        if (u.values()[0] == 7) { return core::ok(); }
+        return core::recoverable(core::EvaluationError::invalid_state, "no density");
+      }
+    } equation;
+    Newton newton({7.0});
+    const auto result = newton.solver.solve(equation, newton.u);
+    expect_error(result, SolveError::line_search_failed);
+    expect(result.error().message.contains("no density")) << result.error().message;
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % newton.u.values()[0] == 7.0);
     expect(that % statistics.step == 0);
-    expect(that % statistics.residual_evaluations == 2);
-    expect(approx(statistics.residual_max, std::log(10.0), 1e-14));
-    expect(approx(statistics.residual_norm, std::log(10.0), 1e-14));
+    expect(that % statistics.residual_evaluations == 6) << "at the guess and at 5 other states";
+    expect(that % statistics.residual_max == 1.0);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::max_step_length") / "limits the scaled 2-norm of a step"_test = [] {
+    Cubes equation{.b = {1000, 1000}};
+    Newton newton({1.0, 1.0}, {.max_iterations = 1, .max_step_length = 0.5});
+    auto scale = newton.create();
+    newton.set(scale, {0.3, 0.4});
+    expect_error(newton.solver.solve(equation, newton.u, {.unknowns = &scale}), SolveError::max_iterations);
+    expect(approx(newton.solver.last_statistics().step_norm, 0.5, 1e-14));
+    const double change = newton.u.values()[0] - 1;
+    expect(approx(change, 1.0, 1e-14)) << "in the direction of the Newton step";
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::max_step_length") /
+      "is 1000 times the size of the guess by default, and at least 1"_test = [] {
+    // The Newton step is about 1e6 / 3 from a guess of 1e-2, and far more from the smaller one.
+    Cubes equation{.b = {1e2}};
+    for (const auto [guess, longest] : {std::pair(1e-2, 10.0), std::pair(1e-4, 1.0)}) {
+      Newton newton({guess}, {.max_iterations = 1});
+      expect_error(newton.solver.solve(equation, newton.u), SolveError::max_iterations);
+      expect(approx(newton.solver.last_statistics().step_norm, longest, 1e-12)) << "guess=" << guess;
+    }
+    constexpr double none = std::numeric_limits<double>::infinity();
+    Newton unlimited({1e-2}, {.max_iterations = 1});
+    expect_error(unlimited.solver.solve(equation, unlimited.u, {.max_step_length = none}),
+                 SolveError::max_iterations);
+    expect(that % unlimited.solver.last_statistics().step_norm > 1e5);
+    Newton limited({1e-2}, {.max_iterations = 1, .max_step_length = 2});
+    expect_error(limited.solver.solve(equation, limited.u, {.max_step_length = none}), SolveError::max_iterations);
+    expect(approx(limited.solver.last_statistics().step_norm, 2.0, 1e-12)) << "the settings decide";
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "gives up after five of the longest steps"_test = [] {
+    NoSolution equation;  // whose steps have the length 1
+    Newton newton({0.0}, {.max_step_length = 0.5});
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::line_search_failed);
+    expect(that % newton.solver.last_statistics().step == 5);
+    expect(that % newton.u.values()[0] == -2.5);
   };
 
   tag("fn:ansatz::nonlin::NewtonSettings::step_tolerance") / "is the largest step that is too small"_test = [] {
@@ -523,6 +587,8 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(throws<core::FatalError>([&] { create({.max_forcing_term = 1}); }));
     expect(throws<core::FatalError>([&] { create({.min_linear_tolerance = nan}); }));
     expect(throws<core::FatalError>([&] { create({.guess_tolerance = -1}); }));
+    expect(throws<core::FatalError>([&] { create({.max_step_length = -1}); }));
+    expect(throws<core::FatalError>([&] { create({.max_step_length = nan}); }));
 
     Newton newton({2.0});
     Ones equation;
