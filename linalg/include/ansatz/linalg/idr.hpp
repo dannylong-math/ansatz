@@ -26,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -51,6 +52,11 @@ struct IdrSettings {
 /// takes a few more iterations than GMRES without a restart, and its residual can grow for a while.
 ///
 /// In exact arithmetic, a system of \f$n\f$ equations takes at most \f$n + n / s\f$ iterations.
+///
+/// It is not made for matrices that are close to skew-symmetric, \f$A^T = -A\f$, such as those of
+/// transport without any diffusion. The residual then grows, until the solve ends with
+/// `LinearSolveError::breakdown`. A large \f$s\f$ can help, or `Gmres`. A singular matrix also ends
+/// with a breakdown, unless the system has a solution that is found before.
 ///
 /// The random vectors are the same in each solve and in each run on the same ranks, see
 /// `Vector::set_random`, and so is the result. If the entries are divided among the ranks in
@@ -159,12 +165,15 @@ private:
   /// How large the residual was in a cycle.
   struct Progress {
     double tolerance; ///< What the residual should reach.
+    double first;     ///< The norm at the start.
     double largest;   ///< The largest norm so far.
     double norm;      ///< The last norm.
   };
 
   /// Precision of the vectors.
   static constexpr double epsilon = std::numeric_limits<typename V::value_type>::epsilon();
+  /// Part of a number that can be a rounding error. The factor leaves room for sums of many.
+  static constexpr double rounding = 10 * epsilon;
 
   /// Checks the settings before anything is created with them.
   ///
@@ -224,7 +233,7 @@ private:
   template <class A> End run_cycle(const Problem<A>& problem, double norm, double tolerance) {
     auto& [shadows, directions, images, r, v, w, correction] = *storage_;
     correction.zero();
-    Progress progress{.tolerance = tolerance, .largest = norm, .norm = norm};
+    Progress progress{.tolerance = tolerance, .first = norm, .largest = norm, .norm = norm};
     double omega = 1;
     const std::span products = std::span(sums_).first(s_);
     const std::span residual_products = std::span(sums_).subspan(s_, s_);
@@ -257,6 +266,7 @@ private:
       }
 
       if (is_last_of_round) {
+        if (image_squares == 0) return singular();
         omega = length_of_step(image_squares, image_residual, progress.norm);
         take_step(omega);
         for (std::size_t j = 0; j < s_; ++j) {
@@ -264,7 +274,7 @@ private:
         }
       } else {
         if (i == 0) std::ranges::copy(residual_products, projections_.begin());
-        make_biorthogonal(k, products);
+        if (!make_biorthogonal(k, products)) return singular();
         const double beta = projections_[k] / products[k];
         take_step(beta);
         for (std::size_t j = k + 1; j < s_; ++j) projections_[j] -= beta * products[j];
@@ -277,6 +287,15 @@ private:
         return detail::CycleEnd{.obstacle = {}, .is_cut_short = true};
       }
     }
+  }
+
+  /// The end of a cycle that found that the operator maps a direction to 0, or to a combination of
+  /// other vectors.
+  ///
+  /// @return The end.
+  static detail::CycleEnd singular() {
+    return {.obstacle = "cannot continue, as the operator seems to be singular, or the tolerance "
+                        "is too small for the precision of the vectors"};
   }
 
   /// What the norm of the residual has to reach. Rounding errors are about as large as those of the
@@ -299,6 +318,12 @@ private:
     progress.largest = std::max(progress.largest, progress.norm);
     solve_.finish_step(progress.norm);
     if (progress.norm <= target(progress)) return detail::CycleEnd{};
+    if (epsilon * progress.largest >= progress.first) {
+      return detail::CycleEnd{
+          .obstacle = "cannot continue, as the residual grew until its rounding errors were as "
+                      "large as the first one, so the operator may be singular or nearly "
+                      "skew-symmetric"};
+    }
     return std::nullopt;
   }
 
@@ -335,13 +360,17 @@ private:
   ///
   /// @param k Place in the round.
   /// @param products Those of the random vectors with the image, before and after.
-  void make_biorthogonal(std::size_t k, std::span<double> products) {
+  /// @return Whether more than rounding errors is left of product `k`.
+  bool make_biorthogonal(std::size_t k, std::span<double> products) {
     auto& [shadows, directions, images, r, v, w, correction] = *storage_;
+    double largest = std::abs(products[k]);
     for (std::size_t i = 0; i < k; ++i) {
       const double alpha = products[i] / entry(i, i);
       coefficients_[i] = -alpha;
       for (std::size_t j = i + 1; j < s_; ++j) products[j] -= alpha * entry(j, i);
+      largest = std::max(largest, std::abs(alpha * entry(k, i)));
     }
+    if (!(std::abs(products[k]) > rounding * largest)) return false;
 
     const auto coefficients = std::span<const double>(coefficients_).first(k);
     v.add_scaled_basis(coefficients, directions);
@@ -349,6 +378,7 @@ private:
     directions.set(static_cast<int>(k), 1, v);
     images.set(static_cast<int>(k), 1, w);
     for (std::size_t j = k; j < s_; ++j) entry(j, k) = products[j];
+    return true;
   }
 
   /// Computes how far to go in the direction of the residual.

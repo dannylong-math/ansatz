@@ -90,7 +90,7 @@ enum class [[nodiscard]] LinearSolveError : std::uint8_t {
   max_iterations,    ///< The largest number of iterations was not enough.
   /// The method cannot continue. The operator is singular, or too close to it for the precision of
   /// the solver, or a number is not finite. `ConjugateGradient` also ends like this if the operator
-  /// or the preconditioner is not positive definite.
+  /// or the preconditioner is not positive definite, and `Idr` if the residual grows without a limit.
   breakdown,
   /// The method gave up, as a whole cycle of iterations reduced the residual by less than 0.1
   /// percent.
