@@ -180,6 +180,15 @@ ansatz_test(index_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(linalg/ghost_neighbors_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghost_exchange_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghosts_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/small_derivatives_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::linalg misaligned_malloc)
+set_source_files_properties(linalg/small_derivatives_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+# With the least optimization that is supported. More of it hides mistakes of Enzyme in loops,
+# because the compiler unrolls them first.
+ansatz_test(linalg/small_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
+set_source_files_properties(linalg/small_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
+ansatz_test(linalg/small_matrix_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_vector_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_algebra_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
