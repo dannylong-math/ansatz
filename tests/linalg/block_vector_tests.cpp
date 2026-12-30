@@ -110,6 +110,26 @@ const suite<"block vector"> block_vector_suite = [] {
     expect(that % read(v.x) == std::vector{9.0, 0.0, 16.0, 1.0}) << "in place";
   };
 
+  tag("fn:ansatz::linalg::BlockVector::set_random") / "gives each block other numbers"_test = [] {
+    const core::Context context;
+    core::MemoryRegistry registry(context);
+    const linalg::BlockLayout layout(linalg::Layout(registry.create_layout({.owned = 1000})), 3);
+    auto x = layout.create_vector<double>(Lifetime::persistent);
+    auto y = layout.create_vector<double>(Lifetime::persistent);
+    registry.allocate();
+    x.set_random(0);
+    y.set_random(1);
+    const double deviation = 5 * std::sqrt(1000) / 3;
+    for (std::size_t k = 0; k < 3; ++k) {
+      expect(approx(x[k].dot(x[k]), 1000.0 / 3, 50)) << "k=" << k;
+      expect(approx(x[k].dot(x[(k + 1) % 3]), 0.0, deviation)) << "k=" << k;
+      for (std::size_t j = 0; j < 3; ++j) { expect(approx(x[k].dot(y[j]), 0.0, deviation)) << k << j; }
+    }
+    y.set_random(0);
+    x -= y;
+    expect(that % x.norm() == 0.0) << "the same seed gives the same numbers";
+  };
+
   tag("fn:ansatz::linalg::BlockVector::max_norm") / tag("fn:ansatz::linalg::BlockVector::weighted_max_norm") /
       "is NaN if a value in any block is"_test = [](std::size_t place) {
     Vectors<double> v;
