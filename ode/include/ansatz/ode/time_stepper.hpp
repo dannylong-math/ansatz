@@ -198,13 +198,14 @@ struct StepStatistics {
   std::size_t shift_updates = 0; ///< How often `update_shift` of the preconditioner was called.
   /// Number of steps since the last `update_state` of the preconditioner, or since the start.
   std::size_t steps_since_state_update = 0;
-  /// The shift of the step, which is 1 / `dt`, as a fraction of the one at the last update of the
-  /// preconditioner. 1 before the first update.
+  /// The shift of the step, which is proportional to 1 / `dt`, as a fraction of the one at the last
+  /// update of the preconditioner. 1 before the first update.
   double shift_ratio_since_update = 1;
   /// What an old state of the preconditioner costs: the linear iterations in all steps since the
   /// last `update_state`, without those that would have been enough at the rate of the first solve
   /// after it. The rate is the number of linear iterations for each nonlinear one. Solves that fail
-  /// do not count. Can be negative.
+  /// do not count. Can be negative. An iteration for a slab counts as one, but costs a product and a
+  /// use of the preconditioner for each node.
   double extra_linear_iterations = 0;
 };
 
@@ -216,8 +217,9 @@ struct UpdateStateIfOutdated {
   std::size_t max_age = 51;
   /// Largest number of linear iterations that old data may cost before an update, see
   /// `StepStatistics::extra_linear_iterations`. An update should take about as long as this many
-  /// iterations, so choose more if it is expensive.
-  // TODO(benchmarks): measure with real preconditioners.
+  /// iterations, so choose more if it is expensive, and less for slabs with many nodes.
+  // TODO(benchmarks): measure with real preconditioners, and whether the default should depend on the
+  // number of nodes.
   double max_extra_iterations = 50;
 
   /// Whether the data are too old for the next step, or too expensive to keep.
@@ -507,6 +509,9 @@ public:
   /// schedule is due. In addition, if the solver fails with a preconditioner for an earlier state,
   /// another time or another shift, the stepper updates it, and solves again with the same size of
   /// the step. Only if this fails too, it takes a smaller step, with an update before each try.
+  ///
+  /// A slab uses the same preconditioner for each node, one after the other. So it is an
+  /// approximation there, even if it is the exact inverse for backward Euler.
   ///
   /// The solver has no part in this, so a schedule of its own, such as that of
   /// `ansatz::nonlin::NewtonSolver::set_refresh_schedule`, does not matter here.
@@ -1098,12 +1103,22 @@ private:
     for (V& node : slab.blocks().subspan(1)) node = slab[0];
   }
 
+  /// The shift for the preconditioner, which is the same for each node.
+  ///
+  /// @param planned The size of the step, and the time after it.
+  /// @return How the time derivative at the last node depends on the state there.
+  // TODO: one shift for each node, or a preconditioner for all nodes together, which knows how they
+  // depend on each other.
+  [[nodiscard]] double shift_of(const PlannedStep& planned) const {
+    return scheme_.derivative.back() / planned.dt;
+  }
+
   /// Tells the schedules of the preconditioner how much the shift would change.
   ///
   /// @param planned The size of the step, and the time after it.
   void compare_shift(const PlannedStep& planned) {
     if (updates_.is_missing) return;
-    statistics_.shift_ratio_since_update = 1 / (planned.dt * updates_.last_shift);
+    statistics_.shift_ratio_since_update = shift_of(planned) / updates_.last_shift;
   }
 
   /// Asks the schedule for the state of the preconditioner, once for each step. An update that is
@@ -1126,7 +1141,7 @@ private:
     const bool is_state_old =
         updates_.state &&
         (statistics_.steps_since_state_update > 0 || updates_.last_time != planned.time);
-    return is_state_old || (updates_.shift && updates_.last_shift != 1 / planned.dt);
+    return is_state_old || (updates_.shift && updates_.last_shift != shift_of(planned));
   }
 
   /// Calls the updates of the preconditioner that are due before a try.
@@ -1154,7 +1169,7 @@ private:
   core::Result<void, StepError> update_preconditioner(const V& u, const PlannedStep& planned,
                                                       bool with_state) {
     const bool updates_state = with_state && updates_.state;
-    const double shift = 1 / planned.dt;
+    const double shift = shift_of(planned);
     EvaluationResult result = core::ok();
     if (updates_state) {
       V& u_dot = implicit_storage_->u_dot[0];
