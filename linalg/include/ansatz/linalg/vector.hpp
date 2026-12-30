@@ -224,9 +224,20 @@ public:
 
   /// All values: first those of the entries this rank owns, then those of the ghost entries.
   ///
+  /// This counts as a change of the vector, as do all functions that are not `const`. Other ranks may
+  /// read it during an exchange, so it is an error then. To only read, use the `const` form, with
+  /// `std::as_const` if necessary.
+  ///
   /// @return The values.
+  /// @throws core::FatalError in builds with assertions, during an exchange of ghost values.
   /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
-  [[nodiscard]] std::span<T> values() { return array_.values(); }
+  [[nodiscard]] std::span<T> values() {
+    const std::span<T> all = array_.values();
+#ifndef NDEBUG
+    if (*is_exchanging_) detail::fail_change_in_exchange();
+#endif
+    return all;
+  }
 
   /// All values, to read only.
   ///
@@ -234,9 +245,10 @@ public:
   /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
   [[nodiscard]] std::span<const T> values() const { return array_.values(); }
 
-  /// The values of the entries that this rank owns.
+  /// The values of the entries that this rank owns. Counts as a change of the vector, as `values()`.
   ///
   /// @return The values, without those of ghost entries.
+  /// @throws core::FatalError in builds with assertions, during an exchange of ghost values.
   /// @pre `ansatz::core::MemoryRegistry::allocate` was called, and the vector was not moved from.
   [[nodiscard]] std::span<T> owned_values() { return values().first(owned_size()); }
 
