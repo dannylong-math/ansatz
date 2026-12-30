@@ -414,6 +414,30 @@ concept StatePostprocessor =
       { postprocessor(t, u) } -> std::same_as<EvaluationResult>;
     };
 
+/// Changes the number of unknowns between two steps, for example to refine a mesh where the state
+/// needs it.
+///
+/// `event(t, u)` gets the time and the state, decides on the new size, and calls
+/// `ansatz::core::MemoryRegistry::resize` for each layout that changes. This also converts `u`,
+/// which stays the same object. Ghost values of `u` are not up to date.
+///
+/// ```cpp
+/// const auto refine = [&](double, Vector& u) -> ode::EvaluationResult {
+///   const core::Shape shape = choose_size(u);
+///   registry.resize(layout, shape, transfer); // transfer(from, to) converts one vector
+///   layout.replace_neighbors(find_neighbors()); // only if there are ghost values
+///   return core::ok();
+/// };
+/// ```
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept ResizeEvent = core::DistributedVector<V> && requires(F& event, Time t, V& u) {
+  { event(t, u) } -> std::same_as<EvaluationResult>;
+};
+
 /// Reads the state of a run, for output and diagnostics.
 ///
 /// `postprocessor(t, u)` gets the time and the state. A function that could change the state does

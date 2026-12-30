@@ -262,7 +262,11 @@ struct UpdateShiftIfOutdated {
 /// before. All counters in `statistics()` include failed tries.
 ///
 /// The registry refers to the stepper, so it stays at its place in memory: it can be neither
-/// copied nor moved. The size of the layout may change between two calls of `solve`.
+/// copied nor moved.
+///
+/// The size of the layout may change between two calls of `solve`, and between two steps in a
+/// function of `add_resize_event`. No other function changes it, as the vectors of a step would
+/// lose their values.
 ///
 /// @tparam V Type of the vectors. Found from the layout, with values of type `double`.
 template <core::DistributedVector V>
@@ -688,6 +692,47 @@ public:
     return *this;
   }
 
+  /// Adds a function that changes the number of unknowns whenever a schedule is due, for example as
+  /// the mesh changes.
+  ///
+  /// The function calls `ansatz::core::MemoryRegistry::resize`. This converts all persistent vectors
+  /// over the layout: the state, and those of other objects, which the function does not have to
+  /// know. The next step has the size that it would have without the event.
+  ///
+  /// The schedule is asked at the start, where the number of steps is 0, and after each step. The
+  /// functions of `add_step_postprocessor` have changed the state before that. Those of
+  /// `add_postprocessor` run afterwards, so output has the new size. Steps end exactly at the times
+  /// that a `core::TimedSchedule` asks for.
+  ///
+  /// ```cpp
+  /// stepper.add_resize_event(refine, core::EverySteps(10));
+  /// ```
+  ///
+  /// If several events are due, they run in the order in which they were added. A failure ends the
+  /// run after the step, and later events and postprocessors do not run. The state is then what the
+  /// function left.
+  ///
+  /// All ranks change the size together, also those whose own part stays the same. A rank with a
+  /// problem still calls `resize`, and returns the failure afterwards, as the others may wait for
+  /// it. If it has no new size for that, let the ranks agree first, with `core::agree_on_failure`.
+  ///
+  /// @param event The function, of which the stepper keeps a copy.
+  /// @param schedule When to call it. The stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if the function is an empty `std::function` or a null pointer.
+  /// @pre The state given to `solve` is a persistent vector, as others lose their values.
+  template <ResizeEvent<V> F, core::Schedule<StepStatistics> S>
+    requires std::copy_constructible<F> && std::copy_constructible<S>
+  TimeStepper& add_resize_event(F event, S schedule) {
+    reject_empty(event, "resize event");
+    resize_events_.push_back(
+        {.run = std::move(event),
+         .ask = [schedule = std::move(schedule)](const StepStatistics& statistics) mutable {
+           return core::ask(schedule, statistics);
+         }});
+    return *this;
+  }
+
   /// Creates the vectors that the method needs. Programs call `registry.connect(stepper)` instead,
   /// which calls this.
   ///
@@ -720,12 +765,13 @@ public:
   ///
   /// A step that fails is repeated with a smaller size. This does not help if a function fails for
   /// a state that was already accepted: the first stage of an explicit method, the error weights,
-  /// the time step limit, or a function of `add_postprocessor`. Then the run ends at once. To find
-  /// a bad state while the step can still be repeated, check it in `add_step_postprocessor`.
+  /// the time step limit, or a function of `add_postprocessor` or `add_resize_event`. Then the run
+  /// ends at once. To find a bad state while the step can still be repeated, check it in
+  /// `add_step_postprocessor`.
   ///
   /// @param[in,out] u The state at the start time, which becomes that at the end time. After a
   ///   failure or a fatal error in a step, it is the one after the last good step, at
-  ///   `statistics().time`.
+  ///   `statistics().time`. A resize event can have changed it before it failed.
   /// @return A failure on all ranks if a function failed on one of them for an accepted state. The
   ///   first of the ranks where it failed returns the message of the function, and all others name
   ///   that rank. Also a failure if the time step limit is too small for the time to advance.
@@ -771,9 +817,11 @@ private:
   /// Functions that may change the state.
   using StatePostprocessors = std::vector<std::function<EvaluationResult(double, V&)>>;
 
-  /// A function that reads the state, and when it does.
-  struct ScheduledPostprocessor {
-    std::function<EvaluationResult(double, const V&)> run; ///< The function.
+  /// A function that runs between two steps, and when it does.
+  ///
+  /// @tparam State `V`, or `const V` if the function only reads the state.
+  template <class State> struct Scheduled {
+    std::function<EvaluationResult(double, State&)> run; ///< The function.
     /// Asks its schedule.
     std::function<core::ScheduleAnswer(const StepStatistics&)> ask;
   };
@@ -1036,15 +1084,41 @@ private:
     return agree(std::move(result));
   }
 
-  /// Asks each schedule once, runs the functions that are due, and finds the next requested time.
+  /// Runs what is due between two steps: the resize events, and then what reads the state. Also
+  /// finds the next requested time.
+  ///
+  /// @param u The state at the time of the statistics.
+  /// @return Whether all succeeded on all ranks.
+  core::Result<void, StepError> run_scheduled(V& u) {
+    requested_time_ = std::numeric_limits<double>::infinity();
+    if (auto result = run_resize_events(u); !result) return result;
+    return run_postprocessors(u);
+  }
+
+  /// Asks the schedule of each resize event once, and runs those that are due.
+  ///
+  /// The ranks agree after each of them, so that the next one starts from the same sizes.
+  ///
+  /// @param u The state.
+  /// @return Whether all succeeded on all ranks. After a failure, the later ones do not run.
+  core::Result<void, StepError> run_resize_events(V& u) {
+    for (auto& event : resize_events_) {
+      const core::ScheduleAnswer answer = event.ask(statistics_);
+      requested_time_ = std::min(requested_time_, answer.next_time);
+      if (!answer.is_due) continue;
+      if (auto result = agree(event.run(statistics_.time, u)); !result) return result;
+    }
+    return core::ok();
+  }
+
+  /// Asks the schedule of each postprocessor once, and runs those that are due.
   ///
   /// The ranks get the same answers, so they agree only if a function ran.
   ///
   /// @param u The state at the time of the statistics.
   /// @return Whether all succeeded on all ranks.
-  core::Result<void, StepError> run_scheduled(const V& u) {
+  core::Result<void, StepError> run_postprocessors(const V& u) {
     bool any_due = false;
-    requested_time_ = std::numeric_limits<double>::infinity();
     EvaluationResult result = core::ok();
     for (auto& postprocessor : scheduled_postprocessors_) {
       const core::ScheduleAnswer answer = postprocessor.ask(statistics_);
@@ -1383,7 +1457,8 @@ private:
   std::function<EvaluationResult(double, const V&, double&)> time_step_limit_;
   StatePostprocessors stage_postprocessors_; ///< Run after every stage.
   StatePostprocessors step_postprocessors_;  ///< Run after every step, before it counts.
-  std::vector<ScheduledPostprocessor> scheduled_postprocessors_; ///< Read the state when due.
+  std::vector<Scheduled<V>> resize_events_; ///< Change the size when due.
+  std::vector<Scheduled<const V>> scheduled_postprocessors_; ///< Read the state when due.
   /// Vectors of an explicit method. Empty until it is connected.
   std::vector<V> work_;
   /// Vectors of an implicit method. Null until it is connected.
