@@ -48,6 +48,9 @@ code, and the loop turns the codes into one `ansatz::core::Result`:
 If several indices fail, the result names the smallest, for example `invalid_state at index 2`. It
 is the same in every run.
 
+If the function only needs the elements of a container and not their indices, `for_each` also takes the
+container instead of the range.
+
 A loop that cannot fail can go to the backend directly:
 
 <CppSnippet file="guides/core_loop.hpp" tag="own-loop" />
@@ -58,7 +61,7 @@ A loop that cannot fail can go to the backend directly:
   only on another backend.
 - Capture pointers and numbers by value, as here, and not a `std::vector` or a reference.
 - The indices can run in any order, so no index may use what another one writes. For sums and maxima, use
-  `reduce` of the backend.
+  `ansatz::core::reduce`.
 
 The same function runs on another backend:
 

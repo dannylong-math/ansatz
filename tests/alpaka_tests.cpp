@@ -1,6 +1,7 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/alpaka.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/reduce.hpp>
 
 #include "backend_checks.hpp"
 #include "child_process.hpp"
@@ -59,8 +60,8 @@ Outcome run(LocalIndex period) {
     x[i] = std::nan("");
     return i / period % 2 == 0 ? EvaluationError::other : EvaluationError::invalid_state;
   });
-  const double sum = context.backend().reduce(
-      {.begin = 0, .end = size}, 0.0, std::plus<>(),
+  const double sum = core::reduce(
+      context, {.begin = 0, .end = size}, 0.0, std::plus<>(),
       [=](LocalIndex i) { return std::isnan(x[i]) ? 0.0 : x[i]; });
 
   Outcome outcome{.numbers = {},
