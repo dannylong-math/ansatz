@@ -110,4 +110,7 @@ if(ANSATZ_MPI)
 
   ansatz_ranks_benchmark(sharing RANKS 1 2 4
                          LIBRARIES ansatz::linalg ansatz::mesh ansatz::sbp ansatz::tensor)
+  ansatz_ranks_benchmark(memory RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::mesh)
+  ansatz_ranks_benchmark(loops RANKS 1 2
+                         LIBRARIES ansatz::core_alpaka ansatz::linalg ansatz::mesh ansatz::sbp ansatz::tensor)
 endif()

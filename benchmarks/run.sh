@@ -22,7 +22,7 @@ read -ra launch <<<"${LAUNCH:-mpirun --bind-to core -n}"
 part=$(mktemp "$output.XXXXXX")
 trap 'rm -f "$part"' EXIT
 for ranks in ${RANKS:-1 2 4}; do
-  for program in sharing; do
+  for program in sharing memory loops; do
     echo "$program on $ranks ranks" >&2
     "${launch[@]}" "$ranks" "$programs/$program" "--ranks=$ranks" "$@" </dev/null >"$part"
     # The names of the columns only once.
