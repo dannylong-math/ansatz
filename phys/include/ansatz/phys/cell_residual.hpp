@@ -126,7 +126,8 @@ template <class List, class Physics>
 /// has one:
 ///
 /// ```cpp
-/// stepper.add_implicit_residual<ode::Overwrite>(std::ref(residual));
+/// stepper.add_implicit_residual<ode::Overwrite>(std::ref(residual))
+///     .add_jvp<ode::Overwrite>(residual.jvp());
 /// ```
 ///
 /// The solver of the steps works on all nodes of a time slab. A program that creates it includes
@@ -206,8 +207,10 @@ public:
     auto setup_scratch = Scratch<detail::SetupList>::create(registry);
     auto explicit_scratch = Scratch<detail::ExplicitList>::create(registry);
     auto implicit_scratch = Scratch<detail::ImplicitList>::create(registry);
+    auto jvp_scratch = Scratch<detail::JvpList>::create(registry);
     storage_ = std::make_unique<Storage>(std::move(auxiliary), std::move(setup_scratch),
-                                         std::move(explicit_scratch), std::move(implicit_scratch));
+                                         std::move(explicit_scratch), std::move(implicit_scratch),
+                                         std::move(jvp_scratch));
     is_set_up_ = false; // the arrays are new
   }
 
@@ -263,8 +266,8 @@ public:
   {
     if (result_type ready = prepare({&u}, &u_dot); !ready) return ready;
     return run(detail::steps_of<detail::ExplicitList>(physics_, t), storage_->explicit_scratch,
-               std::tuple_cat(std::tuple(name_field<field::State>(u, space_->index_map()),
-                                         name_field<field::Output>(u_dot, space_->index_map())),
+               std::tuple_cat(std::tuple(name_field<field::State>(u),
+                                         name_field<field::Output>(u_dot)),
                               name_auxiliary_fields()));
   }
 
@@ -287,11 +290,10 @@ public:
   {
     if (result_type ready = prepare({&u, &u_dot}, &out); !ready) return ready;
     return run(detail::steps_of<detail::ImplicitList>(physics_, t), storage_->implicit_scratch,
-               std::tuple_cat(
-                   std::tuple(name_field<field::State>(u, space_->index_map()),
-                              name_field<field::TimeDerivative>(u_dot, space_->index_map()),
-                              name_field<field::Output>(out, space_->index_map())),
-                   name_auxiliary_fields()));
+               std::tuple_cat(std::tuple(name_field<field::State>(u),
+                                         name_field<field::TimeDerivative>(u_dot),
+                                         name_field<field::Output>(out)),
+                              name_auxiliary_fields()));
   }
 
   /// Computes the residuals at all nodes of a time slab, one after the other. This is an
@@ -314,6 +316,61 @@ public:
                          [&](std::size_t k) { return (*this)(t[k], u[k], u_dot[k], out[k]); });
   }
 
+  /// The function that `jvp` returns: an `ansatz::ode::JacobianVectorProduct`, and an
+  /// `ansatz::ode::SlabJacobianVectorProduct`.
+  class Jvp {
+  public:
+    /// Computes a product at one state.
+    ///
+    /// @param t The time.
+    /// @param u The state.
+    /// @param u_dot Its time derivative.
+    /// @param v The change of the state.
+    /// @param v_dot The change of the time derivative.
+    /// @param[out] out The product. What it held before does not matter.
+    /// @return A success, or the first failure on this rank.
+    result_type operator()(double t, const vector_type& u, const vector_type& u_dot,
+                           const vector_type& v, const vector_type& v_dot, vector_type& out) const {
+      return (*this)({&t, 1}, {&u, 1}, {&u_dot, 1}, {&v, 1}, {&v_dot, 1}, {&out, 1});
+    }
+
+    /// Computes a product at each node of a slab.
+    ///
+    /// @param t The time of each node.
+    /// @param u The state at each node.
+    /// @param u_dot The time derivative at each node.
+    /// @param v The change of each state.
+    /// @param v_dot The change of each time derivative.
+    /// @param[out] out The product at each node. What it held before does not matter.
+    /// @return A success, or the first failure on this rank.
+    result_type operator()(std::span<const double> t, std::span<const vector_type> u,
+                           std::span<const vector_type> u_dot, std::span<const vector_type> v,
+                           std::span<const vector_type> v_dot, std::span<vector_type> out) const {
+      return residual_->multiply(t, u, u_dot, v, v_dot, out);
+    }
+
+  private:
+    friend CellResidual;
+    /// From `jvp`.
+    ///
+    /// @param residual Does the work.
+    explicit Jvp(CellResidual& residual) : residual_(&residual) {}
+    CellResidual* residual_; ///< Does the work.
+  };
+
+  /// The function that multiplies the Jacobian of the implicit residual with a vector:
+  /// \f$\frac{\partial F}{\partial u} v + \frac{\partial F}{\partial \dot u} \dot v\f$.
+  ///
+  /// All ranks call it together.
+  ///
+  /// @return A small object that refers to this one, for `ansatz::ode::TimeStepper::add_jvp`. Its
+  ///   output is replaced, so add it with `ansatz::ode::Overwrite`.
+  [[nodiscard]] Jvp jvp() noexcept
+    requires detail::HasSteps<Physics, detail::JvpList>
+  {
+    return Jvp(*this);
+  }
+
 private:
   /// The scratch memory of the kernels of a list.
   ///
@@ -334,7 +391,35 @@ private:
     Scratch<detail::SetupList>::type setup_scratch;       ///< For the steps of the setup.
     Scratch<detail::ExplicitList>::type explicit_scratch; ///< For those of the explicit residual.
     Scratch<detail::ImplicitList>::type implicit_scratch; ///< For those of the implicit residual.
+    Scratch<detail::JvpList>::type jvp_scratch;           ///< For those of the products.
   };
+
+  /// Does the work of `jvp`.
+  ///
+  /// @param t The time of each node.
+  /// @param u The state at each node.
+  /// @param u_dot The time derivative at each node.
+  /// @param v The change of each state.
+  /// @param v_dot The change of each time derivative.
+  /// @param[out] out The product at each node.
+  /// @return A success, or the first failure on this rank.
+  result_type multiply(std::span<const double> t, std::span<const vector_type> u,
+                       std::span<const vector_type> u_dot, std::span<const vector_type> v,
+                       std::span<const vector_type> v_dot, std::span<vector_type> out) {
+    require_size_of_slab(t.size(), {u.size(), u_dot.size(), v.size(), v_dot.size(), out.size()});
+    return for_each_node(t.size(), [&](std::size_t k) {
+      if (result_type ready = prepare({&u[k], &u_dot[k], &v[k], &v_dot[k]}, &out[k]); !ready) {
+        return ready;
+      }
+      return run(detail::steps_of<detail::JvpList>(physics_, t[k]), storage_->jvp_scratch,
+                 std::tuple_cat(std::tuple(name_field<field::State>(u[k]),
+                                           name_field<field::TimeDerivative>(u_dot[k]),
+                                           name_field<field::StateChange>(v[k]),
+                                           name_field<field::TimeDerivativeChange>(v_dot[k]),
+                                           name_field<field::Output>(out[k])),
+                                name_auxiliary_fields()));
+    });
+  }
 
   /// Checks sizes, and runs the setup of the method unless that is done.
   ///
@@ -489,6 +574,15 @@ private:
   template <class Name, class Vector, core::CellMap Map>
   [[nodiscard]] static detail::NamedField<Name, Vector, Map> name_field(Vector& vector, Map map) {
     return {.vector = &vector, .map = std::move(map)};
+  }
+
+  /// The same for a vector on the space of the state.
+  ///
+  /// @tparam Name Type of the name.
+  /// @param vector The vector.
+  /// @return What `run` takes in its list of fields.
+  template <class Name, class Vector> [[nodiscard]] auto name_field(Vector& vector) const {
+    return name_field<Name>(vector, space_->index_map());
   }
 
   /// Runs the setup of the method, unless that is done.
