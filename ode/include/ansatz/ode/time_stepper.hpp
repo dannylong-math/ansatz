@@ -15,16 +15,19 @@
 #include <ansatz/core/agree_on_failure.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/core/vector.hpp>
 #include <ansatz/ode/callbacks.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <limits>
 #include <string>
@@ -57,6 +60,8 @@ enum class Method : std::uint8_t {
 /// Why a time stepper stopped before the end time.
 enum class [[nodiscard]] StepError : std::uint8_t {
   evaluation_failed, ///< A function supplied by the user, such as a residual, failed.
+  /// The time step limit is so small that the time would not change in double precision.
+  time_step_too_small,
 };
 
 /// Name of an error, for logs.
@@ -66,6 +71,7 @@ enum class [[nodiscard]] StepError : std::uint8_t {
 [[nodiscard]] constexpr std::string_view to_string(StepError error) noexcept {
   switch (error) {
   case StepError::evaluation_failed: return "evaluation_failed";
+  case StepError::time_step_too_small: return "time_step_too_small";
   }
   std::unreachable();
 }
@@ -75,7 +81,8 @@ struct TimeStepperSettings {
   double start_time = 0; ///< Where the integration starts.
   /// Where it ends, exactly. Has to be set.
   double end_time = std::numeric_limits<double>::quiet_NaN();
-  /// Size of each step. Has to be set.
+  /// Size of each step, unless `TimeStepper::add_time_step_limit` asks for a smaller one. Has to be
+  /// set.
   ///
   /// The steps before the end time, or before a time that a schedule asks for, are shorter if
   /// necessary: the last one, or the last two if that avoids one of less than half the size. A step
@@ -90,6 +97,7 @@ struct StepStatistics {
   double dt = 0;   ///< Size of the last step that was tried, or 0 before the first one.
   std::size_t step = 0;                          ///< Number of steps so far.
   std::size_t explicit_residual_evaluations = 0; ///< How often the explicit residual was called.
+  std::size_t time_step_limit_evaluations = 0;   ///< How often the time step limit was called.
 };
 
 /// Integrates \f$\dot u = R(t, u)\f$ from a start time to an end time.
@@ -153,6 +161,26 @@ public:
     } else {
       explicit_residual_ = std::move(residual);
     }
+    return *this;
+  }
+
+  /// Sets the function that limits the size of each step, for example to keep the method stable.
+  ///
+  /// It is called once for each step, on all ranks, which then all take the smallest of their
+  /// limits if that is less than `TimeStepperSettings::time_step`. A limit that is not a positive
+  /// number is a failure. This needs no message in addition to that for the first stage. If the
+  /// residual fails for the same state, the limit is still called.
+  ///
+  /// @param limit The function, of which the stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already, or if the function is an empty
+  ///   `std::function` or a null pointer.
+  template <TimeStepLimit<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_time_step_limit(F limit) {
+    if (time_step_limit_) core::fatal("the time stepper has a time step limit already");
+    reject_empty(limit, "time step limit");
+    time_step_limit_ = std::move(limit);
     return *this;
   }
 
@@ -248,7 +276,8 @@ public:
   /// @param[in,out] u The state at the start time, which becomes that at the end time. After a
   ///   failure, it is the one after the last good step, at `statistics().time`.
   /// @return A failure on all ranks if a function failed on one of them. The first of the ranks
-  ///   where it failed returns the message of the function, and all others name that rank.
+  ///   where it failed returns the message of the function, and all others name that rank. Also a
+  ///   failure if the time step limit is too small for the time to advance.
   /// @throws core::FatalError before the first step, if the method needs a function that was not
   ///   added, or if the stepper was not connected to the registry.
   /// @pre `u` has the layout of the stepper, and `ansatz::core::MemoryRegistry::allocate` was
@@ -259,8 +288,7 @@ public:
     time_rest_ = 0;
     if (auto result = run_scheduled(u); !result) return result;
     while (statistics_.time < settings_.end_time) {
-      const PlannedStep planned = plan_step(settings_.time_step);
-      statistics_.dt = planned.dt;
+      PlannedStep planned{};
       if (auto result = step_ssprk3(u, planned); !result) return result;
       ++statistics_.step;
       statistics_.time = planned.time;
@@ -376,6 +404,54 @@ private:
     return agree(explicit_residual_(t, u, u_dot));
   }
 
+  /// Starts a step: evaluates the explicit residual and the time step limit for the state, which
+  /// can share a message, and decides on the size of the step.
+  ///
+  /// @param u The state.
+  /// @param u_dot Receives its time derivative.
+  /// @param planned Receives the size of the step, and the time after it.
+  /// @return Whether it succeeded on all ranks.
+  core::Result<void, StepError> start_step(const V& u, V& u_dot, PlannedStep& planned) {
+    double largest = settings_.time_step;
+    if (!time_step_limit_) {
+      if (auto result = evaluate(statistics_.time, u, u_dot); !result) return result;
+    } else {
+      ++statistics_.explicit_residual_evaluations;
+      ++statistics_.time_step_limit_evaluations;
+      double limit = std::numeric_limits<double>::infinity();
+      auto result = explicit_residual_(statistics_.time, u, u_dot).and_also([&] {
+        return limit_step(u, limit);
+      });
+      const bool failed = !result;
+      // The largest of the negative limits, and whether there is a failure on any rank.
+      std::array numbers{failed ? 0.0 : -limit, failed ? 1.0 : 0.0};
+      const auto& communication = layout_.context().communication();
+      core::detail::check_in_step(communication, core::detail::Step::maximum);
+      communication.max(numbers);
+      if (numbers[1] > 0) return agree(std::move(result));
+      largest = std::min(largest, -numbers[0]);
+    }
+    planned = plan_step(largest);
+    statistics_.dt = planned.dt;
+    if (planned.time > statistics_.time) return core::ok();
+    return core::recoverable(StepError::time_step_too_small,
+                             std::format("a step of {} does not change the time {}", planned.dt,
+                                         statistics_.time));
+  }
+
+  /// Calls the time step limit on this rank, and checks what it says.
+  ///
+  /// @param u The state.
+  /// @param[in,out] limit The largest step so far, which it may reduce.
+  /// @return A failure if the function failed, or if its limit is not a positive number.
+  EvaluationResult limit_step(const V& u, double& limit) {
+    return time_step_limit_(statistics_.time, u, limit).and_then([&]() -> EvaluationResult {
+      if (limit > 0) return core::ok();
+      return core::recoverable(core::EvaluationError::invalid_state,
+                               std::format("the time step limit is not positive: {}", limit));
+    });
+  }
+
   /// Runs the functions for a stage or a step, and lets the ranks agree on whether one failed.
   ///
   /// @param postprocessors The functions. If there are none, no message is sent.
@@ -416,16 +492,16 @@ private:
   /// Takes one step with `Method::ssprk3`.
   ///
   /// @param u The state, which stays as it is after a failure.
-  /// @param planned Size of the step, and the time after it.
+  /// @param planned Receives the size of the step, and the time after it.
   /// @return Whether it succeeded.
-  core::Result<void, StepError> step_ssprk3(V& u, const PlannedStep& planned) {
-    const double t = statistics_.time;
-    const double dt = planned.dt;
+  core::Result<void, StepError> step_ssprk3(V& u, PlannedStep& planned) {
     const auto number = [](double x) { return static_cast<value_type>(x); };
     V& stage = work_[0];
     V& u_dot = work_[1];
 
-    if (auto result = evaluate(t, u, u_dot); !result) return result;
+    if (auto result = start_step(u, u_dot, planned); !result) return result;
+    const double t = statistics_.time;
+    const double dt = planned.dt;
     stage = u + number(dt) * u_dot;
     if (auto result = postprocess(stage_postprocessors_, planned.time, stage); !result) {
       return result;
@@ -460,6 +536,8 @@ private:
   double requested_time_ = std::numeric_limits<double>::infinity();
   /// Computes the time derivative. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, V&)> explicit_residual_;
+  /// Limits the size of a step. Empty if it was not added.
+  std::function<EvaluationResult(double, const V&, double&)> time_step_limit_;
   StatePostprocessors stage_postprocessors_; ///< Run after every stage.
   StatePostprocessors step_postprocessors_;  ///< Run after every step, before it counts.
   std::vector<ScheduledPostprocessor> scheduled_postprocessors_; ///< Read the state when due.
