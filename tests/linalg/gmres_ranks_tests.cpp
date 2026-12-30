@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <span>
@@ -31,6 +32,7 @@ namespace linalg = ansatz::linalg;
 using core::LocalIndex;
 using linalg::GmresSettings;
 using linalg::LinearSolveError;
+using linalg::Orthogonalization;
 using Serial = core::backend::Serial;
 using Recording = RecordingCommunication<core::comm::Mpi>;
 using Vector = linalg::Vector<double, Serial, Recording>;
@@ -155,9 +157,10 @@ const suite<"gmres on several ranks"> gmres_ranks_suite = [] {
     }
   };
 
-  tag("fn:ansatz::linalg::Gmres::solve") / "gives the same bits each time and on all ranks"_test = [] {
+  tag("fn:ansatz::linalg::Gmres::solve") / "gives the same bits each time and on all ranks"_test =
+      [](Orthogonalization orthogonalization) {
     Problem problem;
-    linalg::Gmres solver({.restart = 8}, problem.layout);
+    linalg::Gmres solver({.restart = 8, .orthogonalization = orthogonalization}, problem.layout);
     problem.registry.connect(solver);
     std::vector<double> first;
     double residual = 0;
@@ -174,7 +177,7 @@ const suite<"gmres on several ranks"> gmres_ranks_suite = [] {
       expect(solver.last_statistics().residual_norm == residual) << "repetition=" << repetition;
     }
     expect(problem.is_same(residual));
-  };
+  } | std::vector{Orthogonalization::repeated, Orthogonalization::delayed};
 
   tag("fn:ansatz::linalg::Gmres::solve") / "sends two messages for each step"_test = [] {
     Problem problem;
@@ -188,16 +191,30 @@ const suite<"gmres on several ranks"> gmres_ranks_suite = [] {
         << "and one for each residual";
   };
 
+  tag("fn:ansatz::linalg::GmresSettings::orthogonalization") /
+      "one message for each step is enough"_test = [] {
+    Problem problem;
+    linalg::Gmres solver({.restart = 100, .orthogonalization = Orthogonalization::delayed}, problem.layout);
+    problem.registry.connect(solver);
+    problem.communication().log->reductions.clear();  // of the check of the neighbors
+    expect(bool(solver.solve(problem.row, problem.b, problem.x, 1e-3)));
+    const auto step = static_cast<std::size_t>(solver.last_statistics().step);
+    expect(that % step > 3U);
+    expect(that % problem.communication().log->reductions.size() == step + 3)
+        << "one for each residual, and one at the end of the cycle";
+  };
+
   tag("fn:ansatz::linalg::Gmres::solve") / "all ranks learn of a failure on one"_test = [] {
-    for (const int failing : {1, 3, 7}) {
+    for (const int failing : {1, 3, 7, -1, -3, -7}) {
       Problem problem;
-      linalg::Gmres solver({.restart = 5}, problem.layout);
+      const auto method = failing > 0 ? Orthogonalization::repeated : Orthogonalization::delayed;
+      linalg::Gmres solver({.restart = 5, .orthogonalization = method}, problem.layout);
       problem.registry.connect(solver);
-      problem.row.failing = failing;
+      problem.row.failing = std::abs(failing);
       const auto result = solver.solve(problem.row, problem.b, problem.x, 1e-10);
       expect(not result) << fatal;
       expect(that % result.error().error_code == LinearSolveError::evaluation_failed);
-      expect(that % problem.row.applications == failing);
+      expect(that % problem.row.applications == std::abs(failing));
       const std::string& message = result.error().message;
       const bool has_failed = problem.row.rank + 1 == problem.row.size;
       expect(message.contains(has_failed ? "no density" : "on rank")) << message;
