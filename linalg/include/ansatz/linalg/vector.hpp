@@ -75,12 +75,14 @@ public:
   Layout(core::Layout<B, C> sizes, std::vector<GhostNeighbor> neighbors)
       : core::Layout<B, C>(std::move(sizes)),
         ghosts_(detail::make_ghost_pattern(this->shape(), this->context().communication(),
+                                           core::detail::NodeAccess::node(*this),
                                            std::move(neighbors))) {}
 
   /// Creates a vector and registers it.
   ///
   /// It gets its memory from `ansatz::core::MemoryRegistry::allocate`, or at once if that was
-  /// called before. All ranks create the same vectors in the same order.
+  /// called before. All ranks create the same vectors in the same order. If they share memory,
+  /// vectors also end in the same order on all ranks, which wait for each other.
   ///
   /// @tparam T Type of the numbers.
   /// @param lifetime Whether its contents survive a change of the layout's size.
@@ -611,11 +613,12 @@ private:
   /// @param combine How they change the values of the owner, or nothing to replace them.
   /// @return Waits for the exchange.
   [[nodiscard]] GhostExchange<T, C> start_exchange(std::optional<core::Combine> combine) const {
-    // Ghost values are copies, which may be renewed in a vector that is not changed. Its memory is
-    // never const.
-    T* const all = const_cast<T*>(values().data());
-    return GhostExchange<T, C>(layout_.context().communication(), layout_.ghosts(), all,
-                               layout_.shape().components, is_exchanging_, combine);
+    return GhostExchange<T, C>(layout_.context().communication(),
+                               {.pattern = layout_.ghosts(),
+                                .values = core::detail::NodeAccess::values(array_),
+                                .components = static_cast<std::size_t>(layout_.shape().components),
+                                .combine = combine,
+                                .is_exchanging = is_exchanging_});
   }
 
   /// Adds one part over all ranks.

@@ -85,6 +85,12 @@ struct LayoutOptions {
 template <Backend B, Communication C>
 class MemoryRegistry;
 
+template <Backend B, Communication C>
+class Layout;
+
+template <RealNumber T, Backend B, Communication C>
+class Array;
+
 /// An object that needs arrays, such as a solver.
 ///
 /// It gets its layout in its constructor, and creates its arrays in `create_storage(registry)`,
@@ -212,6 +218,11 @@ public:
   // The part of this rank in one of the arrays. Null as long as there is no memory.
   [[nodiscard]] T* data(std::size_t array = 0) const noexcept {
     return data_ + array * distance_;
+  }
+
+  // That of all ranks of the node. Null if they do not share it.
+  [[nodiscard]] const std::shared_ptr<const SharedMemory>& shared() const noexcept {
+    return shared_;
   }
 
   // Writes to all of it, as the operating system places a page near the core that first does.
@@ -419,6 +430,8 @@ public:
     return memory_.data(array);
   }
 
+  [[nodiscard]] const ArrayMemory<T, B>& memory() const noexcept { return memory_; }
+
 private:
   [[nodiscard]] SpareArray<T, B>& spare() const noexcept {
     return this->layout().template spare<T>();
@@ -442,6 +455,43 @@ private:
 
   ArrayMemory<T, B> memory_;
   std::size_t arrays_;
+};
+
+// The values of an array, and those of other ranks on the node, if they share memory. Valid as long
+// as the memory of the array stays the same.
+template <RealNumber T>
+struct NodeValues {
+  T* own;                                     // of this rank
+  std::shared_ptr<const NodeRanks> node;      // null if no memory is shared
+  std::shared_ptr<const SharedMemory> memory; // null as well
+  std::span<const LocalIndex> begins;         // see NodeParts
+
+  // The first value of a rank, by its number on the node. Read only what a SharedCopy allows.
+  [[nodiscard]] const T* of_rank(int rank) const {
+    return own + (static_cast<std::ptrdiff_t>(begins[static_cast<std::size_t>(rank)]) -
+                  begins[static_cast<std::size_t>(node->rank())]);
+  }
+};
+
+// How linalg gets to the memory of other ranks.
+struct NodeAccess {
+  // The ranks that share the memory of the arrays over a layout, or null.
+  template <Backend B, Communication C>
+  [[nodiscard]] static const NodeRanks* node(const Layout<B, C>& layout) {
+    return layout.state().parts.node.get();
+  }
+
+  // Values that can be written although the array is const: ghost values are copies, which may be
+  // renewed in an array that is not changed.
+  template <RealNumber T, Backend B, Communication C>
+  [[nodiscard]] static NodeValues<T> values(const Array<T, B, C>& array) {
+    const auto& record = array.record();
+    const NodeParts& parts = record.layout().parts;
+    return {.own = record.data(array.place_),
+            .node = parts.node,
+            .memory = record.memory().shared(),
+            .begins = parts.begins};
+  }
 };
 
 } // namespace detail
@@ -478,6 +528,7 @@ public:
 private:
   template <Backend, Communication>
   friend class Layout;
+  friend detail::NodeAccess;
 
   /// The type that owns the memory.
   using Record = detail::TypedArrayRecord<T, B, C>;
@@ -583,6 +634,7 @@ public:
 
 private:
   friend class MemoryRegistry<B, C>;
+  friend detail::NodeAccess;
 
   /// Creates a layout of its own.
   ///

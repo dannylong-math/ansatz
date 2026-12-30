@@ -24,6 +24,12 @@
 # ANSATZ_MPI is on, as in the presets checked, asan, coverage and analyze. Not in tsan: ranks
 # have one thread each, and it does not see races between processes.
 #
+# With NDEBUG, the file is built without assertions, under a name that ends with _ndebug. Do so in
+# addition for code that lets ranks wait for each other: the check in builds with assertions that
+# all ranks do the same makes them wait, and so hides mistakes.
+#
+#   ansatz_test(ghost_tests.cpp NDEBUG RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
+#
 # MPI runs during all of main, so tests create an ansatz::core::comm::Mpi whenever they need one.
 # An expectation that fails on any rank fails the test. After one with "<< fatal", mpirun stops
 # the other ranks. If ranks wait for each other forever, the test fails after TIMEOUT seconds.
@@ -101,11 +107,11 @@ function(set_mpi_properties name ranks)
     ENVIRONMENT "${mpi_environment}")
 endfunction()
 
-# ansatz_test(<file> [DERIVATIVES] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
+# ansatz_test(<file> [DERIVATIVES] [NDEBUG] [RANKS <number>...] LIBRARIES <target>...), see the top of this file
 function(ansatz_test source)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES" "" "RANKS;LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "DERIVATIVES;NDEBUG" "" "RANKS;LIBRARIES")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_LIBRARIES)
-    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [RANKS <number>...] LIBRARIES <target>...)")
+    message(FATAL_ERROR "Use ansatz_test(<file> [DERIVATIVES] [NDEBUG] [RANKS <number>...] LIBRARIES <target>...)")
   endif()
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests "${source}")
   if(arg_DERIVATIVES AND NOT ANSATZ_DERIVATIVE_TESTS)
@@ -119,9 +125,20 @@ function(ansatz_test source)
 
   cmake_path(REMOVE_EXTENSION source LAST_ONLY OUTPUT_VARIABLE name)
   string(MAKE_C_IDENTIFIER "${name}" name)
+  if(arg_NDEBUG)
+    string(APPEND name _ndebug)
+  endif()
   add_executable(${name} "${source}")
+  if(arg_NDEBUG)
+    target_compile_definitions(${name} PRIVATE NDEBUG)
+  endif()
   if(arg_RANKS)
-    target_link_libraries(${name} PRIVATE test_main_mpi ${arg_LIBRARIES})
+    if(arg_NDEBUG) # not with a main that has assertions, as both hold the same inline functions
+      target_sources(${name} PRIVATE mpi_main.cpp)
+      target_link_libraries(${name} PRIVATE test_main ansatz::core_mpi ${arg_LIBRARIES})
+    else()
+      target_link_libraries(${name} PRIVATE test_main_mpi ${arg_LIBRARIES})
+    endif()
     set(tests "")
     foreach(ranks IN LISTS arg_RANKS)
       add_test(NAME ${name}_${ranks}_ranks
@@ -207,6 +224,8 @@ ansatz_test(linalg/basis_ranks_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg 
 ansatz_test(linalg/basis_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/ghost_neighbors_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghost_exchange_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
+ansatz_test(linalg/ghost_exchange_tests.cpp NDEBUG RANKS 2 4
+            LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghosts_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/gmres_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/gmres_tests.cpp LIBRARIES ansatz::linalg)
@@ -224,6 +243,8 @@ ansatz_test(linalg/small_vector_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/hessenberg_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/linear_solver_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/pass_ranks_tests.cpp RANKS 1 2 3 4
+            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
+ansatz_test(linalg/pass_ranks_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(linalg/ranks_in_step_tests.cpp RANKS 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/vector_algebra_tests.cpp LIBRARIES ansatz::linalg)
@@ -247,6 +268,7 @@ set_source_files_properties(nonlin/bracketed_derivatives_native_tests.cpp
 set_source_files_properties(nonlin/bracketed_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(nonlin/bracketed_tests.cpp LIBRARIES ansatz::nonlin)
 ansatz_test(node_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
+ansatz_test(node_ranks_tests.cpp NDEBUG RANKS 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(ode/callbacks_tests.cpp LIBRARIES ansatz::ode)

@@ -225,6 +225,27 @@ const suite<"ghost exchange"> ghost_exchange_suite = [] {
     }
   } | setups;
 
+  tag("fn:ansatz::linalg::GhostExchange::wait") / "ranks may wait before or after a norm"_test = [](const Setup& setup) {
+    const Ring ring = create_ring(setup);
+    auto u = ring.create_vector<double>();
+    auto sum = ring.create_vector<double>();
+    auto ones = ring.create_vector<double>();
+    std::ranges::fill(ones.values(), 1.0);
+    for (int step = 0; step < 10; ++step) {
+      fill(ring, u, number, other_number);
+      fill(ring, sum, zero, [&](int, int c) { return contribution(ring.rank(), c); });
+      auto refresh = u.start_refresh_ghosts();
+      auto combine = sum.start_combine_ghosts(Combine::add);
+      const bool waits_first = (step + ring.rank()) % 2 == 0;
+      if (waits_first) { refresh.wait(); }
+      expect(that % ones.dot(ones) == Ring::entries * Ring::components);
+      combine.wait();
+      refresh.wait();
+      expect_values(ring, u, number, number);
+      expect_values(ring, sum, [&](int entry, int c) { return contributions(ring, entry, c); }, zero);
+    }
+  } | setups;
+
   // Rank 0 owns one entry, and the others have a ghost of it. If the 1 of rank 3 is not added
   // last, it is lost, as 1e16 + 1 = 1e16 in double.
   tag("fn:ansatz::linalg::Vector::combine_ghosts") / "adds in the order of the ranks"_test = [](const Setup& setup) {
