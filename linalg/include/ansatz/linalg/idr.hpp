@@ -77,8 +77,10 @@ struct IdrSettings {
 /// `Vector::set_random`, and so is the result. If the entries are divided among the ranks in
 /// another way, the number of iterations can change a little.
 ///
-/// Apart from those of the operator and the preconditioner, each iteration sends two
-/// messages.
+/// Apart from those of the operator and the preconditioner, each iteration sends one message. It
+/// also carries the norm of the residual before the iteration, so the solver finds out one
+/// iteration late that it is done. To save that one, an iteration sends a second message with its
+/// own norm if the last known one is within 100 times the tolerance.
 ///
 /// This is the variant with biorthogonal vectors of van Gijzen and Sonneveld, "Algorithm 913: An
 /// elegant IDR(s) variant that efficiently exploits biorthogonality properties", 2011.
@@ -103,7 +105,7 @@ public:
   Idr(const IdrSettings& settings, const layout_type& layout)
       : settings_(checked(settings)), layout_(layout),
         solve_("IDR(s)", settings.max_iterations, layout),
-        s_(static_cast<std::size_t>(settings.s)), sums_(2 * s_ + 3), matrix_(s_ * s_),
+        s_(static_cast<std::size_t>(settings.s)), sums_(2 * s_ + 4), matrix_(s_ * s_),
         projections_(s_), coefficients_(s_) {}
 
   /// Adds a function that is called with the statistics at the start and after each iteration.
@@ -227,7 +229,7 @@ private:
     double tolerance; ///< What the residual should reach.
     double first;     ///< The norm at the start.
     double largest;   ///< The largest norm so far.
-    double norm;      ///< The last norm.
+    double norm;      ///< The last known norm.
   };
 
   /// Precision of the vectors.
@@ -301,11 +303,13 @@ private:
     correction.zero();
     Progress progress{.tolerance = tolerance, .first = norm, .largest = norm, .norm = norm};
     double omega = 1;
+    bool is_norm_known = true; // or it comes with the next message
     const std::span products = std::span(sums_).first(s_);
     const std::span residual_products = std::span(sums_).subspan(s_, s_);
     double& image_squares = sums_[2 * s_];
     double& image_residual = sums_[2 * s_ + 1];
-    double& failures = sums_[2 * s_ + 2];
+    double& residual_squares = sums_[2 * s_ + 2];
+    double& failures = sums_[2 * s_ + 3];
 
     for (std::size_t i = 0;; ++i) {
       const std::size_t k = i % (s_ + 1);
@@ -325,9 +329,16 @@ private:
         image_squares = local_squares(w);
         image_residual = w.local_dot(r).numbers[0];
       }
+      if (!is_norm_known) residual_squares = local_squares(r);
       failures = evaluated ? 0 : 1;
       solve_.sum_over_ranks(sums_);
 
+      if (!is_norm_known) {
+        if (auto end = finish_step(progress, residual_squares)) {
+          evaluated.ignore(); // this step is not needed
+          return *std::move(end);
+        }
+      }
       if (failures > 0) return solve_.failed(std::move(evaluated));
       if (!std::ranges::all_of(sums_, [](double sum) { return std::isfinite(sum); })) {
         return solve_.not_finite();
@@ -348,11 +359,13 @@ private:
         for (std::size_t j = k + 1; j < s_; ++j) projections_[j] -= beta * products[j];
       }
 
-      double squares = local_squares(r);
-      solve_.sum_over_ranks(std::span(&squares, 1));
-      if (auto end = finish_step(progress, squares)) return *std::move(end);
-      if (solve_.statistics.step == settings_.max_iterations) {
-        return detail::CycleEnd{.obstacle = {}, .is_cut_short = true};
+      const bool is_last = solve_.statistics.step + 1 == settings_.max_iterations;
+      is_norm_known = is_last || progress.norm <= 100 * target(progress);
+      if (is_norm_known) {
+        double squares = local_squares(r);
+        solve_.sum_over_ranks(std::span(&squares, 1));
+        if (auto end = finish_step(progress, squares)) return *std::move(end);
+        if (is_last) return detail::CycleEnd{.obstacle = {}, .is_cut_short = true};
       }
     }
   }
