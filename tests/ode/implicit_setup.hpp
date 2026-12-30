@@ -5,12 +5,15 @@
 #include <ansatz/linalg/gmres.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/nonlin/newton_solver.hpp>
+#include <ansatz/nonlin/nonlinear_solver.hpp>
 #include <ansatz/ode/callbacks.hpp>
 #include <ansatz/ode/time_stepper.hpp>
 
 #include "stepper_setup.hpp"
 
 #include <cstddef>
+#include <functional>
+#include <vector>
 
 // Two numbers with everything that an implicit stepper needs.
 template <class T>
@@ -32,6 +35,33 @@ struct ImplicitSetup : Setup<T> {
 
   ansatz::linalg::Gmres<Vector> gmres{{.start_from_zero = true}, this->layout};
   ansatz::nonlin::NewtonSolver<Vector> newton;
+};
+
+// Solves nothing: each solve keeps the guess or fails, as `succeeds` says, which may set the
+// statistics.
+struct ScriptedSolver {
+  using Vector = ansatz::linalg::Vector<double>;
+  struct Scales {
+    const Vector* unknowns;
+    const Vector* residual;
+    double max_step_length;
+  };
+  template <class E>
+  ansatz::core::Result<void, ansatz::nonlin::SolveError> solve(E&, Vector& u, const Scales& given) {
+    guesses.push_back(u.owned_values()[0]);
+    scales.push_back(given.residual->owned_values()[0]);
+    if (succeeds()) { return ansatz::core::ok(); }
+    u.owned_values()[0] = 99;
+    return ansatz::core::recoverable(ansatz::nonlin::SolveError::max_iterations, "no solution");
+  }
+  [[nodiscard]] const ansatz::nonlin::NonlinearSolveStatistics& last_statistics() const {
+    return statistics;
+  }
+
+  std::function<bool()> succeeds = [] { return true; };
+  ansatz::nonlin::NonlinearSolveStatistics statistics{};
+  std::vector<double> guesses{};
+  std::vector<double> scales{};  // of the residual, for the first number
 };
 
 // The residual f(t, u, u') for each number on its own.

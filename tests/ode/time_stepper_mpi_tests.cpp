@@ -226,6 +226,48 @@ const suite<"time stepper on several ranks"> time_stepper_mpi_suite = [] {
     }
   } | std::vector{false, true};
 
+  // One rank cannot take steps that are longer than 0.05. Alone, a single rank says so itself.
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "all ranks repeat a step that failed on one of them"_test = [] {
+    const auto check_step = [](const auto& stepper, bool fails) -> ode::EvaluationResult {
+      if (not fails or stepper.statistics().dt < 0.05) { return core::ok(); }
+      return core::recoverable(core::EvaluationError::invalid_state, "negative density");
+    };
+    std::size_t steps = 0;
+    std::size_t rejected = 0;
+    const std::vector<double> want = reference([&](auto& stepper) {
+      stepper.add_step_postprocessor([&](double, const auto&) {
+        steps = stepper.statistics().step + 1;
+        rejected = stepper.statistics().rejected_steps;
+        return check_step(stepper, true);
+      });
+    });
+    expect(that % rejected > 1U) << "or the test shows nothing";
+    const int ranks = core::comm::Mpi().size();
+    for (int bad_rank = 0; bad_rank < ranks; ++bad_rank) {
+      DividedRing divided(false);
+      ode::TimeStepper stepper(settings, divided.ring().layout());
+      stepper
+          .add_explicit_residual([&](double t, const DividedRing::Vector& u,
+                                     DividedRing::Vector& u_dot) -> ode::EvaluationResult {
+            divided.evaluate(t, u, u_dot);
+            return core::ok();
+          })
+          .add_step_postprocessor([&](double, const DividedRing::Vector& u) {
+            u.refresh_ghosts();
+            return check_step(stepper, divided.ring().rank() == bad_rank);
+          });
+      divided.ring().connect(stepper);
+      expect(static_cast<bool>(stepper.solve(divided.u)));
+      expect(that % stepper.statistics().step == steps);
+      expect(that % stepper.statistics().rejected_steps == rejected);
+      for (std::size_t i = 0; i < divided.u.owned_values().size(); ++i) {
+        expect(that % divided.u.owned_values()[i] == want[divided.global(i)])
+            << "i=" << i << "bad_rank=" << bad_rank;
+      }
+    }
+  };
+
   tag("fn:ansatz::ode::TimeStepper::solve") / "all ranks see a failing postprocessor"_test = [] {
     const int ranks = core::comm::Mpi().size();
     for (int bad_rank = 0; bad_rank < ranks; ++bad_rank) {
