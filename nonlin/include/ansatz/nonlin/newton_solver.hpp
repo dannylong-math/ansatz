@@ -269,13 +269,17 @@ public:
     const double max_length = largest_length(u, scales);
     int longest_steps = 0; // in a row
     int short_steps = 0;
+    // Whether the last step made the residual a lot smaller. If it is almost solved, such steps can be
+    // tiny, and the next one may reach the tolerance. Unlike KINSOL, which gives up.
+    bool is_successful = false;
     bool is_current = true; // whether a new preconditioner would be no different
     while (!(statistics_.residual_max <= tolerance)) {
       tolerance = settings_.residual_tolerance;
       if (short_steps > settings_.max_short_steps) {
         return failure(SolveError::line_search_failed, "took too many steps that are too short");
       }
-      if (statistics_.step > 0 && statistics_.relative_step <= settings_.step_tolerance) {
+      if (statistics_.step > 0 && !is_successful &&
+          statistics_.relative_step <= settings_.step_tolerance) {
         if (is_current) return failure(SolveError::step_too_small, "makes no progress");
         must_refresh_ = true;
       }
@@ -306,6 +310,7 @@ public:
       }
       if (!taken) return core::Failure(taken.error());
       const auto [part, norm, is_short] = taken.value();
+      is_successful = norm <= 0.5 * model.residual_norm;
 
       // What the state really changes by, which is 0 for a step that is lost to rounding.
       storage_->step = u - storage_->trial;

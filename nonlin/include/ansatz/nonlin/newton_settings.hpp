@@ -53,7 +53,8 @@ struct NewtonSettings {
   /// the rounding error of `double`.
   double residual_tolerance = 6.055454452393343e-06;
   /// Largest step after which the solver gives up with `SolveError::step_too_small`, unless the
-  /// residual is small. The default is the square of the other one.
+  /// residual is small, or this step made its norm at least 2 times smaller. The default is the
+  /// square of the other one.
   ///
   /// It is compared with `NonlinearSolveStatistics::relative_step`, so 1e-10 means that no unknown
   /// changed by more than that fraction of its size, or of its typical size if it is close to 0.

@@ -67,6 +67,8 @@ and its defaults are the same. `ansatz::nonlin::NewtonSettings` lists all option
   `Forcing::constant` keeps it the same.
 - A linear solver that misses its tolerance is no failure as long as it made some progress. Set
   `.require_linear_tolerance = true` to change that.
+- After a tiny step, the solver gives up, unless the step made the residual at least 2 times smaller.
+  KINSOL gives up after each such step, and so can miss a very small `residual_tolerance` by little.
 
 ### Preconditioners
 

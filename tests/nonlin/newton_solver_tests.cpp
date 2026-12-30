@@ -607,6 +607,25 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(that % newton.solver.last_statistics().step_norm == 1.0);
   };
 
+  tag("fn:ansatz::nonlin::NewtonSettings::step_tolerance") / "allows tiny steps that help"_test = [] {
+    // The solver takes the slope for 1, so each step leaves the fraction 1 - slope of the residual.
+    for (const auto [slope, is_solved] : {std::pair(0.9, true), std::pair(0.6, true), std::pair(0.4, false)}) {
+      UnitSlope equation{[slope](double u) { return slope * u; }};
+      Newton newton({1e-12});
+      auto scale = newton.create();
+      Newton<>::set(scale, {1e12});
+      const auto result = newton.solver.solve(equation, newton.u, {.residual = &scale});
+      expect(that % newton.solver.last_statistics().relative_step < nonlin::NewtonSettings{}.step_tolerance);
+      expect(that % static_cast<bool>(result) == is_solved) << "slope=" << slope;
+      if (is_solved) {
+        expect(that % newton.solver.last_statistics().step > 1) << "slope=" << slope;
+      } else {
+        expect(that % newton.solver.last_statistics().step == 1);
+        expect_error(result, SolveError::step_too_small);
+      }
+    }
+  };
+
   tag("fn:ansatz::nonlin::NewtonSettings::step_tolerance") / "suits unknowns of any size"_test = [] {
     // Rounding keeps the residual of the large root of u^3 = 1e30 above the tolerance.
     Newton large({3e10});
