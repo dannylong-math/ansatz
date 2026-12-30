@@ -219,6 +219,7 @@ set_source_files_properties(result_elision_tests.cpp PROPERTIES COMPILE_OPTIONS 
 ansatz_test(result_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(schedule_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(run_pass_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(sbp/quadrature_tests.cpp LIBRARIES ansatz::sbp)
 ansatz_test(simd_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(static_size_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(sum_over_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
