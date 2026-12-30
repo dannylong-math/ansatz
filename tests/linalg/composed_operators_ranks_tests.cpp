@@ -5,6 +5,7 @@
 #include <ansatz/linalg/inner_solve.hpp>
 #include <ansatz/linalg/linear_solver.hpp>
 #include <ansatz/linalg/neumann_series.hpp>
+#include <ansatz/linalg/precision_cast.hpp>
 
 #include "ring.hpp"
 #include "ring_operators.hpp"
@@ -123,5 +124,27 @@ const suite<"composed operators on several ranks"> composed_operators_ranks_suit
     expect(not result) << fatal;
     expect(result.error().error_code == core::EvaluationError::inner_solve_failed);
   };
+
+  tag("fn:ansatz::linalg::PrecisionCast::apply") /
+      "an inner solve in float exchanges its own ghost values"_test = [](int failing) {
+    Ring ring(true);
+    RingTransport a(ring);
+    RingTransport inner_a(ring, failing);
+    linalg::Gmres outer({}, ring.layout());
+    linalg::Gmres<Ring::Vector<float>> inner({}, ring.layout());
+    ring.connect(outer);
+    ring.connect(inner);
+    linalg::PrecisionCast inverse(linalg::InnerSolve({.relative_tolerance = 1e-3}, inner, inner_a), ring.layout());
+    ring.connect(inverse);
+    auto b = ring.create_vector<double>();
+    auto x = ring.create_vector<double>();
+    const std::vector<int> own = ring.owned(ring.rank());
+    for (std::size_t i = 0; i < own.size(); ++i) { b.values()[2 * i] = own[i] * own[i]; }
+    constexpr double tolerance = 1e-11;
+    const auto result = outer.solve(a, inverse, b, x, tolerance);
+    expect(that % bool(result) == (failing == 0)) << "on all ranks";
+    if (failing > 0) { expect(bool(outer.solve(a, inverse, b, x, tolerance))) << "still in step"; }
+    expect(that % outer.last_statistics().step <= 6) << "each step gains a factor of about 1000";
+  } | std::vector{0, 4};
 };
 }  // namespace
