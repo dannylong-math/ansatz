@@ -13,6 +13,7 @@
 #include <ansatz/core/for_each.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/kernel_scratch.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/simd.hpp>
 
@@ -365,7 +366,8 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 /// @warning Only the ranks on which a kernel failed return a failure. The others took part in all
 /// messages and return a success. A rank that then leaves out the next pass lets them wait
 /// forever. So do not return early, and do not use `and_then`: `Result::and_also` runs the next
-/// pass also after a failure. At the end, let all ranks agree, see `agree_on_failure`.
+/// pass also after a failure. At the end, let all ranks agree, see `agree_on_failure`. Builds with
+/// assertions stop with a fatal error if one rank starts a pass and another one something else.
 ///
 /// @param context Where to run.
 /// @param batches The cells, as a `CellBatchList` such as `CellBatches`.
@@ -390,6 +392,9 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
          std::source_location where = std::source_location::current()) {
   static_assert(!RefreshableField<Output> || CombinableField<Output>,
                 "The field that a pass writes has ghost values, but no functions to combine them");
+  if constexpr ((RefreshableField<Fields> || ...) || CombinableField<Output>) {
+    detail::check_in_step(context.communication(), detail::Step::pass, where);
+  }
   const auto scatter = write.loop();
   const auto gathers =
       std::apply([](const auto&... read) { return std::tuple(read.loop()...); }, reads);

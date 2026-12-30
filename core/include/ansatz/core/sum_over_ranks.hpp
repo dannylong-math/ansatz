@@ -5,6 +5,7 @@
 #include <ansatz/core/backend.hpp>
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/context.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 
 #include <algorithm>
 #include <array>
@@ -178,6 +179,7 @@ template <Backend B, Communication C, LocalPart... P>
   requires(sizeof...(P) > 0)
 [[nodiscard]] auto sum_over_ranks(const Context<B, C>& context, const P&... parts) {
   detail::SharedSum<P...> sum(parts...);
+  detail::check_in_step(context.communication(), detail::Step::sum);
   context.communication().sum(sum.numbers);
   return sum.results();
 }
@@ -194,6 +196,7 @@ template <Backend B, Communication C, LocalPart... P>
   requires(sizeof...(P) > 0)
 [[nodiscard]] PendingSum<C, P...> start_sum_over_ranks(const Context<B, C>& context,
                                                        const P&... parts) {
+  detail::check_in_step(context.communication(), detail::Step::deferred_sum);
   return PendingSum<C, P...>(context.communication(), parts...);
 }
 

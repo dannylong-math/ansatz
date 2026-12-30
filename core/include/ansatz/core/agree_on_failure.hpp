@@ -6,6 +6,7 @@
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/result.hpp>
 
 #include <array>
@@ -51,6 +52,7 @@ Result<T, EC> agree_on_failure(const Context<B, C>& context, Result<T, EC> resul
   // One number holds the rank and, below it, the error code. The first rank gives the largest one,
   // and a success gives 0.
   const C& communication = context.communication();
+  detail::check_in_step(communication, detail::Step::agreement, where);
   std::array<std::int64_t, 1> number{0};
   if (!result) {
     const auto code = static_cast<std::uint32_t>(std::to_underlying(result.error().error_code));

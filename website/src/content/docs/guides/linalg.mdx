@@ -145,7 +145,8 @@ between ranks:
 
 If a kernel fails on one rank, only that rank knows. The pass has still sent all messages, but if
 that rank then leaves out the next pass, the others wait forever. So do not return early between
-passes. `and_also` runs the next one in any case, and keeps the first failure:
+passes. Builds with assertions end the run with a message if a rank does. `and_also` runs the next one
+in any case, and keeps the first failure:
 
 <CppSnippet file="guides/linalg_mpi_tests.cpp" tag="passes" />
 
