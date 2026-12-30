@@ -120,19 +120,22 @@ struct GatherLoop {
   std::span<const LocalIndex> ghost_places;
   Map map;
 
-  // The value that a map finds at a place.
-  // TODO(benchmarks): compare with a table for each map that already has the final places.
+  // The value that a map finds at a place, if there are ghost places. A branch would keep the lookups
+  // from being vectorized, so values that are at their places read a ghost place too, for nothing.
+  // TODO: passes of order 1 still take 10 to 15 % longer than without the lookup. A table for each
+  // map that already has the final places would avoid that, but needs more memory.
   [[nodiscard]] ANSATZ_FUNCTION T at(std::size_t place) const {
     assert(place < values.size() && "a map leads outside of a field that a pass reads");
     const std::size_t first_ghost = values.size() - ghost_places.size();
-    if (place < first_ghost) return values[place];
-    return values.data()[ghost_places[place - first_ghost]];
+    const bool is_ghost = place >= first_ghost;
+    const std::ptrdiff_t ghost_place = ghost_places[is_ghost ? place - first_ghost : 0];
+    return values.data()[is_ghost ? ghost_place : static_cast<std::ptrdiff_t>(place)];
   }
 
   template <CellBatch Batch>
   [[nodiscard]] ANSATZ_FUNCTION LocalValues<T, Batch::lanes, Map>
   operator()(const Batch& batch) const {
-    // Decided once for the batch, as the comparison in at() keeps the lookups from being vectorized.
+    // Decided once for the batch, so that other fields do not pay for the lookup.
     if (ghost_places.empty()) {
       return gather(batch, [this] ANSATZ_FUNCTION(std::size_t place) {
         assert(place < values.size() && "a map leads outside of a field that a pass reads, "
