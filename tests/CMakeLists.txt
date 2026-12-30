@@ -188,6 +188,7 @@ set_source_files_properties(linalg/small_derivatives_native_tests.cpp
 # because the compiler unrolls them first.
 ansatz_test(linalg/small_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
 set_source_files_properties(linalg/small_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
+ansatz_test(linalg/small_lu_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_matrix_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_vector_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_algebra_tests.cpp LIBRARIES ansatz::linalg)
