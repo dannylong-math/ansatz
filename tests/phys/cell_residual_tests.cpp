@@ -114,5 +114,26 @@ const suite<"cell residual"> cell_residual_suite = [] {
     expect(not static_cast<bool>(result)) << fatal;
     expect(result.error().error_code == EvaluationError::invalid_state);
   };
+
+  tag("fn:ansatz::phys::CellResidual") / "rejects a layout that does not fit the space"_test = [] {
+    const core::Context context;
+    const LinearSpace space({context.communication(), {.cells = {4}}});
+    core::MemoryRegistry registry(context);
+    const auto create = [&](const core::Shape& shape) {
+      const linalg::Layout layout(registry.create_layout(shape));
+      const phys::CellResidual residual(OnePass<double, Differences>(), space, layout);
+    };
+    expect(nothrow([&] { create({.owned = 4}); }));
+    expect(throws<core::FatalError>([&] { create({.owned = 5}); }));
+    expect(throws<core::FatalError>([&] { create({.owned = 4, .components = 2}); }));
+
+    // They fit each other, but not the physics.
+    const mesh::FunctionSpace<1, mesh::ContinuousNodes<1>, 2> two_components(
+        {context.communication(), {.cells = {4}}});
+    const linalg::Layout layout(registry.create_layout(two_components.shape()));
+    expect(throws<core::FatalError>([&] {
+      const phys::CellResidual residual(OnePass<double, Differences>(), two_components, layout);
+    }));
+  };
 };
 }  // namespace

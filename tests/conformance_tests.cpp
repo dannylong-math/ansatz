@@ -20,12 +20,16 @@
 #include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/linalg/vector.hpp>
+#include <ansatz/mesh/function_space.hpp>
+#include <ansatz/phys/concepts.hpp>
 
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
 namespace eos = ansatz::eos;
 namespace linalg = ansatz::linalg;
+namespace mesh = ansatz::mesh;
+namespace phys = ansatz::phys;
 
 static_assert(core::Vector<linalg::Vector<double>>);
 static_assert(core::Vector<linalg::Vector<float>>);
@@ -55,6 +59,9 @@ static_assert(eos::IdealModel<eos::Nasa9<1, 2>>);
 static_assert(eos::IdealModel<eos::Nasa9<3, 3>>);
 static_assert(eos::HelmholtzModel<eos::VanDerWaals<2>>);
 static_assert(eos::HelmholtzModel<eos::PengRobinson<2>>);
+
+static_assert(phys::FunctionSpace<mesh::FunctionSpace<1, mesh::ContinuousNodes<1>>>);
+static_assert(phys::FunctionSpace<mesh::FunctionSpace<3, mesh::ContinuousNodes<4>, 5>>);
 
 const suite<"conformance"> conformance_suite = [] {
   "every type satisfies its concepts"_test = [] { expect(true) << "or this does not compile"; };
