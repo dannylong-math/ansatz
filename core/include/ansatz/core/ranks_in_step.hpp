@@ -25,6 +25,7 @@ enum class Step : std::uint8_t {
   deferred_sum, // has to differ from sum, as MPI does not match the two
   maximum,
   agreement,
+  memory,
 };
 
 [[nodiscard]] constexpr std::string_view to_string(Step step) noexcept {
@@ -37,6 +38,7 @@ enum class Step : std::uint8_t {
   case Step::deferred_sum: return "a sum over all ranks without waiting for it";
   case Step::maximum: return "a maximum over all ranks";
   case Step::agreement: return "agree_on_failure";
+  case Step::memory: return "a layout with shared memory, or an allocation";
   }
   std::unreachable();
 }

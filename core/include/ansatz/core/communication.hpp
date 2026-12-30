@@ -73,6 +73,10 @@ concept Neighbors = std::ranges::forward_range<R> &&
 /// - `end_run()` ends all ranks at once, as a failure. If it returns, this rank is aborted. It is
 ///   `static`, because the handler of uncaught errors calls it, which knows no object.
 ///
+/// A communication may also have `node_ranks()`, through which ranks on the same computer use memory
+/// together, as `comm::Mpi` does. Without it, `Sharing::shared_copy` means the same as
+/// `Sharing::messages`.
+///
 /// Each function that starts something returns an object whose `wait()` returns once it is done.
 /// Its destructor waits as well. Until then, the caller neither changes nor reads the numbers and
 /// keeps them valid, but not the list of neighbors.
