@@ -53,6 +53,7 @@ class Ring {
     const auto drop = []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {};
     registry_.resize(layout_, {.owned = owned, .ghost = shape.ghost, .components = components}, drop);
     registry_.resize(layout_, shape, drop);
+    layout_.replace_neighbors(neighbors());
   }
 
   // Changes how many numbers an entry has. All values are 0 then.
@@ -60,6 +61,7 @@ class Ring {
     const ansatz::core::Shape shape = layout_.shape();
     registry_.resize(layout_, {.owned = shape.owned, .ghost = shape.ghost, .components = number},
                      []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
+    layout_.replace_neighbors(neighbors());
   }
 
   // Lets a solver create its vectors.

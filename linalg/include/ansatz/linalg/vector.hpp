@@ -54,7 +54,7 @@ public:
   /// Adds the creation of vectors to a layout of the registry.
   ///
   /// @param sizes How much of a vector this rank holds.
-  explicit Layout(core::Layout<B, C> sizes) noexcept : core::Layout<B, C>(std::move(sizes)) {}
+  explicit Layout(core::Layout<B, C> sizes) : core::Layout<B, C>(std::move(sizes)) {}
 
   /// Also says where ghost values come from, so that they can be exchanged.
   ///
@@ -70,12 +70,32 @@ public:
   /// @throws core::FatalError if a rank does not exist or is listed twice, if an entry to send is
   ///   not owned, or if the entries to receive are not exactly the ghost entries.
   /// @pre Each rank expects as many entries from another one as that one sends to it.
-  // TODO: replace the neighbors after a change of the size.
   Layout(core::Layout<B, C> sizes, std::vector<GhostNeighbor> neighbors)
-      : core::Layout<B, C>(std::move(sizes)),
-        ghosts_(detail::make_ghost_pattern(this->shape(), this->context().communication(),
-                                           core::detail::NodeAccess::node(*this),
-                                           std::move(neighbors))) {}
+      : Layout(std::move(sizes)) {
+    replace_neighbors(std::move(neighbors));
+  }
+
+  /// Says where ghost values come from after a change of the size.
+  ///
+  /// ```cpp
+  /// registry.resize(layout, {.owned = cells, .ghost = ghosts}, transfer);
+  /// layout.replace_neighbors(std::move(neighbors));
+  /// ```
+  ///
+  /// It holds for all copies of the layout, and for all vectors over it. All ranks call it together
+  /// after every `ansatz::core::MemoryRegistry::resize`, also those whose own size is the same, as
+  /// the entries of their neighbors may have moved. Until then, ghost values cannot be exchanged.
+  /// This includes the calls of `after_resize()`, unless a client that was connected earlier has
+  /// replaced the neighbors in its own.
+  ///
+  /// @param neighbors The ranks to exchange with, as for the constructor.
+  /// @throws core::FatalError as the constructor does. The neighbors then stay as they were.
+  /// @pre Each rank expects as many entries from another one as that one sends to it.
+  void replace_neighbors(std::vector<GhostNeighbor> neighbors) const {
+    ghosts_->pattern = detail::make_ghost_pattern(
+        this->shape(), core::detail::NodeAccess::resizes(*this), this->context().communication(),
+        core::detail::NodeAccess::node(*this), std::move(neighbors));
+  }
 
   /// Creates a vector and registers it.
   ///
@@ -118,22 +138,24 @@ private:
   template <core::RealNumber, core::Backend, core::Communication>
   friend class Vector;
 
-  /// The neighbors, after a check that they fit the size.
+  /// The neighbors, after a check that they were given for the current size. Its result is the same
+  /// on all ranks after a resize, whatever their own sizes are.
   ///
   /// @return What to exchange with whom.
   /// @throws core::FatalError if there are ghost entries that come from nowhere.
   [[nodiscard]] const std::shared_ptr<const detail::GhostPattern>& ghosts() const {
     static const auto nobody = std::make_shared<const detail::GhostPattern>();
-    const core::Shape& shape = this->shape();
-    if (!ghosts_ && shape.ghost == 0) return nobody;
-    if (!ghosts_ || ghosts_->owned != shape.owned || ghosts_->ghost != shape.ghost) {
-      core::fatal("ghost values cannot be exchanged, as the layout was created without neighbors "
-                  "or changed its size");
+    const auto& pattern = ghosts_->pattern;
+    if (!pattern && this->shape().ghost == 0) return nobody;
+    if (!pattern || pattern->resizes != core::detail::NodeAccess::resizes(*this)) {
+      core::fatal("ghost values cannot be exchanged, as the layout was created without neighbors, "
+                  "or changed its size and did not get new ones from replace_neighbors()");
     }
-    return ghosts_;
+    return pattern;
   }
 
-  std::shared_ptr<const detail::GhostPattern> ghosts_; ///< Null if it was created without neighbors.
+  /// Where ghost values come from. Shared by all copies. Null after a move.
+  std::shared_ptr<detail::LayoutGhosts> ghosts_ = std::make_shared<detail::LayoutGhosts>();
 };
 
 /// A vector of which each rank holds a part.
@@ -694,6 +716,7 @@ private:
   [[nodiscard]] GhostExchange<T, C>
   start_exchange(std::optional<core::Combine> combine,
                  core::detail::ArrayReaders* readers = nullptr) const {
+    core::detail::NodeAccess::readers(array_).set_exchange(is_exchanging_);
     return GhostExchange<T, C>(layout_.context().communication(),
                                {.pattern = layout_.ghosts(),
                                 .values = core::detail::NodeAccess::values(array_),

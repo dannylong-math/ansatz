@@ -284,7 +284,8 @@ struct SpareArray {
   [[nodiscard]] bool is_missing() const noexcept { return users > 0 && !memory.is_allocated(); }
 };
 
-// The other ranks that may still read the values of an array where they are.
+// Who may still use the values of an array: other ranks that read them where they are, and an
+// exchange of its ghost values.
 class ArrayReaders {
 public:
   // Takes over a read that this rank has ended. `check` is called once all others have as well.
@@ -301,9 +302,19 @@ public:
     if (const auto check = std::exchange(check_, nullptr)) check();
   }
 
+  // Takes over what tells whether an exchange is on its way.
+  void set_exchange(std::shared_ptr<const bool> is_exchanging) {
+    is_exchanging_ = std::move(is_exchanging);
+  }
+
+  [[nodiscard]] bool is_exchanging() const {
+    return is_exchanging_ != nullptr && *is_exchanging_;
+  }
+
 private:
   std::unique_ptr<SharedRead> read_;
   std::function<void()> check_;
+  std::shared_ptr<const bool> is_exchanging_; // null before the first exchange
 };
 
 // What all copies of a layout share.
@@ -317,6 +328,7 @@ struct LayoutState {
   bool reads_in_place; // passes read ghost values where their owners have them
   std::tuple<SpareArray<float, B>, SpareArray<double, B>> spares{};
   bool is_transferring = false; // its arrays are being converted, and must not be used
+  std::size_t resizes = 0; // how often its size was changed, the same on all ranks
 
   template <class T>
   [[nodiscard]] SpareArray<T, B>& spare() noexcept {
@@ -386,6 +398,8 @@ public:
   virtual void release() noexcept = 0;
   // Returns once no other rank reads its values anymore.
   virtual void wait_for_readers() const = 0;
+  // Whether an exchange of ghost values uses its memory.
+  [[nodiscard]] virtual bool is_exchanging() const = 0;
 
 private:
   std::shared_ptr<LayoutState<B, C>> layout_;
@@ -435,6 +449,9 @@ public:
 
   void wait_for_readers() const override {
     for (ArrayReaders& readers : readers_) readers.wait();
+  }
+  [[nodiscard]] bool is_exchanging() const override {
+    return std::ranges::any_of(readers_, &ArrayReaders::is_exchanging);
   }
   // Those of one of the arrays. They can change although others only see a const record.
   [[nodiscard]] ArrayReaders& readers(std::size_t array) const { return readers_[array]; }
@@ -530,6 +547,12 @@ struct NodeAccess {
   template <Backend B, Communication C>
   [[nodiscard]] static bool reads_in_place(const Layout<B, C>& layout) {
     return layout.state().reads_in_place;
+  }
+
+  // How often the size was changed. All ranks do so together, so it is the same on all of them.
+  template <Backend B, Communication C>
+  [[nodiscard]] static std::size_t resizes(const Layout<B, C>& layout) {
+    return layout.state().resizes;
   }
 
   // The other ranks that read the values of an array where they are.
@@ -893,10 +916,11 @@ public:
   ///   The new ones are 0 before. There are no ghost values, as the old ones may be outdated; the
   ///   new ones are 0 until they are exchanged. It may start loops on the backend without
   ///   waiting for them.
-  /// @throws FatalError if there is not enough memory, or if a `LocalIndex` cannot count the
-  ///   values of an array of this size. If this is known in advance, nothing has changed.
-  ///   Otherwise, and after any exception from `transfer`, the program has to end: some arrays may
-  ///   be converted and others not, and scratch arrays may have no memory.
+  /// @throws FatalError if ghost values of an array over the layout are being exchanged, if there
+  ///   is not enough memory, or if a `LocalIndex` cannot count the values of an array of this
+  ///   size. If this is known in advance, nothing has changed. Otherwise, and after any exception
+  ///   from `transfer`, the program has to end: some arrays may be converted and others not, and
+  ///   scratch arrays may have no memory.
   /// @pre No number in `shape` is negative, and there is at least one component. The layout comes
   ///   from this registry. `transfer` uses no array over this layout, only its arguments. Work
   ///   space and data computed from the old values belong in memory of its own, or in arrays over
@@ -909,6 +933,11 @@ public:
     assert(!is_transferring_ && "a layout was resized during a transfer");
     LayoutState& state = *layout.state_;
     if (state.parts.node != nullptr) check_in_step();
+    for (const Record* record : records_) {
+      if (is_over(state, *record) && record->is_exchanging()) {
+        fatal("a layout was resized during an exchange of ghost values");
+      }
+    }
     // The old memory of one array can become the new one of another.
     for (const Record* record : records_) {
       if (is_over(state, *record)) record->wait_for_readers();
@@ -942,6 +971,7 @@ public:
       });
     }
     state.shape = shape;
+    ++state.resizes;
     if (is_allocated_) allocate_missing();
     notify_clients();
   }
