@@ -32,31 +32,6 @@ using Vector = linalg::Vector<double>;
 constexpr std::array methods{Orthogonalization::repeated, Orthogonalization::delayed};
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
 
-// Leaves NaN in the output of the n-th application, and reports a failure or forgets to.
-struct FailsAt {
-  Matrix matrix;
-  int failing;
-  bool is_reported = true;
-
-  Evaluation apply(const Vector& x, Vector& y) {
-    auto result = matrix.apply(x, y);
-    if (matrix.applications != failing) { return result; }
-    std::ranges::fill(y.owned_values(), nan);
-    if (!is_reported) { return result; }
-    return result.and_also(
-        [] { return Evaluation(core::recoverable(core::EvaluationError::invalid_state, "no density")); });
-  }
-};
-
-// Multiplies each entry by its own number.
-struct Stretch {
-  std::array<double, 4> factors;
-  Evaluation apply(const archetype::DistributedVector& x, archetype::DistributedVector& y) {
-    for (std::size_t i = 0; i < 4; ++i) { y.numbers[i] = factors[i] * x.numbers[i]; }
-    return core::ok();
-  }
-};
-
 void expect_error(const core::Result<void, LinearSolveError>& result, LinearSolveError error,
                   std::source_location where = std::source_location::current()) {
   expect(not result, where) << fatal;

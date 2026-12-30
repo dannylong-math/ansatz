@@ -11,8 +11,10 @@
 #include <ansatz/linalg/vector.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <ostream>
 #include <span>
 #include <vector>
@@ -82,6 +84,35 @@ inline Matrix diffusion(std::size_t n, double shift = 0) {
   }
   return a;
 }
+
+// Leaves NaN in the output of the n-th application, and reports a failure or forgets to.
+struct FailsAt {
+  Matrix matrix;
+  int failing;
+  bool is_reported = true;
+
+  template <class V>
+  Evaluation apply(const V& x, V& y) {
+    auto result = matrix.apply(x, y);
+    if (matrix.applications != failing) { return result; }
+    std::ranges::fill(y.owned_values(), std::numeric_limits<typename V::value_type>::quiet_NaN());
+    if (!is_reported) { return result; }
+    return result.and_also([] {
+      return Evaluation(ansatz::core::recoverable(ansatz::core::EvaluationError::invalid_state, "no density"));
+    });
+  }
+};
+
+// Multiplies each entry of an archetype::DistributedVector by its own number.
+struct Stretch {
+  std::array<double, 4> factors;
+
+  template <class V>
+  Evaluation apply(const V& x, V& y) {
+    for (std::size_t i = 0; i < 4; ++i) { y.numbers[i] = factors[i] * x.numbers[i]; }
+    return ansatz::core::ok();
+  }
+};
 
 // The identity. Counts how often it is told of a change of the size.
 struct CountsResizes {
