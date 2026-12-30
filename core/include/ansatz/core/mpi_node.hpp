@@ -1,0 +1,207 @@
+/// @file
+/// Memory that ranks on the same node share, with the windows of MPI 3.0. Used by
+/// `ansatz/core/mpi.hpp`.
+#pragma once
+
+#include <ansatz/core/available_memory.hpp>
+#include <ansatz/core/node_ranks.hpp>
+
+#include <mpi.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace ansatz::core::detail {
+
+// A window. It is in one epoch for all of its life, as MPI_Win_sync has to be in one.
+class MpiSharedMemory final : public SharedMemory {
+public:
+  MpiSharedMemory(MPI_Comm ranks, std::size_t bytes) {
+    int rank = 0;
+    MPI_Comm_rank(ranks, &rank);
+    // MPI does not promise that the memory starts with a page, so there is one to spare.
+    const std::size_t spare = rank == 0 ? page_size() : 0;
+    void* own = nullptr;
+    MPI_Win_allocate_shared(static_cast<MPI_Aint>(bytes + spare), 1, MPI_INFO_NULL, ranks,
+                            static_cast<void*>(&own), &window_);
+    MPI_Aint size = 0;
+    int unit = 0;
+    // Not from `own`, as that has no defined value on a rank without any bytes.
+    MPI_Win_shared_query(window_, 0, &size, &unit, static_cast<void*>(&start_));
+    // The same distance on all ranks, as they map whole pages.
+    std::size_t space = page_size();
+    std::align(page_size(), 1, start_, space);
+    MPI_Win_lock_all(MPI_MODE_NOCHECK, window_);
+  }
+  MpiSharedMemory(const MpiSharedMemory&) = delete;
+  MpiSharedMemory& operator=(const MpiSharedMemory&) = delete;
+
+  ~MpiSharedMemory() override {
+    // The other ranks may never get here if an exception ends its use on this one, as in
+    // MpiSession. The system takes the memory back when all processes have ended.
+    if (std::uncaught_exceptions() > 0) return;
+    MPI_Win_unlock_all(window_);
+    MPI_Win_free(&window_);
+  }
+
+  [[nodiscard]] void* data() const noexcept override { return start_; }
+
+  // Orders the reads and writes of this rank before it with those after it.
+  void sync() const { MPI_Win_sync(window_); }
+
+private:
+  MPI_Win window_ = MPI_WIN_NULL;
+  void* start_ = nullptr;
+};
+
+// Copies values between ranks with two barriers. The first one completes once all ranks have
+// started, so all values are written. The second completes once all have copied, so the values may
+// change again.
+//
+// Why no rank reads a value too early, or one that is written too late:
+//
+// - In MPI, a write to a window and a read of it by another process are ordered if there is a
+//   MPI_Win_sync after the write, then something that lets the reader wait for the writer, and
+//   then a MPI_Win_sync before the read (MPI 3.0, sections 11.4 and 11.7). This is the order here:
+//   write, sync, first barrier, sync, copy, sync, second barrier, sync, write. A barrier alone
+//   is not enough, as it only promises something about messages. All of it is in an epoch of
+//   MPI_Win_lock_all. The windows have the unified memory model, as all shared ones do on machines
+//   with coherent caches, so there is no second copy of the values that would need an update.
+// - C++ knows threads, but not processes. In its terms, MPI_Win_sync is a fence that acquires and
+//   releases, and the barrier is an atomic variable written after the fence of one side and read
+//   before that of the other. So the write happens before the read, and there is no data race. The
+//   compiler cannot move reads or writes of shared memory across the calls, as it does not see
+//   what they do.
+// - x86 keeps the order of writes, and that of reads, so there only the compiler matters. ARM
+//   does not: without the first sync, others could see the message of the barrier before the
+//   values, and without the third one, this rank could still read values after it has told the
+//   others that it is done. MPI libraries use an instruction such as `dmb ish` in MPI_Win_sync.
+//
+// The second barrier is started after the copy, so in the function that waits. If two ranks wait
+// for two copies in different orders, they would start them in different orders, but MPI matches
+// barriers by their order. So whoever waits for a copy first makes all that were started before
+// it, also those for another group of ranks. This also means that ranks cannot wait for each other
+// in a circle. Both kinds of barriers need a communicator of their own, as a rank can start
+// another copy before or after it has made this one.
+class MpiSharedCopy final : public SharedCopy {
+public:
+  MpiSharedCopy(MPI_Comm started, MPI_Comm copied, std::shared_ptr<const MpiSharedMemory> memory,
+                std::function<void()> copy)
+      : memory_(std::move(memory)), copy_(std::move(copy)), copied_(copied) {
+    waiting().push_back(this);
+    memory_->sync();
+    MPI_Ibarrier(started, &request_);
+  }
+  MpiSharedCopy(const MpiSharedCopy&) = delete;
+  MpiSharedCopy& operator=(const MpiSharedCopy&) = delete;
+  ~MpiSharedCopy() override { MpiSharedCopy::wait(); }
+
+  void wait() override {
+    if (is_done_) return;
+    while (!has_copied_) {
+      MpiSharedCopy& first = *waiting().front();
+      waiting().pop_front();
+      first.make();
+    }
+    MPI_Wait(&request_, MPI_STATUS_IGNORE);
+    memory_->sync();
+    is_done_ = true;
+  }
+
+private:
+  // Those of this process that are not made yet, in the order in which they were started.
+  [[nodiscard]] static std::deque<MpiSharedCopy*>& waiting() {
+    static std::deque<MpiSharedCopy*> copies;
+    return copies;
+  }
+
+  void make() {
+    has_copied_ = true; // first, so that an exception does not let the destructor wait forever
+    MPI_Wait(&request_, MPI_STATUS_IGNORE);
+    memory_->sync();
+    copy_();
+    memory_->sync();
+    MPI_Ibarrier(copied_, &request_);
+  }
+
+  std::shared_ptr<const MpiSharedMemory> memory_;
+  std::function<void()> copy_;
+  MPI_Comm copied_;
+  MPI_Request request_ = MPI_REQUEST_NULL; // the first barrier, and then the second
+  bool has_copied_ = false;
+  bool is_done_ = false;
+};
+
+class MpiNodeRanks final : public NodeRanks {
+public:
+  // `ranks` are those that share memory, in the order of `run`. Takes over that communicator.
+  // `keep_alive` is what has to exist until the end of this object.
+  MpiNodeRanks(MPI_Comm run, MPI_Comm ranks, std::shared_ptr<const void> keep_alive = nullptr)
+      : keep_alive_(std::move(keep_alive)), ranks_(ranks) {
+    MPI_Comm_dup(ranks_, &copied_);
+    for (MPI_Comm communicator : {ranks_, copied_}) {
+      MPI_Comm_set_errhandler(communicator, MPI_ERRORS_ARE_FATAL);
+    }
+    MPI_Comm_rank(ranks_, &rank_);
+    int size = 0;
+    MPI_Comm_size(ranks_, &size);
+    int rank_of_run = 0;
+    MPI_Comm_rank(run, &rank_of_run);
+    ranks_of_run_.resize(static_cast<std::size_t>(size));
+    MPI_Allgather(&rank_of_run, 1, MPI_INT, ranks_of_run_.data(), 1, MPI_INT, ranks_);
+  }
+  MpiNodeRanks(const MpiNodeRanks&) = delete;
+  MpiNodeRanks& operator=(const MpiNodeRanks&) = delete;
+
+  ~MpiNodeRanks() override {
+    if (std::uncaught_exceptions() > 0) return; // as in MpiSession
+    MPI_Comm_free(&copied_);
+    MPI_Comm_free(&ranks_);
+  }
+
+  [[nodiscard]] int rank() const noexcept override { return rank_; }
+  [[nodiscard]] int size() const noexcept override {
+    return static_cast<int>(ranks_of_run_.size());
+  }
+
+  [[nodiscard]] int find(int rank_of_run) const noexcept override {
+    const auto found = std::ranges::lower_bound(ranks_of_run_, rank_of_run);
+    if (found == ranks_of_run_.end() || *found != rank_of_run) return -1;
+    return static_cast<int>(std::distance(ranks_of_run_.begin(), found));
+  }
+
+  [[nodiscard]] std::vector<std::uint64_t> gather(std::uint64_t number) const override {
+    std::vector<std::uint64_t> numbers(ranks_of_run_.size());
+    MPI_Allgather(&number, 1, MPI_UINT64_T, numbers.data(), 1, MPI_UINT64_T, ranks_);
+    return numbers;
+  }
+
+  [[nodiscard]] std::shared_ptr<const SharedMemory> allocate(std::size_t bytes) const override {
+    return std::make_shared<const MpiSharedMemory>(ranks_, bytes);
+  }
+
+  [[nodiscard]] std::unique_ptr<SharedCopy>
+  start_copy(std::shared_ptr<const SharedMemory> memory,
+             std::function<void()> copy) const override {
+    return std::make_unique<MpiSharedCopy>(
+        ranks_, copied_, std::static_pointer_cast<const MpiSharedMemory>(std::move(memory)),
+        std::move(copy));
+  }
+
+private:
+  std::shared_ptr<const void> keep_alive_;
+  MPI_Comm ranks_;                   // its barriers mean that a copy was started
+  MPI_Comm copied_ = MPI_COMM_NULL;  // and these that it was made
+  int rank_ = 0;
+  std::vector<int> ranks_of_run_; // the number in the run of each rank, in increasing order
+};
+
+} // namespace ansatz::core::detail

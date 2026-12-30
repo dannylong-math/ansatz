@@ -6,6 +6,8 @@
 
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/mpi_node.hpp>
+#include <ansatz/core/node_ranks.hpp>
 
 #include <mpi.h>
 
@@ -42,8 +44,9 @@ template <comm::Reducible T>
   if constexpr (std::same_as<T, std::int64_t>) return MPI_INT64_T;
 }
 
-// What all objects of comm::Mpi share: the time in which MPI is usable, and a communicator of our
-// own, whose messages cannot be mixed up with those of the application or another library.
+// What all objects of comm::Mpi share: the time in which MPI is usable, a communicator of our own,
+// whose messages cannot be mixed up with those of the application or another library, and the ranks
+// on the same node.
 class MpiSession {
 public:
   // The session of this process, which starts with the first owner and ends with the last.
@@ -75,6 +78,9 @@ public:
     MPI_Comm_set_errhandler(communicator_, MPI_ERRORS_ARE_FATAL);
     MPI_Comm_rank(communicator_, &rank_);
     MPI_Comm_size(communicator_, &size_);
+    MPI_Comm node = MPI_COMM_NULL;
+    MPI_Comm_split_type(communicator_, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node);
+    node_ = std::make_unique<const MpiNodeRanks>(communicator_, node);
   }
 
   MpiSession(const MpiSession&) = delete;
@@ -84,6 +90,7 @@ public:
     // The other ranks may never get here if an exception ends the use of MPI on this one. Waiting
     // for them would hang. mpirun ends them when this process exits without having ended MPI.
     if (std::uncaught_exceptions() > 0) return;
+    node_.reset();
     MPI_Comm_free(&communicator_);
     if (started_here_) MPI_Finalize();
   }
@@ -91,11 +98,13 @@ public:
   [[nodiscard]] MPI_Comm communicator() const noexcept { return communicator_; }
   [[nodiscard]] int rank() const noexcept { return rank_; }
   [[nodiscard]] int size() const noexcept { return size_; }
+  [[nodiscard]] const MpiNodeRanks& node() const noexcept { return *node_; }
 
 private:
   MPI_Comm communicator_ = MPI_COMM_NULL;
   int rank_ = 0;
   int size_ = 1;
+  std::unique_ptr<const MpiNodeRanks> node_; // exists as long as this object
   bool started_here_ = false;
 };
 
@@ -241,6 +250,15 @@ public:
                 &pending.requests_.emplace_back(MPI_REQUEST_NULL));
     }
     return pending;
+  }
+
+  /// The ranks that can use the same memory as this one.
+  ///
+  /// This is for the memory of vectors, and not needed in programs.
+  ///
+  /// @return The ranks, including this one.
+  [[nodiscard]] std::shared_ptr<const detail::NodeRanks> node_ranks() const {
+    return {session_, &session_->node()}; // keeps the session alive
   }
 
   /// Ends all ranks with `MPI_Abort`. Returns if MPI has not started, or has ended.
