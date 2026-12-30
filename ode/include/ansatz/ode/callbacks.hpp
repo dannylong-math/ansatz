@@ -130,6 +130,54 @@ concept JacobianVectorProduct =
       { jvp(t, u, u_dot, v, v_dot, out) } -> std::same_as<EvaluationResult>;
     };
 
+/// Says how much an error in each unknown matters, in place of the tolerances in the settings.
+///
+/// `error_weights(u, weights)` sets each entry of `weights` to 1 / (acceptable error of that entry
+/// of the state `u`), which is positive and finite. An entry that is left at 0 is not checked at
+/// all, which nothing reports. Use it if the unknowns have different units:
+///
+/// ```cpp
+/// // Pairs of a density, in kg/m^3, and an energy, in J/m^3
+/// const auto weights = [](const Vector& u, Vector& weights) -> ode::EvaluationResult {
+///   for (std::size_t i = 0; i < u.owned_values().size(); ++i) {
+///     const double absolute = i % 2 == 0 ? 1e-6 : 0.1;
+///     weights.owned_values()[i] += 1 / (1e-3 * std::abs(u.owned_values()[i]) + absolute);
+///   }
+///   return core::ok();
+/// };
+/// ```
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+template <class F, class V>
+concept ErrorWeights =
+    core::DistributedVector<V> && requires(F& error_weights, const V& u, V& weights) {
+      { error_weights(u, weights) } -> std::same_as<EvaluationResult>;
+    };
+
+/// Says what makes the entries of an `ImplicitResidual` comparable, if that is not the error
+/// weights times the size of the step.
+///
+/// `residual_scale(dt, u, weights, scale)` gets the size of the step, the state at its start and
+/// the error weights. It sets each entry of `scale` to about 1 / (acceptable size of that entry of
+/// the residual), which is positive and finite. An entry that is left at 0 is not checked at all,
+/// which nothing reports.
+///
+/// - For a residual \f$M \dot u - R(t, u)\f$ with a diagonal mass matrix, that is `dt * weights`
+///   divided by its diagonal. An integral over a cell has such a matrix, with the volume in it.
+/// - For an equation without a time derivative, such as \f$0 = z - g(t)\f$, it is `weights`
+///   divided by the derivative of the equation with respect to its unknown, without `dt`.
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the size of the step.
+template <class F, class V, class Time = double>
+concept ResidualScale =
+    core::DistributedVector<V> &&
+    requires(F& residual_scale, Time dt, const V& u, const V& weights, V& scale) {
+      { residual_scale(dt, u, weights, scale) } -> std::same_as<EvaluationResult>;
+    };
+
 /// Says that a function adds to its output, which is therefore set to 0 before each call.
 ///
 /// This holds for the entries that a rank owns. Ghost entries are left as they are.

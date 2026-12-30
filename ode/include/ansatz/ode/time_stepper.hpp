@@ -207,6 +207,9 @@ public:
 
   /// Sets the function that computes the residual of the equation for an implicit method.
   ///
+  /// If it is not of the form \f$\dot u - R(t, u)\f$, call `add_residual_scale` too. Otherwise a
+  /// step can end too early, with a wrong state and no error.
+  ///
   /// @tparam Output Whether the function adds to its output, which is then set to 0 before each
   ///   call, or sets every entry of it.
   /// @param residual The function, of which the stepper keeps a copy.
@@ -259,13 +262,58 @@ public:
     return *this;
   }
 
+  /// Sets the function that says how much an error in each unknown matters, for the nonlinear
+  /// solver of an implicit method. It replaces the tolerances in the settings.
+  ///
+  /// It is called at the start of each step.
+  ///
+  /// @tparam Output Whether the function adds to its output, which is then set to 0 before each
+  ///   call, or sets every entry of it.
+  /// @param error_weights The function, of which the stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already, or if the function is an empty
+  ///   `std::function` or a null pointer.
+  template <OutputMode Output = Accumulate, ErrorWeights<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_error_weights(F error_weights) {
+    if (error_weights_) core::fatal("the time stepper has error weights already");
+    reject_empty(error_weights, "function for the error weights");
+    error_weights_ = with_output<Output>(std::move(error_weights));
+    return *this;
+  }
+
+  /// Sets the function that says what makes the entries of the implicit residual comparable, for
+  /// example if it contains a mass matrix or an equation without a time derivative.
+  ///
+  /// It is called at the start of each step, and costs one more message there. Without it, each
+  /// entry is multiplied by its error weight times the size of the step. That is right for
+  /// \f$\dot u - R(t, u)\f$ only: if the entries of another residual are much smaller, for example
+  /// as they are integrals over small cells, the solver takes the state at the start of the step
+  /// for a solution, and `solve` returns a wrong state without an error.
+  ///
+  /// @tparam Output Whether the function adds to its output, which is then set to 0 before each
+  ///   call, or sets every entry of it.
+  /// @param residual_scale The function, of which the stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already, or if the function is an empty
+  ///   `std::function` or a null pointer.
+  template <OutputMode Output = Accumulate, ResidualScale<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_residual_scale(F residual_scale) {
+    if (residual_scale_) core::fatal("the time stepper has a scale of the residual already");
+    reject_empty(residual_scale, "scale of the residual");
+    residual_scale_ = with_output<Output>(std::move(residual_scale));
+    return *this;
+  }
+
   /// Sets what solves the equation of each implicit step.
   ///
   /// The unknowns are multiplied by the error weights before the solver takes a norm,
   /// 1 / (relative tolerance * size + absolute tolerance) for the state at the start of the step,
   /// and the residual by the error weights times the size of the step. This suits a residual of the
-  /// form \f$\dot u - R(t, u)\f$. So the tolerances of the solver are fractions of those in
-  /// `TimeStepperSettings`. The guess is the state at the start of the step.
+  /// form \f$\dot u - R(t, u)\f$. `add_error_weights` and `add_residual_scale` replace them. So the
+  /// tolerances of the solver are fractions of the acceptable errors. The guess is the state at the
+  /// start of the step.
   ///
   /// @param solver The solver. This object refers to it, so it has to stay at its place in memory.
   ///   Connect it to the registry as well.
@@ -471,10 +519,9 @@ private:
     if constexpr (std::same_as<Output, Overwrite>) {
       return function;
     } else {
-      return [function = std::move(function)](double t,
-                                              auto&... vectors) mutable -> EvaluationResult {
-        std::get<sizeof...(vectors) - 1>(std::tie(vectors...)).zero();
-        return function(t, vectors...);
+      return [function = std::move(function)](auto&&... arguments) mutable -> EvaluationResult {
+        std::get<sizeof...(arguments) - 1>(std::tie(arguments...)).zero();
+        return function(arguments...);
       };
     }
   }
@@ -685,6 +732,17 @@ private:
     std::unreachable();
   }
 
+  /// Finds how much an error in each unknown matters.
+  ///
+  /// @param u The state.
+  /// @param weights Receives 1 / (acceptable error).
+  /// @return Whether it succeeded on this rank.
+  EvaluationResult weigh(const V& u, V& weights) {
+    if (error_weights_) return error_weights_(u, weights);
+    weights.set_error_weights(u, settings_.relative_tolerance, settings_.absolute_tolerance);
+    return core::ok();
+  }
+
   /// Takes one step with `Method::backward_euler`.
   ///
   /// @param u The state, which stays as it is after a failure.
@@ -694,9 +752,13 @@ private:
     V& next = work_[0];
     V& weights = work_[1];
     V& residual_scale = work_[2];
-    if (auto result = start_step(u, core::ok(), planned); !result) return result;
-    weights.set_error_weights(u, settings_.relative_tolerance, settings_.absolute_tolerance);
-    residual_scale = static_cast<value_type>(planned.dt) * weights;
+    if (auto result = start_step(u, weigh(u, weights), planned); !result) return result;
+    if (residual_scale_) {
+      auto scaled = agree(residual_scale_(planned.dt, u, weights, residual_scale));
+      if (!scaled) return scaled;
+    } else {
+      residual_scale = static_cast<value_type>(planned.dt) * weights;
+    }
 
     // After a failure, the solver leaves any state behind, so it does not work on that of the user.
     next = u;
@@ -754,6 +816,10 @@ private:
   /// Computes the time derivative. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, V&)> explicit_residual_;
   detail::ImplicitFunctions<V> implicit_; ///< The residual of implicit methods. Empty until added.
+  /// Computes the error weights. Empty if they follow from the settings.
+  std::function<EvaluationResult(const V&, V&)> error_weights_;
+  /// Computes the scale of the residual. Empty if it is that for \f$\dot u - R(t, u)\f$.
+  std::function<EvaluationResult(double, const V&, const V&, V&)> residual_scale_;
   /// Calls the nonlinear solver with the scales of the unknowns and the residual, and counts its
   /// iterations. Empty if none was added.
   std::function<core::Result<void, StepError>(detail::StepEquation<V>&, V&, const V&, const V&,
