@@ -821,6 +821,19 @@ private:
     return result;
   }
 
+  /// Sets all values of a vector that this rank owns, before the first step that writes it.
+  ///
+  /// It waits for the loops on the backend first. One of the program, or of an earlier step, may
+  /// still use the old values.
+  ///
+  /// @param vector The vector.
+  /// @param value The new value.
+  // TODO: a GPU has to do this in its own memory.
+  static void replace_values(vector_type& vector, value_type value) {
+    vector.layout().context().backend().wait();
+    std::ranges::fill(vector.owned_values(), value);
+  }
+
   /// Runs a pass over the cells.
   ///
   /// @tparam IsFirst Whether it is the first of its list to write its result.
@@ -834,8 +847,7 @@ private:
                        StepScratch& scratch, const Fields& fields) {
     const auto& result = detail::find_field<Result>(fields);
     if constexpr (IsFirst) {
-      // TODO: a GPU has to do this in its own memory.
-      std::ranges::fill(result.vector->owned_values(), core::neutral_value<value_type>(combine));
+      replace_values(*result.vector, core::neutral_value<value_type>(combine));
     }
     const std::tuple reads{core::gather_from(*detail::find_field<Names>(fields).vector,
                                              detail::find_field<Names>(fields).map)...};
@@ -860,7 +872,7 @@ private:
   result_type run_step(const FieldOperation<Function, Reads<Names...>, Result>& operation,
                        StepScratch& /*scratch*/, const Fields& fields) {
     if constexpr (IsFirst && std::same_as<Result, field::Output>) {
-      std::ranges::fill(detail::find_field<Result>(fields).vector->owned_values(), value_type(0));
+      replace_values(*detail::find_field<Result>(fields).vector, value_type(0));
     }
     return operation.function(std::as_const(*detail::find_field<Names>(fields).vector)...,
                               *detail::find_field<Result>(fields).vector);

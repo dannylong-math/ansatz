@@ -205,11 +205,15 @@ if(ANSATZ_ALPAKA)
   ansatz_test(derivatives_in_loops_alpaka_tests.cpp DERIVATIVES LIBRARIES ansatz::core_alpaka)
   ansatz_test(linalg/alpaka_algebra_tests.cpp LIBRARIES ansatz::core_alpaka ansatz::linalg)
   ansatz_test(linalg/alpaka_ghosts_tests.cpp LIBRARIES ansatz::core_alpaka ansatz::linalg)
+  ansatz_test(phys/pending_loops_tests.cpp
+              LIBRARIES ansatz::core_alpaka ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
+                        ansatz::phys)
 else()
   message(STATUS "Leaving out the tests of alpaka, as ANSATZ_ALPAKA is off")
   set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests
                alpaka_tests.cpp derivatives_in_loops_alpaka_tests.cpp
-               linalg/alpaka_algebra_tests.cpp linalg/alpaka_ghosts_tests.cpp)
+               linalg/alpaka_algebra_tests.cpp linalg/alpaka_ghosts_tests.cpp
+               phys/pending_loops_tests.cpp)
 endif()
 ansatz_test(agree_on_failure_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(available_memory_tests.cpp LIBRARIES ansatz::core)
