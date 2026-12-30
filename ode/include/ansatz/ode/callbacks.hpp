@@ -79,4 +79,26 @@ concept StatePostprocessor =
       { postprocessor(t, u) } -> std::same_as<EvaluationResult>;
     };
 
+/// Reads the state of a run, for output and diagnostics.
+///
+/// `postprocessor(t, u)` gets the time and the state. A function that could change the state does
+/// not satisfy it. Refreshing the ghost values of `u` is allowed.
+///
+/// ```cpp
+/// const auto print_norm = [](double t, const Vector& u) -> ode::EvaluationResult {
+///   const double norm = u.norm(); // on all ranks
+///   if (u.layout().context().communication().rank() == 0) std::println("{} {}", t, norm);
+///   return core::ok();
+/// };
+/// ```
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept Postprocessor =
+    core::DistributedVector<V> && requires(F& postprocessor, Time t, const V& u) {
+      { postprocessor(t, u) } -> std::same_as<EvaluationResult>;
+    };
+
 } // namespace ansatz::ode

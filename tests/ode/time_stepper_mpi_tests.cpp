@@ -4,6 +4,7 @@
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/mpi.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/ode/callbacks.hpp>
 #include <ansatz/ode/time_stepper.hpp>
@@ -13,8 +14,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -34,8 +37,10 @@ double derivative(double t, double before, double here, double after) {
   return before - here + (0.1 * std::sin(t) * here * after);
 }
 
-// All values at the end time, computed on this rank alone.
-std::vector<double> reference() {
+constexpr auto add_nothing = [](auto& /*stepper*/) {};
+
+// All values at the end time, computed on this rank alone. `add_functions(stepper)` adds more.
+std::vector<double> reference(auto add_functions) {
   using Vector = linalg::Vector<double>;
   const core::Context context;
   core::MemoryRegistry registry(context);
@@ -51,6 +56,7 @@ std::vector<double> reference() {
     }
     return core::ok();
   });
+  add_functions(stepper);
   registry.connect(stepper);
   registry.allocate();
   for (int i = 0; i < entries * components; ++i) {
@@ -127,6 +133,56 @@ void check_failure(int bad_rank, int bad_call) {
   expect(std::ranges::equal(divided.u.owned_values(), after_first_step));
 }
 
+// Makes every value depend on whether it was changed before its neighbors read it.
+constexpr auto add_changes = [](auto& stepper) {
+  const auto halve = [](double, auto& u) -> ode::EvaluationResult {
+    for (double& value : u.owned_values()) { value = value > 1 ? value / 2 : value; }
+    return core::ok();
+  };
+  stepper.add_stage_postprocessor(halve).add_step_postprocessor(halve);
+};
+
+enum class Kind : std::uint8_t { stage, step, scheduled };
+
+// A function fails on one rank in the second step, after it exchanged messages.
+void check_failing_postprocessor(Kind kind, int bad_rank) {
+  DividedRing divided(false);
+  const bool fails_here = divided.ring().rank() == bad_rank;
+  int calls = 0;
+  ode::TimeStepper stepper(settings, divided.ring().layout());
+  stepper.add_explicit_residual([&](double t, const DividedRing::Vector& u,
+                                    DividedRing::Vector& u_dot) -> ode::EvaluationResult {
+    divided.evaluate(t, u, u_dot);
+    return core::ok();
+  });
+  const auto fails = [&, bad_call = kind == Kind::stage ? 5 : 2](
+                         double, const DividedRing::Vector& u) -> ode::EvaluationResult {
+    u.refresh_ghosts();
+    if (++calls == bad_call and fails_here) {
+      return core::recoverable(core::EvaluationError::invalid_state, "not a number");
+    }
+    return core::ok();
+  };
+  // Another one that needs all ranks, also after the failure.
+  const auto sums = [](double, const DividedRing::Vector& u) -> ode::EvaluationResult {
+    std::ignore = u.norm();
+    return core::ok();
+  };
+  switch (kind) {
+  case Kind::stage: stepper.add_stage_postprocessor(fails).add_stage_postprocessor(sums); break;
+  case Kind::step: stepper.add_step_postprocessor(fails).add_step_postprocessor(sums); break;
+  case Kind::scheduled:
+    stepper.add_postprocessor(fails, core::EverySteps(1)).add_postprocessor(sums);
+    break;
+  }
+  divided.ring().connect(stepper);
+  const auto result = stepper.solve(divided.u);
+  expect(not result) << "bad_rank=" << bad_rank << fatal;
+  const std::string elsewhere = "evaluation_failed on rank " + std::to_string(bad_rank);
+  expect(that % result.error().message == (fails_here ? "not a number" : elsewhere));
+  expect(that % stepper.statistics().step == 1U);
+}
+
 const suite<"time stepper on several ranks"> time_stepper_mpi_suite = [] {
   tag("fn:ansatz::ode::TimeStepper::solve") / "gives the same bits on any number of ranks"_test =
       [](bool some_ranks_empty) {
@@ -139,12 +195,41 @@ const suite<"time stepper on several ranks"> time_stepper_mpi_suite = [] {
         });
         divided.ring().connect(stepper);
         expect(static_cast<bool>(stepper.solve(divided.u)));
-        const std::vector<double> want = reference();
+        const std::vector<double> want = reference(add_nothing);
         expect(that % stepper.statistics().step == 8U);
         for (std::size_t i = 0; i < divided.u.owned_values().size(); ++i) {
           expect(that % divided.u.owned_values()[i] == want[divided.global(i)]) << "i=" << i;
         }
       } | std::vector{false, true};
+
+  tag("fn:ansatz::ode::TimeStepper::add_stage_postprocessor") /
+      tag("fn:ansatz::ode::TimeStepper::add_step_postprocessor") /
+      "neighbors see the changes of a postprocessor"_test = [](bool some_ranks_empty) {
+    DividedRing divided(some_ranks_empty);
+    ode::TimeStepper stepper(settings, divided.ring().layout());
+    stepper.add_explicit_residual([&](double t, const DividedRing::Vector& u,
+                                      DividedRing::Vector& u_dot) -> ode::EvaluationResult {
+      divided.evaluate(t, u, u_dot);
+      return core::ok();
+    });
+    add_changes(stepper);
+    divided.ring().connect(stepper);
+    expect(static_cast<bool>(stepper.solve(divided.u)));
+    const std::vector<double> want = reference(add_changes);
+    expect(want != reference(add_nothing));
+    for (std::size_t i = 0; i < divided.u.owned_values().size(); ++i) {
+      expect(that % divided.u.owned_values()[i] == want[divided.global(i)]) << "i=" << i;
+    }
+  } | std::vector{false, true};
+
+  tag("fn:ansatz::ode::TimeStepper::solve") / "all ranks see a failing postprocessor"_test = [] {
+    const int ranks = core::comm::Mpi().size();
+    for (int bad_rank = 0; bad_rank < ranks; ++bad_rank) {
+      for (const Kind kind : {Kind::stage, Kind::step, Kind::scheduled}) {
+        check_failing_postprocessor(kind, bad_rank);
+      }
+    }
+  };
 
   tag("fn:ansatz::ode::TimeStepper::solve") / "all ranks see a failure on one of them"_test = [] {
     const int ranks = core::comm::Mpi().size();

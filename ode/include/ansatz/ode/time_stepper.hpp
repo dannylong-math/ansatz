@@ -16,6 +16,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/core/schedule.hpp>
 #include <ansatz/core/vector.hpp>
 #include <ansatz/ode/callbacks.hpp>
 
@@ -189,6 +190,35 @@ public:
     return *this;
   }
 
+  /// Adds a function that reads the state whenever a schedule is due, for output and diagnostics.
+  ///
+  /// The schedule is asked at the start, where the number of steps is 0, and after each step. The
+  /// function then gets the state after all changes, and `statistics()` counts the step.
+  ///
+  /// If several functions are due, they run in the order in which they were added, all of them also
+  /// after a failure of one. A failure ends the run after the step.
+  ///
+  /// ```cpp
+  /// stepper.add_postprocessor(write_file, core::EverySteps(100));
+  /// ```
+  ///
+  /// @param postprocessor The function, of which the stepper keeps a copy.
+  /// @param schedule When to call it. Leave it out for the start and every step. The stepper keeps
+  ///   a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if the function is an empty `std::function` or a null pointer.
+  template <Postprocessor<V> F, core::Schedule<StepStatistics> S = core::Always>
+    requires std::copy_constructible<F> && std::copy_constructible<S>
+  TimeStepper& add_postprocessor(F postprocessor, S schedule = {}) {
+    reject_empty(postprocessor, "postprocessor");
+    scheduled_postprocessors_.push_back(
+        {.run = std::move(postprocessor),
+         .is_due = [schedule = std::move(schedule)](const StepStatistics& statistics) mutable {
+           return schedule.is_due(statistics);
+         }});
+    return *this;
+  }
+
   /// Creates the vectors that the method needs. Programs call `registry.connect(stepper)` instead,
   /// which calls this.
   ///
@@ -219,6 +249,7 @@ public:
     const double start = settings_.start_time;
     const double end = settings_.end_time;
     statistics_ = {.time = start};
+    if (auto result = run_scheduled(u); !result) return result;
     while (statistics_.time < end) {
       // The times are rounded, so the last step may have to be a little longer than the others.
       constexpr double rounding = 1e-6;
@@ -230,7 +261,8 @@ public:
       // Not a sum of all steps, which would add up their rounding errors.
       statistics_.time =
           is_last ? end : start + static_cast<double>(statistics_.step) * settings_.time_step;
-      }
+      if (auto result = run_scheduled(u); !result) return result;
+    }
     return core::ok();
   }
 
@@ -242,6 +274,12 @@ public:
 private:
   /// Functions that may change the state.
   using StatePostprocessors = std::vector<std::function<EvaluationResult(double, V&)>>;
+
+  /// A function that reads the state, and when it does.
+  struct ScheduledPostprocessor {
+    std::function<EvaluationResult(double, const V&)> run; ///< The function.
+    std::function<bool(const StepStatistics&)> is_due;     ///< Asks its schedule.
+  };
 
   /// Checks a function that the application adds.
   ///
@@ -308,6 +346,25 @@ private:
     return agree(std::move(result));
   }
 
+  /// Asks each schedule once, and runs the functions that are due.
+  ///
+  /// The ranks get the same answers, so they agree only if a function ran.
+  ///
+  /// @param u The state at the time of the statistics.
+  /// @return Whether all succeeded on all ranks.
+  core::Result<void, StepError> run_scheduled(const V& u) {
+    bool any_due = false;
+    EvaluationResult result = core::ok();
+    for (auto& postprocessor : scheduled_postprocessors_) {
+      if (!postprocessor.is_due(statistics_)) continue;
+      any_due = true;
+      result = std::move(result).and_also([&] { return postprocessor.run(statistics_.time, u); });
+    }
+    if (any_due) return agree(std::move(result));
+    result.ignore();
+    return core::ok();
+  }
+
   /// Takes one step with `Method::ssprk3`.
   ///
   /// @param u The state, which stays as it is after a failure.
@@ -345,6 +402,7 @@ private:
   std::function<EvaluationResult(double, const V&, V&)> explicit_residual_;
   StatePostprocessors stage_postprocessors_; ///< Run after every stage.
   StatePostprocessors step_postprocessors_;  ///< Run after every step, before it counts.
+  std::vector<ScheduledPostprocessor> scheduled_postprocessors_; ///< Read the state when due.
   std::vector<V> work_; ///< Vectors for the stages. Empty until it is connected.
 };
 
