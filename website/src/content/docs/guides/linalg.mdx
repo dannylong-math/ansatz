@@ -328,6 +328,9 @@ depends on the computer, so try all. Vectors are then in shared memory:
 - Get `values()` anew after each pass before you change them. With `in_place`, the call waits until
   the other ranks have read the vector. So do all functions that change it, and in this case ranks
   wait nowhere else. Builds with assertions find changes that did not wait.
+- By default, each exchange of ghost values waits for all ranks that share memory. With
+  `.synchronization = core::Synchronization::counters`, a rank waits only for those that it exchanges
+  values with. This can help if some ranks have more work than others.
 - There is less of it: on Linux, half of the memory by default, and often only 64 MiB in a
   container. `allocate()` checks this. In Docker, `--shm-size` sets it.
 - Creating and destroying a vector are steps that all ranks take together, in the same order.

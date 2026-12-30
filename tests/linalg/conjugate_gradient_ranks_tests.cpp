@@ -6,6 +6,7 @@
 #include <ansatz/linalg/inner_solve.hpp>
 #include <ansatz/linalg/vector.hpp>
 
+#include "../ways_to_share.hpp"
 #include "krylov_problems.hpp"
 #include "krylov_ranks.hpp"
 #include "ring.hpp"
@@ -90,8 +91,8 @@ const suite<"conjugate gradient on several ranks"> conjugate_gradient_ranks_suit
 
   tag("fn:ansatz::linalg::ConjugateGradient::solve") / "gives the same bits for each way to share memory"_test = [] {
     std::vector<std::vector<double>> solutions;
-    for (const auto sharing : {core::Sharing::messages, core::Sharing::shared_copy, core::Sharing::in_place}) {
-      const Ring ring(false, sharing);
+    for (const core::LayoutOptions& options : every_way) {
+      const Ring ring(false, options);
       auto b = ring.create_vector<double>();
       auto x = ring.create_vector<double>();
       double number = 1 + 100 * ring.rank();
@@ -104,8 +105,7 @@ const suite<"conjugate gradient on several ranks"> conjugate_gradient_ranks_suit
       expect(that % solver.last_statistics().residual_norm < solver.last_statistics().initial_residual_norm);
       solutions.emplace_back(x.owned_values().begin(), x.owned_values().end());
     }
-    expect(solutions[1] == solutions[0]);
-    expect(solutions[2] == solutions[0]);
+    for (const auto& solution : solutions) { expect(solution == solutions[0]); }
   };
 
   tag("fn:ansatz::linalg::ConjugateGradientSettings::single_message") / "decides how many messages a step sends"_test =

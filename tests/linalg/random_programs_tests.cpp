@@ -9,6 +9,7 @@
 #include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/vector.hpp>
 
+#include "../ways_to_share.hpp"
 #include "ring.hpp"
 #include "ring_pass.hpp"
 
@@ -30,7 +31,6 @@ namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
 namespace linalg = ansatz::linalg;
-using core::Sharing;
 using Random = std::minstd_rand;
 using Values = std::vector<double>;  // of all entries on all ranks
 
@@ -52,8 +52,8 @@ class Program {
  public:
   static constexpr int vectors = 4;
 
-  Program(bool some_ranks_empty, Sharing sharing, int nodes, Random& own)
-      : ring_(some_ranks_empty, sharing, nodes), own_(own) {
+  Program(bool some_ranks_empty, const core::LayoutOptions& options, int nodes, Random& own)
+      : ring_(some_ranks_empty, options, nodes), own_(own) {
     for (int k = 0; k < vectors; ++k) { create(); }
   }
 
@@ -254,9 +254,11 @@ const suite<"random programs"> stress_suite = [] {
         Random all(seed);
         Random own((100 * seed) + rank + 1);
         // Several groups of ranks that share memory, whose steps come in any order.
-        Program a(false, Sharing::in_place, draw(all, 1, 2), own);
-        Program b(true, Sharing::in_place, draw(all, 1, 3), own);
-        Program c(draw(all, 0, 1) == 0, Sharing::shared_copy, 1, own);
+        // Some wait for each other with a barrier, and others with counters.
+        const bool odd = seed % 2 == 1;
+        Program a(false, odd ? in_place_with_counters : in_place_with_barrier, draw(all, 1, 2), own);
+        Program b(true, odd ? in_place_with_barrier : in_place_with_counters, draw(all, 1, 3), own);
+        Program c(draw(all, 0, 1) == 0, seed > 2 ? copies_with_barrier : copies_with_counters, 1, own);
         const std::array programs{&a, &b, &a, &b, &c};
         for (int step = 0; step < 400; ++step) {
           programs[static_cast<std::size_t>(draw(all, 0, 4))]->do_step(all);

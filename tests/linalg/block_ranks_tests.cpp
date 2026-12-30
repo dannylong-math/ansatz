@@ -19,6 +19,7 @@
 #include <ansatz/nonlin/nonlinear_solver.hpp>
 
 #include "../recording_communication.hpp"
+#include "../ways_to_share.hpp"
 #include "ring.hpp"
 #include "ring_operators.hpp"
 #include "ring_pass.hpp"
@@ -49,12 +50,14 @@ using BlockVector = linalg::BlockVector<Ring::Vector<double>>;
 // How the ranks are divided, and how they exchange ghost values.
 struct Case {
   bool some_ranks_empty;
-  Sharing sharing;
+  core::LayoutOptions options;
   int nodes;
 };
-constexpr std::array cases{Case{false, Sharing::messages, 1}, Case{true, Sharing::messages, 1},
-                           Case{false, Sharing::shared_copy, 1}, Case{true, Sharing::shared_copy, 2},
-                           Case{false, Sharing::in_place, 1},    Case{true, Sharing::in_place, 2}};
+constexpr std::array cases{Case{false, sends_messages, 1},         Case{true, sends_messages, 1},
+                           Case{false, copies_with_barrier, 1},    Case{true, copies_with_barrier, 2},
+                           Case{false, copies_with_counters, 1},   Case{true, copies_with_counters, 2},
+                           Case{false, in_place_with_barrier, 1},  Case{true, in_place_with_barrier, 2},
+                           Case{false, in_place_with_counters, 1}, Case{true, in_place_with_counters, 2}};
 
 // What entry i of a block holds, in both components.
 double number(std::size_t block, std::size_t entry) {
@@ -69,7 +72,7 @@ std::vector<double> all_entries(std::size_t block) {
 
 // Two blocks over the entries of a ring.
 struct Slab {
-  explicit Slab(const Case& setup) : ring(setup.some_ranks_empty, setup.sharing, setup.nodes) {
+  explicit Slab(const Case& setup) : ring(setup.some_ranks_empty, setup.options, setup.nodes) {
     for (std::size_t k = 0; k < 2; ++k) { set(x[k], all_entries(k)); }
   }
 
