@@ -119,7 +119,7 @@ public:
                          const Transform& transform) const {
     core::detail::refuse_derivatives();
     T result = std::move(identity);
-    launch([range, combine, transform, &result] ANSATZ_FUNCTION {
+    launch([transform, &result, range, combine] ANSATZ_FUNCTION {
       result = Serial().reduce(range, std::move(result), combine, transform);
     });
     wait();

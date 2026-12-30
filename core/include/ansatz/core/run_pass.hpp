@@ -115,6 +115,7 @@ template <class T, CellMap Map>
 struct GatherLoop {
   std::span<const T> values;
   // Where the last of these values are instead, see InPlaceField. Empty if they are at their places.
+  // TODO: a GPU needs them in its own memory.
   std::span<const LocalIndex> ghost_places;
   Map map;
 

@@ -19,6 +19,7 @@
 #include "../pass_checks.hpp"
 #include "../pretended_nodes.hpp"
 #include "../recording_communication.hpp"
+#include "../tested_backend.hpp"
 #include "../ways_to_share.hpp"
 
 #include <mpi.h>
@@ -66,14 +67,14 @@ struct FirstValue {
 enum class Cells { all, interior, others };
 
 // A periodic box of square cells. The node at the lower corner of a cell has the number of the cell.
-template <core::Communication C>
+template <core::Communication C, core::Backend B = TestedBackend>
 class Grid {
  public:
   template <class T>
-  using Vector = linalg::Vector<T, Serial, C>;
+  using Vector = linalg::Vector<T, B, C>;
 
   explicit Grid(const Box& cells, const core::LayoutOptions& options = {}, C communication = C())
-      : context_(Serial(), std::move(communication)),
+      : context_(B(), std::move(communication)),
         mesh_(context_.communication(), {.cells = cells}),
         nodes_(registry_.create_layout(shape(2), options), neighbors()),
         cells_(registry_.create_layout(shape(1), options), neighbors()) {
@@ -99,7 +100,7 @@ class Grid {
     interior_cells_ = owned - static_cast<core::LocalIndex>(rest.size());
   }
 
-  [[nodiscard]] const core::Context<Serial, C>& context() const { return context_; }
+  [[nodiscard]] const core::Context<B, C>& context() const { return context_; }
   template <int Lanes = 4>
   [[nodiscard]] core::CellBatches<Lanes> batches() const {
     return core::CellBatches<Lanes>(mesh_.owned_cells());
@@ -168,7 +169,7 @@ class Grid {
   }
 
   template <class T, class Values>
-  [[nodiscard]] Vector<T> create(const linalg::Layout<Serial, C>& layout,
+  [[nodiscard]] Vector<T> create(const linalg::Layout<B, C>& layout,
                                  const Values& values) const {
     auto v = layout.template create_vector<T>(core::Lifetime::persistent);
     std::ranges::fill(v.values(), T(1000));
@@ -180,11 +181,11 @@ class Grid {
     return v;
   }
 
-  core::Context<Serial, C> context_;
+  core::Context<B, C> context_;
   ansatz::mesh::CartesianMesh<2> mesh_;
-  core::MemoryRegistry<Serial, C> registry_{context_};
-  linalg::Layout<Serial, C> nodes_;
-  linalg::Layout<Serial, C> cells_;
+  core::MemoryRegistry<B, C> registry_{context_};
+  linalg::Layout<B, C> nodes_;
+  linalg::Layout<B, C> cells_;
   std::vector<core::LocalIndex> corners_;
   std::vector<core::LocalIndex> before_;
   std::vector<core::LocalIndex> interior_first_;
@@ -211,11 +212,11 @@ struct Diffusion {
 };
 
 // Two steps of an explicit method, so that the second one reads values that the first one changed.
-template <core::Communication C>
+template <core::Communication C, core::Backend B = TestedBackend>
 std::vector<double> diffuse(const Box& cells, const core::LayoutOptions& options = {},
                             C communication = C(), core::PassOptions pass = {},
                             Cells which = Cells::all) {
-  const Grid<C> grid(cells, options, std::move(communication));
+  const Grid<C, B> grid(cells, options, std::move(communication));
   auto u = grid.on_nodes(wave);
   const auto w = grid.on_nodes(conductivity);  // of the same type as u, but another field
   const auto k = grid.on_cells(conductivity);
@@ -235,10 +236,10 @@ std::vector<double> diffuse(const Box& cells, const core::LayoutOptions& options
 }
 
 // The largest value that a cell gives to each node, where one is not a number.
-template <core::Communication C>
+template <core::Communication C, core::Backend B = TestedBackend>
 std::vector<double> find_largest(const Box& cells, const core::LayoutOptions& options = {},
                                  C communication = C()) {
-  const Grid<C> grid(cells, options, std::move(communication));
+  const Grid<C, B> grid(cells, options, std::move(communication));
   const auto u = grid.on_nodes([](core::GlobalIndex i) {
     return i == 24 ? std::numeric_limits<double>::quiet_NaN() : wave(i) - 2;
   });
@@ -290,15 +291,18 @@ const suite<"passes on several ranks"> pass_ranks_suite = [] {
       expect(std::ranges::equal(got, want, {}, bits, bits)) << "nodes=" << nodes;
     };
     for (const Box& cells : {large, tiny}) {
-      const std::vector<double> diffused = diffuse<Mpi>(cells);
-      const std::vector<double> largest = find_largest<Mpi>(cells);
+      // The same bits also if other loops run than those of the serial backend.
+      const std::vector<double> diffused = diffuse<Mpi, Serial>(cells);
+      const std::vector<double> largest = find_largest<Mpi, Serial>(cells);
+      expect_same(diffuse<Mpi>(cells), diffused, 0);
+      expect_same(find_largest<Mpi>(cells), largest, 0);
       expect_same(diffuse<Mpi>(cells, shared), diffused, 0);
       for (const int nodes : {1, 2, 4}) {
         expect_same(diffuse(cells, shared, PretendedNodes(nodes)), diffused, nodes);
         expect_same(find_largest(cells, shared, PretendedNodes(nodes)), largest, nodes);
       }
       // Without MPI, nobody can share, and nothing else changes.
-      expect_same(diffuse<Single>(cells, shared), diffuse<Single>(cells), 0);
+      expect_same(diffuse<Single>(cells, shared), diffuse<Single, Serial>(cells), 0);
     }
   } | ways_with_shared_memory;
 
