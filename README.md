@@ -53,6 +53,7 @@ it is installed.
 | `asan`, `analyze` | `-O0` or `-O1` with one kind of check | no | yes | yes |
 | `coverage` | `-O0`, but `-O2` for derivative tests | yes | yes | yes |
 | `tsan` | `-O1` with ThreadSanitizer | one | no | yes |
+| `benchmarks` | optimized, only the programs in `benchmarks/` | no | no | yes |
 
 Enzyme relies on the optimizer and can crash the compiler without it. Tests that use it are
 therefore not even built in the other presets, except for one with threads in `tsan`, which is
@@ -72,6 +73,25 @@ Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_IND
 | `ANSATZ_LOCAL_INDEX_BITS` | 32 | Size of an index within a rank or node, 32 or 64. Not larger than the global one |
 | `ANSATZ_ALPAKA` | `OFF` | Provide `ansatz::core_alpaka`, which downloads alpaka |
 | `ANSATZ_MPI` | `OFF` | Provide `ansatz::core_mpi`, for runs on several processes |
+| `ANSATZ_BENCHMARKS` | `OFF` | Build the benchmarks. Needs `ANSATZ_ALPAKA`, and downloads the libraries they compare with |
+
+## Benchmarks
+
+`benchmarks/` compares `core::Simd` with plain numbers and with the SIMD types of
+[xsimd](https://github.com/xtensor-stack/xsimd), [Highway](https://github.com/google/highway),
+[Eigen](https://libeigen.gitlab.io) and [alpaka](https://github.com/alpaka-group/alpaka). Only
+these programs use the first three:
+
+```bash
+cmake --preset benchmarks
+cmake --build --preset benchmarks
+ctest --preset benchmarks                                # equal results, without timing
+taskset -c 2 build/benchmarks/benchmarks/simd_O3_native  # on one core of Linux
+```
+
+There is one program for each of `-O2` and `-O3`, with and without `-march=native`. It prints the
+time for each value and the largest error. Other programs on the machine disturb the times, so run
+it several times and compare the best ones.
 
 ## Documentation
 

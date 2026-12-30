@@ -33,6 +33,12 @@
       }
     },
     {
+      "name": "benchmarks",
+      "inherits": "base",
+      "displayName": "Benchmarks, which download other SIMD libraries",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "ANSATZ_BENCHMARKS": "ON", "ANSATZ_ALPAKA": "ON" }
+    },
+    {
       "name": "cpp-checks",
       "hidden": true,
       "generator": "Ninja",
@@ -54,6 +60,7 @@
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "checked", "configurePreset": "checked" },
+    { "name": "benchmarks", "configurePreset": "benchmarks", "targets": ["benchmarks"] },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "coverage", "configurePreset": "coverage" },
@@ -64,6 +71,12 @@
     { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
     { "name": "checked", "configurePreset": "checked", "output": { "outputOnFailure": true } },
+    {
+      "name": "benchmarks",
+      "configurePreset": "benchmarks",
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "benchmark" } }
+    },
     {
       "name": "asan",
       "configurePreset": "asan",
