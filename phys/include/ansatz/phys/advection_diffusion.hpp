@@ -24,20 +24,6 @@
 
 namespace ansatz::phys {
 
-namespace detail {
-
-// Whether neighboring cells can share nodes. A basis that does not tell its nodes is trusted.
-template <class Basis>
-inline constexpr bool has_nodes_at_both_ends = [] {
-  if constexpr (requires { Basis().nodes(); }) {
-    return Basis().nodes()[0] == 0 && Basis().nodes()[Basis::node_count - 1] == 1;
-  } else {
-    return true;
-  }
-}();
-
-} // namespace detail
-
 /// The parameters of `AdvectionDiffusion`, in units that the application chooses. All have to be
 /// set.
 ///
