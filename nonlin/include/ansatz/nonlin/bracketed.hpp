@@ -55,9 +55,7 @@ ANSATZ_FUNCTION core::ValueAndDerivative<T> value_and_slope_at(const F& f, const
 
 // Whether the bounds can be used.
 template <class T> ANSATZ_FUNCTION bool are_bounds(const T& lower, const T& upper) {
-  const T width = upper - lower;
-  // The difference is not 0 for infinity and NaN.
-  return core::all_of(lower <= upper && width - width == 0);
+  return core::all_of(lower <= upper && core::is_finite(upper - lower));
 }
 
 // The guess, or the middle if it is not between the bounds.
@@ -82,7 +80,7 @@ ANSATZ_FUNCTION PointSolveError iterate_between(const F& f, T negative, T positi
   T allowed = width;
   for (int i = 0; i < settings.max_iterations && core::any_of(active); ++i) {
     const auto [value, slope] = detail::value_and_slope_at(f, at);
-    if (core::any_of(active && value != value)) return PointSolveError::undefined_value;
+    if (core::any_of(active && core::is_nan(value))) return PointSolveError::undefined_value;
     if (core::any_of(active && ((value > 0 && at == negative) || (value < 0 && at == positive)))) {
       return PointSolveError::no_sign_change;
     }
@@ -99,7 +97,7 @@ ANSATZ_FUNCTION PointSolveError iterate_between(const F& f, T negative, T positi
     const T newton = at - value / slope;
     const T size = core::abs(value / slope);
     const T tolerance = detail::largest_last_step(settings, core::abs(at));
-    const Mask finite = slope - slope == 0;
+    const Mask finite = core::is_finite(slope);
     // A first small step proves nothing: f may only be steep there. The steps have to get smaller.
     const Mask close = finite && size <= tolerance && newton_before && size <= last_step;
     // Bisect also where a step is more than half as long as the one before the last, or where the
@@ -189,7 +187,7 @@ solve_bracketed(const F& f, const std::type_identity_t<T>& lower,
   // could wait until an iteration needs to know the sign at a bound.
   const T at_lower = detail::value_at(f, lower);
   const T at_upper = detail::value_at(f, upper);
-  if (core::any_of(at_lower != at_lower || at_upper != at_upper)) {
+  if (core::any_of(core::is_nan(at_lower) || core::is_nan(at_upper))) {
     return PointSolveError::undefined_value;
   }
   if (core::any_of((at_lower < 0 && at_upper < 0) || (at_lower > 0 && at_upper > 0))) {

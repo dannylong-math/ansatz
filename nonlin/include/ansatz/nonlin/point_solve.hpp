@@ -45,9 +45,10 @@ inline constexpr core::Simd<T, N> rounding_error<core::Simd<T, N>>{rounding_erro
 /// When a solve at one point stops.
 ///
 /// It succeeds when a step is at most `relative_tolerance` times the size of the solution plus
-/// `absolute_tolerance`, and not larger than the step before. The error is then usually much
-/// smaller, as Newton's method roughly squares it in each step. Where the function is flat
-/// at the solution, it can be several times the step.
+/// `absolute_tolerance`, and not larger than the step before. With several unknowns, the step of
+/// each of them has to be no larger than one of its last two, or tiny. The error is then usually
+/// much smaller, as Newton's method roughly squares it in each step. Where the function is flat at
+/// the solution, it can be several times the step.
 ///
 /// @tparam T Type of the unknowns: `float`, `double` or a `Simd` of them.
 template <core::Number T> struct PointSolveSettings {

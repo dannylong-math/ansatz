@@ -6,6 +6,7 @@
 
 #include <boost/ut.hpp>
 #include <ansatz/core/derivatives.hpp>
+#include <ansatz/core/math.hpp>
 #include <ansatz/core/with_derivative.hpp>
 #include <ansatz/linalg/small_lu.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
@@ -29,6 +30,7 @@ using ansatz::nonlin::PointSolveError;
 using ansatz::nonlin::solve_newton;
 using ansatz::nonlin::ValueAndJacobian;
 using small_support::all_types;
+using small_support::in_one_lane;
 using small_support::lane;
 using small_support::lanes;
 using small_support::set_lane;
@@ -127,6 +129,87 @@ const suite<"newton at a point and derivatives"> point_newton_derivatives_suite 
       expect(approx(lane(x[2], l), size, size * tolerance<T>)) << "lane=" << l;
     }
   } | all_types{};
+
+  // The compiler takes slopes from Enzyme to be finite. The solve then took a step of 0 for the last.
+  tag("fn:ansatz::nonlin::solve_newton") / "fails where the jacobian is not finite"_test =
+      []<class T>() {
+        for (int where = 0; where < lanes<T>; ++where) {
+          const auto expect_singular = [&]<std::size_t n>(const auto& f, SmallVector<T, n> x) {
+            const auto with_jacobian = [&](const SmallVector<T, n>& at) {
+              return ValueAndJacobian<T, n>{.value = f(at), .jacobian = core::jacobian(f, at)};
+            };
+            const auto guess = x;
+            expect(solve_newton(f, x) == PointSolveError::singular_jacobian) << "n=" << n;
+            expect(solve_newton(with_jacobian, x) == PointSolveError::singular_jacobian);
+            for (std::size_t i = 0; i < n; ++i) { expect(core::all_of(x[i] == guess[i])); }
+          };
+          // sqrt(x) = 1 has an infinite slope at 0, and that of x log(x) = -1/4 is NaN there.
+          const T x = in_one_lane<T>(0, where, 0.75);
+          const auto root = [](const T& at) { return core::pow(at, T(0.5F)) - 1; };
+          const auto product = [](const T& at) {
+            return core::select(at > 0, at * core::log(at), T(0)) + T(0.25F);
+          };
+          const auto alone = [](const auto& f) {
+            return [=](const SmallVector<T, 1>& at) { return SmallVector<T, 1>{f(at[0])}; };
+          };
+          const auto with_sum = [](const auto& f) {
+            return [=](const SmallVector<T, 2>& at) {
+              return SmallVector<T, 2>{at[0] + at[1] - 2, f(at[0])};
+            };
+          };
+          expect_singular(alone(root), SmallVector<T, 1>{x});
+          expect_singular(alone(product), SmallVector<T, 1>{x});
+          expect_singular(with_sum(root), SmallVector<T, 2>{x, 1});
+          expect_singular(with_sum(product), SmallVector<T, 2>{x, 1});
+        }
+      } | all_types{};
+
+  // The steps of the other unknowns hide that those of the first one are tiny, but grow.
+  tag("fn:ansatz::nonlin::solve_newton") / "goes on while the steps of a tiny unknown grow"_test =
+      []<class T>() {
+        constexpr bool single = std::same_as<decltype(lane(T(), 0)), float>;
+        const auto root = [](const T& at) { return core::pow(at, T(0.5F)) - T(0.5F); };
+        const auto log = [](const T& at) { return core::log(at); };
+        const auto check = [](const auto& f, double tiny, double good, double want) {
+          for (int where = 0; where < lanes<T>; ++where) {
+            const auto of_two = [&](const SmallVector<T, 2>& x) {
+              return SmallVector<T, 2>{f(x[0]), x[1] * x[1] - 1};
+            };
+            const auto of_three = [&](const SmallVector<T, 3>& x) {
+              return SmallVector<T, 3>{x[1] * x[1] - 1, f(x[0]), x[2] - x[1]};
+            };
+            const T start = in_one_lane<T>(tiny, where, good);
+            SmallVector<T, 2> two{start, T(1.25F)};
+            SmallVector<T, 3> three{start, T(1.25F), 1};
+            expect(solve_newton(of_two, two) == PointSolveError::none);
+            expect(solve_newton(of_three, three) == PointSolveError::none);
+            for (int l = 0; l < lanes<T>; ++l) {
+              expect(approx(lane(two[0], l), want, tolerance<T>)) << "lane=" << l;
+              expect(approx(lane(three[0], l), want, tolerance<T>)) << "lane=" << l;
+            }
+          }
+        };
+        check(root, single ? 1e-30 : 1e-300, 0.36, 0.25);
+        check(log, 1e-20, 0.75, 1);
+      } | all_types{};
+
+  tag("fn:ansatz::nonlin::solve_newton") /
+      "notices that equations made of derivatives are undefined"_test = []<class T>() {
+        // The slope of 2 sqrt(x) - x is 0 at 1 and NaN below 0.
+        const auto f = [](const SmallVector<T, 1>& x) {
+          const auto g = [](const T& at) { return 2 * core::sqrt(at) - at; };
+          return SmallVector<T, 1>{core::jvp(g, x[0], T(1)).derivative};
+        };
+        for (int where = 0; where < lanes<T>; ++where) {
+          SmallVector<T, 1> x{in_one_lane<T>(1.25, where, 0.75)};
+          expect(solve_newton(f, x) == PointSolveError::none);
+          for (int l = 0; l < lanes<T>; ++l) {
+            expect(approx(lane(x[0], l), 1.0, tolerance<T>)) << "lane=" << l;
+          }
+          x[0] = in_one_lane<T>(-1, where, 0.75);
+          expect(solve_newton(f, x) == PointSolveError::undefined_value);
+        }
+      } | all_types{};
 
   tag("fn:ansatz::nonlin::solve_newton") / tag("fn:ansatz::core::WithDerivative") /
       "a kernel uses the derivative stated for a solve"_test = []<class T>() {

@@ -22,8 +22,10 @@ using namespace boost::ut;
 namespace core = ansatz::core;
 using ansatz::nonlin::PointSolveError;
 using ansatz::nonlin::solve_bracketed;
+using ansatz::nonlin::solve_increasing;
 using core::ValueAndDerivative;
 using small_support::all_types;
+using small_support::in_one_lane;
 using small_support::lane;
 using small_support::lanes;
 using small_support::set_lane;
@@ -72,6 +74,30 @@ std::array<T, 2> sample() {
   return x;
 }
 
+// Increases, with the root 2.25 and an infinite slope at 2.
+struct Cusp {
+  template <class T>
+  T operator()(const T& x) const {
+    const T right = core::pow(core::max(x - 2, 0), T(0.5F));
+    const T left = core::pow(core::max(2 - x, 0), T(0.5F));
+    return core::select(x < 2, -left, right) - T(0.5F);
+  }
+};
+
+// The same function, which takes its slope itself.
+struct CuspWithSlope {
+  template <class T>
+  ValueAndDerivative<T> operator()(const T& x) const { return core::jvp(Cusp{}, x, T(1)); }
+};
+
+// The slope of 2 sqrt(x) - x, which is 0 at the largest value of that, and NaN below 0.
+struct SlopeOfRoot {
+  template <class T>
+  T operator()(const T& x) const {
+    return core::jvp([](const T& at) { return 2 * core::sqrt(at) - at; }, x, T(1)).derivative;
+  }
+};
+
 // Compares the derivatives of 3 x^2 with their formula.
 template <class T, class Solve>
 void check_kernel(const Solve& solve, double allowed) {
@@ -101,6 +127,66 @@ const suite<"bracketed solve and derivatives"> bracketed_derivatives_suite = [] 
       expect(approx(lane(root, l), -1 + l / 4.0, tolerance<T>)) << "lane=" << l;
     }
   } | all_types{};
+
+  // The compiler takes slopes from Enzyme to be finite. The solves then took a step of 0 for the last.
+  tag("fn:ansatz::nonlin::solve_bracketed") / tag("fn:ansatz::nonlin::solve_increasing") /
+      "goes on from a point with an infinite slope"_test = []<class T>() {
+        const auto expect_root = [](PointSolveError error, const T& root) {
+          expect(error == PointSolveError::none);
+          for (int l = 0; l < lanes<T>; ++l) {
+            expect(approx(lane(root, l), 2.25, 10 * tolerance<T>)) << "lane=" << l;
+          }
+        };
+        for (int where = 0; where < lanes<T>; ++where) {
+          const auto check = [&](const auto& f, double bad) {
+            const T guess = in_one_lane<T>(bad, where, 2.5);
+            T root = guess;
+            expect_root(solve_bracketed(f, 0, 9, root), root);
+            root = guess;
+            expect_root(solve_increasing(f, 0, 9, root), root);
+          };
+          for (const double bad : {2.0, 3.0}) {  // from 3, the first step leads to 2
+            check(Cusp{}, bad);
+            check(CuspWithSlope{}, bad);
+          }
+        }
+      } | all_types{};
+
+  tag("fn:ansatz::nonlin::solve_bracketed") / tag("fn:ansatz::nonlin::solve_increasing") /
+      "notices that a function made of derivatives is undefined"_test = []<class T>() {
+        for (int where = 0; where < lanes<T>; ++where) {
+          T x = 2;
+          expect(solve_bracketed(SlopeOfRoot{}, 0.25F, 4, x) == PointSolveError::none);
+          for (int l = 0; l < lanes<T>; ++l) {
+            expect(approx(lane(x, l), 1.0, 10 * tolerance<T>)) << "lane=" << l;
+          }
+          const T lower = in_one_lane<T>(-1, where, 0.25);
+          x = 2;
+          expect(solve_bracketed(SlopeOfRoot{}, lower, 4, x) == PointSolveError::undefined_value);
+          expect(core::all_of(x == 2));
+
+          // The derivative itself, without any arithmetic by which the compiler could notice it.
+          const auto rising = [](const T& at) {
+            return core::jvp([](const T& y) { return y - 2 * core::sqrt(y); }, at, T(1)).derivative;
+          };
+          const T guess = in_one_lane<T>(-1, where, 2);
+          x = guess;
+          expect(solve_increasing(rising, -2, 4, x) == PointSolveError::undefined_value);
+          expect(core::all_of(x == guess));
+
+          const auto log = [](const T& y) { return core::log(y); };
+          const T upper = core::jvp(log, in_one_lane<T>(0, where, 0.25), T(1)).derivative;
+          const auto line = [](const T& at) { return at - 1; };
+          x = 2;
+          expect(solve_bracketed(line, 0, upper, x) == PointSolveError::invalid_bounds);
+          expect(solve_increasing(line, 0, upper, x) == PointSolveError::invalid_bounds);
+
+          const T factor = in_one_lane<T>(std::nan(""), where, 1);
+          const auto increasing = [&](const T& at) { return factor * -SlopeOfRoot{}(at); };
+          expect(solve_increasing(increasing, 0.25F, 4, x) == PointSolveError::undefined_value);
+          expect(core::all_of(x == 2));
+        }
+      } | all_types{};
 
   tag("fn:ansatz::nonlin::solve_bracketed") / tag("fn:ansatz::core::WithDerivative") /
       "a kernel uses the derivative stated for a solve"_test = []<class T>() {
