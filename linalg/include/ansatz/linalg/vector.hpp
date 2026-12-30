@@ -34,6 +34,8 @@ template <core::RealNumber T, core::Backend B = core::backend::Serial,
           core::Communication C = core::comm::Single>
 class Vector;
 
+template <core::RealNumber T, core::Backend B, core::Communication C> class Basis;
+
 /// The size of one kind of vector, and the only way to create one.
 ///
 /// ```cpp
@@ -87,6 +89,27 @@ public:
   template <core::RealNumber T>
   [[nodiscard]] Vector<T, B, C> create_vector(core::Lifetime lifetime) const {
     return Vector<T, B, C>(*this, this->template create_array<T>(lifetime));
+  }
+
+  /// Creates several scratch vectors in one block, for Krylov methods, and registers them as one
+  /// array. It needs the header `ansatz/linalg/basis.hpp`.
+  ///
+  /// They get their memory like those of `create_vector`. All ranks create the same vectors and
+  /// bases in the same order.
+  ///
+  /// @tparam T Type of the numbers, which may be less precise than those of other vectors.
+  /// @param count How many vectors there are.
+  /// @return The basis. All values are 0 once it has memory.
+  /// @throws core::FatalError if it is allocated at once and there is not enough memory.
+  /// @pre `count` is at least 1.
+  template <core::RealNumber T> [[nodiscard]] Basis<T, B, C> create_basis(int count) const {
+    std::vector arrays = this->template create_block<T>(count);
+    std::vector<Vector<T, B, C>> vectors;
+    vectors.reserve(arrays.size());
+    for (core::Array<T, B, C>& array : arrays) {
+      vectors.push_back(Vector<T, B, C>(*this, std::move(array)));
+    }
+    return Basis<T, B, C>(*this, std::move(vectors));
   }
 
 private:
