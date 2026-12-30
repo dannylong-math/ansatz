@@ -213,6 +213,20 @@ const suite<"implicit steps"> implicit_steps_suite = [] {
     expect(approx(small_state, state, 1e-12));
   };
 
+  // Rounding is about 1e-4 of the tolerances in the settings, so the solver cannot reach its default.
+  tag("fn:ansatz::ode::TimeStepper::solve") / "takes implicit steps in float"_test = [] {
+    ImplicitSetup<float> s({.residual_tolerance = 1e-3});
+    ode::TimeStepper<linalg::Vector<float>> stepper(
+        {.end_time = 0.5, .time_step = 0.25, .method = backward_euler}, s.layout);
+    stepper
+        .add_implicit_residual(implicit_entrywise<float>([](double, double u, double u_dot) { return u_dot + 4 * u * u; }))
+        .add_jvp(jvp_entrywise<float>([](double, double u, double v, double v_dot) { return v_dot + 8 * u * v; }));
+    s.connect_and_start(stepper, 6, 2);
+    expect(static_cast<bool>(stepper.solve(s.u))) << fatal;
+    // u + u^2 is 6 and then 2 for the first number.
+    expect(approx(s.u.owned_values()[0], 1.0F, 1e-5F));
+  };
+
   tag("fn:ansatz::ode::TimeStepper::solve") / "divides by the size of the step in full precision"_test = [] {
     ImplicitSetup<double> s({.residual_tolerance = 1e-9});
     ode::TimeStepper stepper({.end_time = 0.3, .time_step = 0.3, .method = backward_euler}, s.layout);
