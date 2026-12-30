@@ -161,6 +161,11 @@ public:
                                       reads(field::state, field::time_derivative), field::output));
   }
 
+  /// The steps that divide by the diagonal mass matrix.
+  ///
+  /// @return One operation.
+  [[nodiscard]] static auto mass_inverse_steps() { return std::tuple(apply_inverse_lumped_mass()); }
+
   /// The steps that multiply with the Jacobian of the implicit residual. A program that uses them
   /// links to the CMake target `ansatz::derivatives`.
   ///

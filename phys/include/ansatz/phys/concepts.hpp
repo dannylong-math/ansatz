@@ -112,6 +112,11 @@ struct JvpList {
     return physics.jvp_steps(t);
   }
 };
+struct MassInverseList {
+  static auto get(auto& physics) -> decltype(physics.mass_inverse_steps()) {
+    return physics.mass_inverse_steps();
+  }
+};
 
 template <class P, class List>
 concept HasStepsInTime = requires(const P& physics, double t) {
@@ -152,6 +157,9 @@ concept HasStepsOrNone =
 /// - `jvp_setup_steps()` is optional. It returns steps that prepare for many products at the same
 ///   state. They write auxiliary fields, which only they and `jvp_steps()` can use, as each node of
 ///   a time slab has its own.
+/// - `mass_inverse_steps()` is optional. It returns steps that multiply the field `field::state`
+///   with a diagonal matrix that is close to the inverse of \f$\frac{\partial F}{\partial \dot
+///   u}\f$, and has positive entries. It tells implicit time stepping how large a residual may be.
 /// - `setup_steps()` is optional. It returns steps that run once before the first residual, and
 ///   again after a change of the size. They compute auxiliary fields that do not depend on the
 ///   state, such as a mass matrix, and can use no other fields.
@@ -171,6 +179,7 @@ concept CellPhysics = core::RealNumber<typename P::value_type> && requires(const
                       detail::HasStepsOrNone<P, detail::ExplicitList> &&
                       detail::HasStepsOrNone<P, detail::ImplicitList> &&
                       detail::HasStepsOrNone<P, detail::JvpSetupList> &&
-                      detail::HasStepsOrNone<P, detail::JvpList>;
+                      detail::HasStepsOrNone<P, detail::JvpList> &&
+                      detail::HasStepsOrNone<P, detail::MassInverseList>;
 
 } // namespace ansatz::phys

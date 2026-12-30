@@ -30,6 +30,7 @@ namespace ansatz::phys {
 /// | `implicit_residual_steps` | \f$u\f$ | \f$\dot u\f$ | | | \f$F(t, u, \dot u)\f$ |
 /// | `jvp_setup_steps` | \f$u\f$ | \f$\dot u\f$ | | | |
 /// | `jvp_steps` | \f$u\f$ | \f$\dot u\f$ | \f$v\f$ | \f$\dot v\f$ | \f$\frac{\partial F}{\partial u} v + \frac{\partial F}{\partial \dot u} \dot v\f$ |
+/// | `mass_inverse_steps` | \f$r\f$ | | | | \f$M^{-1} r\f$, for a diagonal \f$M\f$ |
 namespace field {
 
 /// Type of `state`.

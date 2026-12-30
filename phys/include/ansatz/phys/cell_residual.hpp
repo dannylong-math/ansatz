@@ -140,6 +140,12 @@ inline constexpr bool is_written_by<Name, std::tuple<Steps...>> =
 ///     .add_jvp<ode::Overwrite>(residual.jvp());
 /// ```
 ///
+/// A residual that contains a mass matrix is small on small cells, so the solver has to know how
+/// small. The time stepper finds that in `residual_scale()`. If the physics has no
+/// `mass_inverse_steps`, or if a lambda calls this object, the stepper needs
+/// `ansatz::ode::TimeStepper::add_residual_scale`. Without a scale, a step can end with a wrong
+/// state and no error.
+///
 /// The solver of the steps works on all nodes of a time slab. A program that creates it includes
 /// `<ansatz/linalg/block_basis.hpp>` too, see `ansatz::ode::TimeStepper::slab_layout`.
 ///
@@ -228,9 +234,11 @@ public:
     auto implicit_scratch = Scratch<detail::ImplicitList>::create(registry);
     auto jvp_setup_scratch = Scratch<detail::JvpSetupList>::create(registry);
     auto jvp_scratch = Scratch<detail::JvpList>::create(registry);
+    auto mass_inverse_scratch = Scratch<detail::MassInverseList>::create(registry);
     storage_ = std::make_unique<Storage>(std::move(auxiliary), std::move(setup_scratch),
                                          std::move(explicit_scratch), std::move(implicit_scratch),
-                                         std::move(jvp_setup_scratch), std::move(jvp_scratch));
+                                         std::move(jvp_setup_scratch), std::move(jvp_scratch),
+                                         std::move(mass_inverse_scratch));
     forget_setups(); // the arrays are new
   }
 
@@ -443,6 +451,45 @@ public:
     return Jvp(*this);
   }
 
+  /// Multiplies with a diagonal matrix that is close to the inverse of the mass matrix.
+  ///
+  /// All ranks call it together.
+  ///
+  /// @param r The vector.
+  /// @param[out] z The product.
+  /// @return A success, or the first failure on this rank.
+  /// @throws core::FatalError if a vector has another layout than the state, or if a function space
+  ///   and its layout do not have the same size.
+  /// @pre `r` and `z` are different vectors.
+  result_type divide_by_mass(const vector_type& r, vector_type& z)
+    requires detail::HasSteps<Physics, detail::MassInverseList>
+  {
+    if (result_type ready = prepare({&r}, &z); !ready) return ready;
+    return run(detail::steps_of<detail::MassInverseList>(physics_, 0.0),
+               storage_->mass_inverse_scratch,
+               std::tuple_cat(std::tuple(name_field<field::State>(r), name_field<field::Output>(z)),
+                              name_auxiliary_fields()));
+  }
+
+  /// The function that says how large the implicit residual may be: an entry of the state may have
+  /// an error of 1 / (its weight), which changes the residual by the mass matrix times that,
+  /// divided by the size of the step.
+  ///
+  /// `ansatz::ode::TimeStepper::add_implicit_residual` calls it, so a program does not have to.
+  ///
+  /// @return A small object that refers to this one. It is an `ansatz::ode::ResidualScale` whose
+  ///   output is replaced.
+  [[nodiscard]] auto residual_scale() noexcept
+    requires detail::HasSteps<Physics, detail::MassInverseList>
+  {
+    return [this](double dt, const vector_type& /*u*/, const vector_type& weights,
+                  vector_type& scale) -> result_type {
+      result_type result = divide_by_mass(weights, scale);
+      scale *= static_cast<value_type>(dt);
+      return result;
+    };
+  }
+
 private:
   /// The scratch memory of the kernels of a list.
   ///
@@ -477,6 +524,8 @@ private:
     Scratch<detail::ImplicitList>::type implicit_scratch; ///< For those of the implicit residual.
     Scratch<detail::JvpSetupList>::type jvp_setup_scratch; ///< For those of the setup of products.
     Scratch<detail::JvpList>::type jvp_scratch;           ///< For those of the products.
+    /// For those of the inverse of the mass matrix.
+    Scratch<detail::MassInverseList>::type mass_inverse_scratch;
   };
 
   /// Lets the next call run the setup of the method again, and products ask for a new one.
