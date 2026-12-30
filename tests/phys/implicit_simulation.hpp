@@ -47,14 +47,20 @@ inline ode::TimeStepperSettings implicit_steps(int nodes, double end_time, doubl
           .absolute_tolerance = 1e-6};
 }
 
-template <int Dimension, int Order, class C = core::comm::Single>
+template <int Order>
+using LineBasis = sbp::PolynomialOperator<sbp::Lobatto, std::size_t{Order} + 1>;
+
+// `Method` is the physics, or a class derived from it.
+template <int Dimension, int Order, class C = core::comm::Single,
+          class Method = phys::AdvectionDiffusion<LineBasis<Order>, Dimension>>
 class Simulation {
 public:
-  using Basis = sbp::PolynomialOperator<sbp::Lobatto, std::size_t{Order} + 1>;
+  using Basis = LineBasis<Order>;
   using Physics = phys::AdvectionDiffusion<Basis, Dimension>;
   using Space = mesh::FunctionSpace<Dimension, mesh::ContinuousNodes<Order>>;
   using Vector = linalg::Vector<double, core::backend::Serial, C>;
-  using Residual = phys::CellResidual<Physics, Space, core::backend::Serial, C>;
+  using Diffusion = phys::CellResidual<Physics, Space, core::backend::Serial, C>;
+  using Residual = phys::CellResidual<Method, Space, core::backend::Serial, C>;
 
   Simulation(const mesh::CartesianBox<Dimension>& box,
              const phys::AdvectionDiffusionParameters<Dimension>& parameters,
@@ -63,7 +69,9 @@ public:
       : context(core::backend::Serial(), std::move(communication)),
         cells(context.communication(), box),
         layout(registry.create_layout(space.shape(), options), space.ghost_neighbors()),
-        physics(parameters, cells.cell_size()), stepper(settings, layout) {
+        physics(parameters, cells.cell_size()),
+        residual(physics, space, layout, settings.slab_nodes),
+        stepper(settings, layout) {
     newton.add_linear_solver(gmres);
     stepper.template add_explicit_residual<ode::Overwrite>(std::ref(residual))
         .template add_implicit_residual<ode::Overwrite>(std::ref(residual))
@@ -100,10 +108,10 @@ public:
   Space space{cells};
   core::MemoryRegistry<core::backend::Serial, C> registry{context};
   linalg::Layout<core::backend::Serial, C> layout;
-  Physics physics;
-  Residual residual{physics, space, layout};
-  Residual diffusion{physics.without_advection(), space, layout};
-  phys::ConjugateGradientPreconditioner<Residual> preconditioner{{}, diffusion, layout};
+  Method physics;
+  Residual residual;
+  Diffusion diffusion{physics.without_advection(), space, layout};
+  phys::ConjugateGradientPreconditioner<Diffusion> preconditioner{{}, diffusion, layout};
   ode::TimeStepper<Vector> stepper;
   linalg::Gmres<linalg::BlockVector<Vector>> gmres{{.start_from_zero = true},
                                                    stepper.slab_layout()};
