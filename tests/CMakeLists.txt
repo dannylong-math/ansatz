@@ -225,6 +225,13 @@ ansatz_test(mesh/cartesian_tests.cpp LIBRARIES ansatz::mesh)
 ansatz_test(mesh/function_space_tests.cpp LIBRARIES ansatz::mesh)
 ansatz_test(mesh/topology_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
 ansatz_test(mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
+# As for linalg/small_derivatives.
+ansatz_test(nonlin/bracketed_derivatives_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::nonlin misaligned_malloc)
+ansatz_test(nonlin/bracketed_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::nonlin)
+set_source_files_properties(nonlin/bracketed_derivatives_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+set_source_files_properties(nonlin/bracketed_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(nonlin/bracketed_tests.cpp LIBRARIES ansatz::nonlin)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
