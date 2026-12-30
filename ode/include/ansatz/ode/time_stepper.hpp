@@ -354,8 +354,12 @@ public:
   ///
   /// If it is also a `SlabImplicitResidual`, a slab gets all its nodes in one call.
   ///
-  /// If it is not of the form \f$\dot u - R(t, u)\f$, call `add_residual_scale` too. Otherwise a
-  /// step can end too early, with a wrong state and no error.
+  /// If it has a member function `residual_scale()` that returns a `ResidualScale`, that is the
+  /// scale of the residual, also through `std::ref`, unless `add_residual_scale` sets another. A
+  /// lambda that calls such an object hides the member.
+  ///
+  /// Without either, the residual has to be of the form \f$\dot u - R(t, u)\f$. Otherwise a step can
+  /// end too early, with a wrong state and no error.
   ///
   /// @tparam Output Whether the function adds to its output, which is then set to 0 before each
   ///   call, or sets every entry of it.
@@ -371,6 +375,17 @@ public:
     add_slab_form<Output>(implicit_.slab_residual, residual, []<std::size_t Extent> {
       return SlabImplicitResidual<F, V, double, Extent>;
     });
+    if constexpr (requires(std::unwrap_reference_t<F>& object) { object.residual_scale(); }) {
+      static_assert(requires(std::unwrap_reference_t<F>& object) {
+        { object.residual_scale() } -> ResidualScale<V>;
+      }, "residual_scale() of an implicit residual has to return a ResidualScale");
+      // Asked again for each step, as the scale can refer to the object that it is from.
+      own_residual_scale_ = with_output<Accumulate>(
+          [residual](double dt, const V& u, const V& weights, V& scale) mutable {
+            std::unwrap_reference_t<F>& object = residual;
+            return object.residual_scale()(dt, u, weights, scale);
+          });
+    }
     implicit_.residual = with_output<Output>(std::move(residual));
     return *this;
   }
@@ -450,7 +465,9 @@ public:
   /// Sets the function that says what makes the entries of the implicit residual comparable, for
   /// example if it contains a mass matrix or an equation without a time derivative.
   ///
-  /// It is called at the start of each step, and costs one more message there. Without it, each
+  /// It replaces the scale of a residual that has one itself, see `add_implicit_residual`.
+  ///
+  /// It is called at the start of each step, and costs one more message there. Without any, each
   /// entry is multiplied by its error weight times the size of the step. That is right for
   /// \f$\dot u - R(t, u)\f$ only: if the entries of another residual are much smaller, for example
   /// as they are integrals over small cells, the solver takes the state at the start of the step
@@ -476,9 +493,9 @@ public:
   /// The unknowns are multiplied by the error weights before the solver takes a norm,
   /// 1 / (relative tolerance * size + absolute tolerance) for the state at the start of the step,
   /// and the residual by the error weights times the size of the step. This suits a residual of the
-  /// form \f$\dot u - R(t, u)\f$. `add_error_weights` and `add_residual_scale` replace them. So the
-  /// tolerances of the solver are fractions of the acceptable errors. The guess is the state at the
-  /// start of the step, at each node of a slab.
+  /// form \f$\dot u - R(t, u)\f$. `add_error_weights` and `add_residual_scale` replace them, and so
+  /// does a residual that has a scale. So the tolerances of the solver are fractions of the
+  /// acceptable errors. The guess is the state at the start of the step, at each node of a slab.
   ///
   /// A solver for vectors of type `V` works only for a single node, as in `Method::backward_euler`.
   /// One that was created with `slab_layout` works for each implicit method.
@@ -1356,8 +1373,10 @@ private:
   core::Result<void, StepError> try_implicit(V& u, const PlannedStep& planned) {
     slab_type& weights = implicit_storage_->weights; // from evaluate_start
     slab_type& residual_scale = implicit_storage_->residual_scale;
-    if (residual_scale_) {
-      auto scaled = agree(residual_scale_(planned.dt, u, weights[0], residual_scale[0]));
+    // TODO: notice a scale that does not fit, once in each solve: a product of the Jacobian with the
+    // acceptable errors, times the scale, should have an entry of about 1 or more.
+    if (const auto& scale_of = residual_scale_ ? residual_scale_ : own_residual_scale_) {
+      auto scaled = agree(scale_of(planned.dt, u, weights[0], residual_scale[0]));
       if (!scaled) return scaled;
       repeat_for_nodes(residual_scale);
     } else {
@@ -1455,8 +1474,11 @@ private:
   PreconditionerUpdates updates_;         ///< Those of the preconditioner. Unused without one.
   /// Computes the error weights. Empty if they follow from the settings.
   std::function<EvaluationResult(const V&, V&)> error_weights_;
-  /// Computes the scale of the residual. Empty if it is that for \f$\dot u - R(t, u)\f$.
+  /// Computes the scale of the residual. Empty if none was added.
   std::function<EvaluationResult(double, const V&, const V&, V&)> residual_scale_;
+  /// The same, from the implicit residual itself. If both are empty, the scale is that for
+  /// \f$\dot u - R(t, u)\f$.
+  std::function<EvaluationResult(double, const V&, const V&, V&)> own_residual_scale_;
   /// Calls the nonlinear solver with the scales of the unknowns and the residual, and counts its
   /// iterations. Empty if none was added.
   std::function<core::Result<void, StepError>(detail::NodeEquations<V>&, ImplicitStorage&,
