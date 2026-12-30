@@ -97,6 +97,12 @@ concept ImplicitResidual =
 /// `setup(t, u, u_dot)` can compute and keep what all products for this state need. The function
 /// for the products is called with the same `t`, `u` and `u_dot` until the next setup.
 ///
+/// For a slab with several nodes, there is a setup before each product, unless both take all nodes in
+/// one call, see `SlabJacobianVectorProductSetup`.
+///
+/// A product can follow also if the setup failed, as other ranks may wait for its messages. Its
+/// result is then not used, but it must not read data that the setup did not write.
+///
 /// @tparam F Type of the function.
 /// @tparam V Type of the vectors.
 /// @tparam Time Type of the time.

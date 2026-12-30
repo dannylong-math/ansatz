@@ -397,8 +397,11 @@ public:
   /// left out.
   ///
   /// The form for one node can keep data for one state only. A slab with several nodes has as many
-  /// states, so it is then called again before each product, which is expensive. To call it once for
-  /// all products, give both functions the form for all nodes, see `SlabJacobianVectorProduct`.
+  /// states, so it is then called again before each product, which hardly ever saves time. For slabs,
+  /// leave the setup out and compute everything in the products. Or give both functions the form for
+  /// all nodes, see `SlabJacobianVectorProduct`, which needs one setup for all products at a state.
+  ///
+  /// A product can follow also if the setup failed, and must not read data that were not written.
   ///
   /// @param setup The function, of which the stepper keeps a copy. To share data with the function
   ///   for the products, let both refer to the same object.
