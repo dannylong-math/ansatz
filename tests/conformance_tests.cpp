@@ -14,6 +14,7 @@
 #include <ansatz/eos/nasa_9.hpp>
 #include <ansatz/eos/peng_robinson.hpp>
 #include <ansatz/eos/van_der_waals.hpp>
+#include <ansatz/linalg/block_vector.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/linalg/vector.hpp>
@@ -28,6 +29,8 @@ static_assert(core::Vector<linalg::Vector<double>>);
 static_assert(core::Vector<linalg::Vector<float>>);
 static_assert(core::DistributedVector<linalg::Vector<double>>);
 static_assert(core::DistributedVector<linalg::Vector<float>>);
+static_assert(core::Vector<linalg::BlockVector<linalg::Vector<double>>>);
+static_assert(core::Vector<linalg::BlockVector<linalg::Vector<float>>>);
 
 static_assert(core::SmallVector<linalg::SmallVector<double, 3>>);
 static_assert(core::SmallVector<linalg::SmallVector<float, 1>>);
