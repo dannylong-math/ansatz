@@ -121,7 +121,7 @@ inline State source(const Point& x, double t) {
   return result;
 }
 
-// Integrates the source with each test function.
+// Integrates the source with each test function, times a factor.
 template <class Evaluator, class PointRule, int LinePoints>
 struct SourceKernel {
   using Scratch = Evaluator::template Fields<tensor::eval::value>;
@@ -129,6 +129,7 @@ struct SourceKernel {
   Evaluator evaluator;
   const ansatz::mesh::CartesianMesh<2>* cells;
   double time;
+  double factor = 1;
 
   core::EvaluationError operator()(const auto& batch, const auto& /*in*/, Scratch& fields,
                                    auto& out) const {
@@ -144,7 +145,7 @@ struct SourceKernel {
       }
       ansatz::linalg::SmallVector<Real, 4> all;
       for (std::size_t c = 0; c < 4; ++c) {
-        all[c] = Real([&](int lane) { return sources[static_cast<std::size_t>(lane)][c]; });
+        all[c] = Real([&](int lane) { return factor * sources[static_cast<std::size_t>(lane)][c]; });
       }
       fields.set_source(q, all);
     });
@@ -165,6 +166,15 @@ struct WithSource : Flow {
     return std::tuple(flux,
                       phys::cell_pass<core::Combine::add>(now, phys::reads(), phys::field::output),
                       divide);
+  }
+  // The residual is what the state changes by, minus what changes it.
+  [[nodiscard]] auto implicit_residual_steps(double t) const {
+    Kernel now = kernel;
+    now.time = t;
+    now.factor = -1;
+    return std::tuple_cat(
+        Flow::implicit_residual_steps(),
+        std::tuple(phys::cell_pass<core::Combine::add>(now, phys::reads(), phys::field::output)));
   }
 };
 
