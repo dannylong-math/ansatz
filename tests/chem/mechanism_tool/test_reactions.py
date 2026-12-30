@@ -153,6 +153,46 @@ class ReactionsTest(ReaderTest):
         self.assertIn('reaction 1 "H + H + M <=> H2 + M": left out the efficiency of HE',
                       mechanism.notices)
 
+    def test_duplicates_have_to_be_marked(self):
+        first, marked = entry("H + O2 <=> O + OH"), RATE + ", duplicate: true"
+        self.assert_stops(SPECIES + first + first, "reaction 1", "reaction 2", "duplicate")
+        self.assert_stops(SPECIES + first + entry("OH + O <=> O2 + H", marked), "duplicate")
+        both = entry("H + O2 <=> O + OH", marked) + entry("H + O2 <=> O + OH", marked)
+        self.assertEqual(len(self.read(SPECIES + both).reactions), 2)
+        others = entry("H + O2 + M <=> HO2 + M") + entry("H + O2 (+M) <=> HO2 (+M)", FALLOFF) + entry(
+            "H + O2 (+AR) <=> HO2 (+AR)", FALLOFF) + entry("H + O2 <=> HO2")
+        self.assertEqual(len(self.read(SPECIES + others).reactions), 4)
+
+    def test_the_same_with_other_numbers_of_molecules(self):
+        first = entry("H + O2 <=> HO2")
+        self.assert_stops(SPECIES + first + entry("2 H + 2 O2 <=> 2 HO2"), "reaction 2", "duplicate")
+        self.assert_stops(SPECIES + first + entry("3 HO2 <=> 3 O2 + 3 H"), "reaction 2", "duplicate")
+        # The same change, but with other molecules on both sides, is another reaction.
+        other = entry("H + O2 + H2 <=> HO2 + H2")
+        self.assertEqual(len(self.read(SPECIES + first + other).reactions), 2)
+
+    def test_reactions_that_share_no_collider(self):
+        rate = RATE + ", default-efficiency: 0, efficiencies: "
+        first = entry("H + O2 + M <=> HO2 + M", rate + "{AR: 1, H2: 1}")
+        other = entry("H + O2 + M <=> HO2 + M", rate + "{O: 1, H: 1}")
+        self.assertEqual(len(self.read(SPECIES + first + other).reactions), 2)
+        self.assert_stops(SPECIES + first + first, "duplicate")
+
+    def test_a_duplicate_needs_a_partner(self):
+        # The partners are those that Cantera accepts, also with other rates and directions.
+        marked = RATE + ", duplicate: true"
+        lone = entry("H + O2 <=> HO2", marked)
+        for others in "", entry("O + O <=> O2"), entry("O + O <=> O2", marked) * 2, entry(
+                "H + O2 + M <=> HO2 + M"):
+            with self.subTest(others=others):
+                self.assert_stops(SPECIES + lone + others, "reaction 1", "duplicate", "no other")
+        for partner in (entry("H + O2 + M <=> HO2 + M", marked), entry("HO2 <=> H + O2", marked),
+                        entry("2 H + 2 O2 <=> 2 HO2", marked),
+                        entry("H + O2 (+M) <=> HO2 (+M)", FALLOFF + ", duplicate: true"),
+                        entry("H + O2 + H2 <=> HO2 + H2", marked)):
+            with self.subTest(partner=partner):
+                self.assertEqual(len(self.read(SPECIES + lone + partner).reactions), 2)
+
     def test_stops_at_unknown_types_and_keywords(self):
         falloff = "H + O2 (+M) <=> HO2 (+M)"
         for equation, rest, *parts in [
