@@ -276,6 +276,7 @@ ansatz_test(linalg/composed_operators_ranks_tests.cpp RANKS 1 2 3 4
 ansatz_test(linalg/composed_operators_ranks_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/composed_operators_tests.cpp LIBRARIES ansatz::linalg)
+ansatz_test(linalg/conjugate_gradient_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/ghost_neighbors_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghost_exchange_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ghost_exchange_tests.cpp NDEBUG RANKS 2 4

@@ -72,6 +72,17 @@ inline Matrix transport(std::size_t n) {
   return a;
 }
 
+// Diffusion between n cells in a row. Symmetric, with eigenvalues between `shift` and 4 + `shift`.
+inline Matrix diffusion(std::size_t n, double shift = 0) {
+  Matrix a{std::vector(n, std::vector<double>(n))};
+  for (std::size_t i = 0; i < n; ++i) {
+    a.rows[i][i] = 2 + shift;
+    if (i > 0) { a.rows[i][i - 1] = -1; }
+    if (i + 1 < n) { a.rows[i][i + 1] = -1; }
+  }
+  return a;
+}
+
 // The identity. Counts how often it is told of a change of the size.
 struct CountsResizes {
   int* resizes;
