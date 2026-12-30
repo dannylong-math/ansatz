@@ -21,13 +21,24 @@
 
 namespace ansatz::phys {
 
-/// Names of the fields that every residual has. Each name is a type, with a constant for calls.
+/// Names of the fields that `ansatz::phys::CellResidual` provides. Each name is a type, with a
+/// constant for calls.
+///
+/// | Steps | `state` | `time_derivative` | `output` |
+/// | --- | --- | --- | --- |
+/// | `explicit_residual_steps` | \f$u\f$ | | \f$\dot u\f$ |
+/// | `implicit_residual_steps` | \f$u\f$ | \f$\dot u\f$ | \f$F(t, u, \dot u)\f$ |
 namespace field {
 
 /// Type of `state`.
 struct State {};
 /// The state at which the residual is computed. It can only be read.
 inline constexpr State state;
+
+/// Type of `time_derivative`.
+struct TimeDerivative {};
+/// The time derivative of the state in an implicit residual, where it is an input.
+inline constexpr TimeDerivative time_derivative;
 
 /// Type of `output`.
 struct Output {};
