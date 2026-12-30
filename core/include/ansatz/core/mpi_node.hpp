@@ -9,6 +9,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -20,6 +21,10 @@
 #include <vector>
 
 namespace ansatz::core::detail {
+
+// Makes all copies that this process has started. Comes before everything else that waits for other
+// ranks, as MpiSharedCopy explains. Does nothing during a copy.
+inline void make_started_copies();
 
 // A window. It is in one epoch for all of its life, as MPI_Win_sync has to be in one.
 class MpiSharedMemory final : public SharedMemory {
@@ -48,6 +53,7 @@ public:
     // The other ranks may never get here if an exception ends its use on this one, as in
     // MpiSession. The system takes the memory back when all processes have ended.
     if (std::uncaught_exceptions() > 0) return;
+    make_started_copies();
     MPI_Win_unlock_all(window_);
     MPI_Win_free(&window_);
   }
@@ -85,12 +91,21 @@ private:
 //   values, and without the third one, this rank could still read values after it has told the
 //   others that it is done. MPI libraries use an instruction such as `dmb ish` in MPI_Win_sync.
 //
-// The second barrier is started after the copy, so in the function that waits. If two ranks wait
-// for two copies in different orders, they would start them in different orders, but MPI matches
-// barriers by their order. So whoever waits for a copy first makes all that were started before
-// it, also those for another group of ranks. This also means that ranks cannot wait for each other
-// in a circle. Both kinds of barriers need a communicator of their own, as a rank can start
-// another copy before or after it has made this one.
+// The second barrier is started after the copy, so in a function that waits. MPI matches barriers
+// by their order, so a process makes its copies in the order in which they were started, whichever
+// it waits for. Both kinds of barriers need a communicator of their own, as a rank can start another
+// copy before or after it has made this one.
+//
+// Ranks may wait in different orders, also one of them for a copy and another one in a sum. For
+// that, make_started_copies() comes before everything that waits for other ranks. Why they never
+// wait in a circle: all ranks start copies, sums, messages and so on in one common order. Suppose
+// that all are stuck, and look at the rank that is behind in that order. All others have started
+// what it has, so it can only wait for the second barrier of a copy that another rank has not made.
+// That rank is not stuck in anything else that waits, as it would have made the copy before. Nor is
+// it stuck while it makes this copy or an earlier one, as all ranks have started those. So it waits
+// for the second barrier of an earlier copy. The same holds for that one, and so on, but there is a
+// first copy. The groups of ranks that share memory do not matter for this, as each process has one
+// list of copies for all of its groups.
 class MpiSharedCopy final : public SharedCopy {
 public:
   MpiSharedCopy(MPI_Comm started, MPI_Comm copied, std::shared_ptr<const MpiSharedMemory> memory,
@@ -106,14 +121,15 @@ public:
 
   void wait() override {
     if (is_done_) return;
-    while (!has_copied_) {
-      MpiSharedCopy& first = *waiting().front();
-      waiting().pop_front();
-      first.make();
-    }
+    while (!has_copied_) make_first();
     MPI_Wait(&request_, MPI_STATUS_IGNORE);
     memory_->sync();
     is_done_ = true;
+  }
+
+  static void make_all() {
+    // A copy may itself wait for messages that were started before it. The next one has to wait.
+    while (!Making::is_active && !waiting().empty()) make_first();
   }
 
 private:
@@ -123,9 +139,26 @@ private:
     return copies;
   }
 
+  // Exists while a copy is made, also if that ends with an exception.
+  struct Making {
+    static inline bool is_active = false;
+    Making() { is_active = true; }
+    Making(const Making&) = delete;
+    Making& operator=(const Making&) = delete;
+    ~Making() { is_active = false; }
+  };
+
+  static void make_first() {
+    MpiSharedCopy& first = *waiting().front();
+    waiting().pop_front();
+    const Making making;
+    first.make();
+  }
+
   void make() {
     has_copied_ = true; // first, so that an exception does not let the destructor wait forever
-    MPI_Wait(&request_, MPI_STATUS_IGNORE);
+    std::array started{std::exchange(request_, MPI_REQUEST_NULL)};
+    MPI_Waitall(1, started.data(), MPI_STATUSES_IGNORE);
     memory_->sync();
     copy_();
     memory_->sync();
@@ -139,6 +172,8 @@ private:
   bool has_copied_ = false;
   bool is_done_ = false;
 };
+
+inline void make_started_copies() { MpiSharedCopy::make_all(); }
 
 class MpiNodeRanks final : public NodeRanks {
 public:
@@ -163,6 +198,7 @@ public:
 
   ~MpiNodeRanks() override {
     if (std::uncaught_exceptions() > 0) return; // as in MpiSession
+    make_started_copies();
     MPI_Comm_free(&copied_);
     MPI_Comm_free(&ranks_);
   }
@@ -179,12 +215,14 @@ public:
   }
 
   [[nodiscard]] std::vector<std::uint64_t> gather(std::uint64_t number) const override {
+    make_started_copies();
     std::vector<std::uint64_t> numbers(ranks_of_run_.size());
     MPI_Allgather(&number, 1, MPI_UINT64_T, numbers.data(), 1, MPI_UINT64_T, ranks_);
     return numbers;
   }
 
   [[nodiscard]] std::shared_ptr<const SharedMemory> allocate(std::size_t bytes) const override {
+    make_started_copies();
     return std::make_shared<const MpiSharedMemory>(ranks_, bytes);
   }
 

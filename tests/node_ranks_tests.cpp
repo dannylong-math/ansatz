@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -112,6 +113,119 @@ const suite<"ranks of a node"> node_ranks_suite = [] {
       expect(that % from_b == b.expected(step + 7)) << "step=" << step;
     }
   } | std::array{1, 2};
+
+  // Some ranks wait for a copy first, and the others start something else first.
+  tag("fn:ansatz::core::detail::NodeRanks::start_copy") / tag("slow") /
+      "ranks may wait for a copy before or after anything else"_test = [](int nodes) {
+    const PretendedNodes run(nodes);
+    const auto node = run.node_ranks();
+    std::minstd_rand random(static_cast<unsigned>(run.rank() + 1));
+    std::array numbers{1.0};
+    double received = 0;
+    const std::array neighbors{core::comm::Neighbor<double>{
+        .rank = run.size() - 1 - run.rank(), .send = numbers, .receive = {&received, 1}}};
+    SharedNumbers a{*node};
+    SharedNumbers b{*node};
+    std::vector<int> from_b;
+    std::unique_ptr<core::detail::SharedCopy> copy_b;
+    const std::vector<std::function<void()>> something_else{
+        [&] { run.sum(numbers); },
+        [&] { run.start_max(numbers).wait(); },
+        [&] { run.start_exchange(neighbors).wait(); },
+        [&] { (void)node->gather(1); },
+        [&] { (void)node->allocate(1); },
+        [&] { copy_b = b.start_copy(from_b); },
+    };
+    for (int step = 0; step < 20; ++step) {
+      b.own() = (100 * step) + node->rank();
+      for (std::size_t i = 0; i < something_else.size(); ++i) {
+        std::vector<int> from_a;
+        a.own() = (100 * step) + node->rank();
+        const auto copy_a = a.start_copy(from_a);
+        const auto finish = [&] {
+          pause(random);
+          copy_a->wait();
+          a.own() = -1;
+        };
+        const bool waits_first = random() % 2 == 0;
+        if (waits_first) { finish(); }
+        something_else[i]();
+        if (not waits_first) { finish(); }
+        expect(that % from_a == a.expected(step)) << "step=" << step << "i=" << i;
+      }
+      copy_b->wait();
+      expect(that % from_b == b.expected(step)) << "step=" << step;
+    }
+  } | std::array{1, 2};
+
+  tag("fn:ansatz::core::detail::NodeRanks::start_copy") /
+      "a rank in a sum makes all copies that have started"_test = [] {
+    const core::comm::Mpi run;
+    const auto node = run.node_ranks();
+    SharedNumbers a{*node};
+    SharedNumbers b{*node};
+    a.own() = 100 + node->rank();
+    b.own() = 200 + node->rank();
+    std::vector<int> from_a;
+    std::vector<int> from_b;
+    const auto copy_a = a.start_copy(from_a);
+    const auto copy_b = b.start_copy(from_b);
+    std::array numbers{1.0};
+    // The copy that rank 0 waits for is the second one, and the others are already in the sum.
+    if (run.rank() == 0) { copy_b->wait(); }
+    run.sum(numbers);
+    copy_b->wait();
+    copy_a->wait();
+    expect(that % numbers[0] == run.size());
+    expect(that % from_a == a.expected(1));
+    expect(that % from_b == b.expected(2));
+  };
+
+  // If rank 0 made the second copy while it waits for its message, the others would believe that it
+  // has made the first one, and change their numbers.
+  tag("fn:ansatz::core::detail::NodeRanks::start_copy") /
+      "a copy that waits for messages does not let the next one start"_test = [] {
+    const core::comm::Mpi run;
+    const auto node = run.node_ranks();
+    SharedNumbers a{*node};
+    SharedNumbers b{*node};
+    a.own() = 100 + node->rank();
+    b.own() = 200 + node->rank();
+    const std::array sent{1.0};
+    std::array received{0.0};
+    std::vector<core::comm::Neighbor<double>> neighbors;
+    if (run.rank() == 0) { neighbors.push_back({.rank = 0, .send = sent, .receive = received}); }
+    auto messages = run.start_exchange(neighbors);
+    std::vector<int> from_a;
+    std::vector<int> from_b;
+    const auto copy_a = node->start_copy(a.memory, [&] {
+      messages.wait();
+      std::this_thread::sleep_for(std::chrono::milliseconds(run.rank() == 0 ? 20 : 0));
+      from_a.assign(a.numbers, a.numbers + node->size());
+    });
+    const auto copy_b = b.start_copy(from_b);
+    copy_a->wait();
+    a.own() = -1;
+    copy_b->wait();
+    expect(that % from_a == a.expected(1));
+    expect(that % from_b == b.expected(2));
+  };
+
+  // The memory ends together too, but before the copy on some ranks and after it on others.
+  tag("fn:ansatz::core::detail::NodeRanks::start_copy") /
+      "ranks may wait for a copy before or after other memory ends"_test = [] {
+    const core::comm::Mpi run;
+    const auto node = run.node_ranks();
+    SharedNumbers a{*node};
+    auto other = node->allocate(1);
+    a.own() = 500 + node->rank();
+    std::vector<int> copied;
+    const auto copy = a.start_copy(copied);
+    if (run.rank() == 0) { copy->wait(); }
+    other.reset();
+    copy->wait();
+    expect(that % copied == a.expected(5));
+  };
 
   tag("fn:ansatz::core::detail::NodeRanks::start_copy") / "is finished when it is dropped"_test = [] {
     const core::comm::Mpi run;

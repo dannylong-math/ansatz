@@ -62,10 +62,12 @@ public:
 
   // Lets each rank copy from the memory of the others what they have written until now.
   //
-  // `copy` runs in a call of wait(), of this copy or another one. It may read what the others wrote
-  // before they started this copy. Until wait() returns, no rank writes what others read. Two
-  // ranks may wait for several copies in different orders. But if one waits for a copy before it
-  // starts something else that all ranks do together, such as a sum, all have to.
+  // `copy` runs at the latest in wait(). It may read what the others wrote
+  // before they started this copy. Until wait() returns, no rank writes what others read.
+  //
+  // All ranks start copies, sums, messages and so on in the same order, but each may wait for them
+  // in an order of its own. So all functions of this class and of the communication that wait for
+  // other ranks call the functions `copy` of all copies that this rank has started.
   [[nodiscard]] virtual std::unique_ptr<SharedCopy>
   start_copy(std::shared_ptr<const SharedMemory> memory, std::function<void()> copy) const = 0;
 };

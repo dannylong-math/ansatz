@@ -345,6 +345,8 @@ if(ANSATZ_MPI)
   add_run_end_test(single_last "${out_of_memory}")
   add_run_end_test(caught "caught: [^\n]*out of memory\n") # by main, which then returns 1
   add_run_end_test(caught_in_context "caught: [^\n]*out of memory\n") # by main, which then calls end_run
+  add_run_end_test(caught_during_a_copy "caught: [^\n]*out of memory\n") # between start and wait
+  add_run_end_test(caught_in_a_copy "caught: [^\n]*out of memory\n") # that a sum makes
   add_run_end_test(shorter_message "fatal error on rank 0: [^\n]*rank 1 sent 8 bytes instead of 16\n")
   add_run_end_test(longer_message "[Tt]runcate") # a message of the MPI library
   add_run_end_test(errors_return "[Tt]runcate") # also if the application handles its own errors

@@ -146,6 +146,7 @@ public:
     /// MPI itself ends the run.
     void wait() {
       if (requests_.empty()) return;
+      detail::make_started_copies();
       std::vector<MPI_Status> statuses(requests_.size());
       MPI_Waitall(static_cast<int>(requests_.size()), requests_.data(), statuses.data());
       requests_.clear();
@@ -278,6 +279,7 @@ private:
   /// @param operation Makes one number out of two.
   template <Reducible T>
   void reduce(T* numbers, std::size_t count, MPI_Op operation) const {
+    detail::make_started_copies();
     MPI_Allreduce(MPI_IN_PLACE, numbers, detail::mpi_count(count), detail::mpi_type<T>(), operation,
                   session_->communicator());
   }
