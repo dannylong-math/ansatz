@@ -405,7 +405,7 @@ run_pass(const Context<B, C>& context, const Batches& batches, const Kernel& ker
       },
       gathers);
 
-  const auto compute_batch = [batches, kernel, gathers, scatter] ANSATZ_FUNCTION(LocalIndex i) {
+  const auto compute_batch = [kernel, batches, gathers, scatter] ANSATZ_FUNCTION(LocalIndex i) {
     const CellBatch auto batch = batches[i];
     const auto in =
         std::apply([&](const auto&... gather) { return std::tuple(gather(batch)...); }, gathers);

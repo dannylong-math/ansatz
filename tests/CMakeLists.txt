@@ -343,6 +343,7 @@ set_source_files_properties(tensor/cell_derivatives_native_tests.cpp
 # With the least optimization that is supported, see linalg/small_derivatives_tests.cpp.
 ansatz_test(tensor/cell_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::tensor)
 set_source_files_properties(tensor/cell_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
+ansatz_test(tensor/cell_passes_tests.cpp LIBRARIES ansatz::mesh ansatz::tensor)
 ansatz_test(tensor/evaluate_tests.cpp LIBRARIES ansatz::tensor)
 ansatz_test(tensor/integrate_tests.cpp LIBRARIES ansatz::tensor)
 ansatz_test(tensor/point_fields_tests.cpp LIBRARIES ansatz::tensor)
