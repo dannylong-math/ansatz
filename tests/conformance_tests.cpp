@@ -10,6 +10,7 @@
 #include <ansatz/core/vector.hpp>
 #include <ansatz/eos/concepts.hpp>
 #include <ansatz/eos/constant_heat_capacity.hpp>
+#include <ansatz/eos/nasa_7.hpp>
 #include <ansatz/eos/peng_robinson.hpp>
 #include <ansatz/eos/van_der_waals.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
@@ -38,6 +39,8 @@ static_assert(core::NumberMatrix<linalg::SmallMatrix<core::Simd<float, 8>, 3, 2>
 
 static_assert(eos::IdealModel<eos::ConstantHeatCapacity<1>>);
 static_assert(eos::IdealModel<eos::ConstantHeatCapacity<3>>);
+static_assert(eos::IdealModel<eos::Nasa7<1>>);
+static_assert(eos::IdealModel<eos::Nasa7<3>>);
 static_assert(eos::HelmholtzModel<eos::VanDerWaals<2>>);
 static_assert(eos::HelmholtzModel<eos::PengRobinson<2>>);
 

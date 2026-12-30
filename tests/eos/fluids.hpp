@@ -15,6 +15,7 @@
 #include <ansatz/eos/constant_heat_capacity.hpp>
 #include <ansatz/eos/equation_of_state.hpp>
 #include <ansatz/eos/gas_constant.hpp>
+#include <ansatz/eos/nasa_7.hpp>
 #include <ansatz/eos/temperature_from_energy.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 
@@ -25,6 +26,7 @@
 #include "cubic_fluids.hpp"
 #include "fugacity_reference.hpp"
 #include "interactions.hpp"
+#include "nasa_7_reference.hpp"
 #include "real_molecules.hpp"
 
 namespace fluids {
@@ -114,7 +116,14 @@ struct PengRobinsonMixture {
   static constexpr auto concentrations = VanDerWaalsMixture::concentrations;
 };
 
+// Heat capacities from tables, with another formula above 1000 K, or 1478 K for the last species.
+struct Nasa7Mixture {
+  static constexpr eos::TemperatureRange range{.lower = 300, .upper = 3500};
+  static auto gas() { return eos::EquationOfState{eos::Nasa7{nasa_7_reference::species}}; }
+  static constexpr auto concentrations = Mixture::concentrations;
+};
+
 using all = std::tuple<OneSpecies, Mixture, RealMixture, VibratingMixture, VanDerWaalsMixture,
-                       PengRobinsonMixture>;
+                       PengRobinsonMixture, Nasa7Mixture>;
 
 }  // namespace fluids
