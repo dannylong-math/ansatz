@@ -88,6 +88,10 @@ The presets with MPI need it installed, on Ubuntu with `sudo apt install openmpi
 libopenmpi-dev`, and run some tests on up to 4 ranks. ThreadSanitizer looks for races between
 threads. Ranks are processes with one thread each, so it would find nothing in those tests.
 
+A full build of `release` takes many minutes. If [ccache](https://ccache.dev) is installed
+(`sudo apt install ccache`), CMake uses it, and compiles only what changed, also after switching
+branches or in a new build directory. `-DCMAKE_CXX_COMPILER_LAUNCHER=` turns it off.
+
 ## Settings
 
 Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_INDEX_BITS=64`:
