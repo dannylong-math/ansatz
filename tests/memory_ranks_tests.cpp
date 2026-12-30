@@ -193,5 +193,25 @@ const suite<"memory of several ranks"> memory_ranks_suite = [] {
       expect(message.contains("ANSATZ_LOCAL_INDEX_BITS")) << message;
     }
   };
+
+  tag("fn:ansatz::core::MemoryRegistry::create_layout") /
+      tag("fn:ansatz::core::MemoryRegistry::resize") /
+      "all ranks fail if the size of one is too large"_test = [] {
+    const core::Context context{Serial(), Mpi()};
+    const Mpi& ranks = context.communication();
+    core::MemoryRegistry registry(context);
+    constexpr LocalIndex max = std::numeric_limits<LocalIndex>::max();
+    const auto keep_nothing = []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {};
+    const core::Layout layout = registry.create_layout({.owned = 1}, shared);
+    // The first has more values than an index can count, the second only with whole pages.
+    for (const LocalIndex ghost : {LocalIndex{1}, LocalIndex{0}}) {
+      const core::Shape shape = ranks.rank() == ranks.size() - 1
+                                    ? core::Shape{.owned = max, .ghost = ghost}
+                                    : core::Shape{.owned = 1};
+      expect_all_fail(ranks, [&] { (void)registry.create_layout(shape, shared); });
+      expect_all_fail(ranks, [&] { registry.resize(layout, shape, keep_nothing); });
+      expect(that % layout.shape().owned == 1) << "nothing has changed, ghost=" << ghost;
+    }
+  };
 };
 }  // namespace
