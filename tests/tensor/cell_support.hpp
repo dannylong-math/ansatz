@@ -84,6 +84,16 @@ struct Cell {
     }
     return along;
   }
+
+  // The weight of a point in an integral over a cell.
+  static double weight(std::size_t q, int l) {
+    const auto along = split(q, Basis::point_count);
+    double result = 1;
+    for (std::size_t d = 0; d < dimension; ++d) {
+      result *= Basis::weights()[along[d]] * length(d, l);
+    }
+    return result;
+  }
 };
 
 // In 1D, 2D and 3D: more points than nodes, fewer, the same, and one node. With one component and

@@ -5,6 +5,7 @@
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/linalg/small_matrix.hpp>
+#include <ansatz/linalg/small_vector.hpp>
 #include <ansatz/tensor/apply_along.hpp>
 #include <ansatz/tensor/basis.hpp>
 #include <ansatz/tensor/point_fields.hpp>
@@ -44,10 +45,34 @@ ANSATZ_FUNCTION constexpr bool needs_values_after(Targets targets, std::size_t a
   return needed;
 }
 
+template <class T, std::size_t Rows, std::size_t Columns>
+consteval linalg::SmallMatrix<T, Columns, Rows>
+transpose(const linalg::SmallMatrix<T, Rows, Columns>& matrix) {
+  linalg::SmallMatrix<T, Columns, Rows> result;
+  for (std::size_t i = 0; i < Rows; ++i) {
+    for (std::size_t j = 0; j < Columns; ++j) result[j, i] = matrix[i, j];
+  }
+  return result;
+}
+
+// The products of the weights along each direction, of which the first changes fastest.
+template <class T, std::size_t Points, std::size_t N>
+consteval std::array<T, Points> products(const linalg::SmallVector<double, N>& weights) {
+  std::array<T, Points> result{};
+  for (std::size_t q = 0; q < Points; ++q) {
+    double product = 1;
+    for (std::size_t rest = q, count = Points; count > 1; rest /= N, count /= N) {
+      product *= weights[rest % N];
+    }
+    result[q] = static_cast<T>(product);
+  }
+  return result;
+}
+
 } // namespace detail
 
 /// Turns the values of a field at the nodes of a cell into values, gradients and the divergence at
-/// its quadrature points.
+/// its quadrature points, and integrates results at the points.
 ///
 /// The cell is a box with its edges along the coordinate axes. Nodes and points are the products of
 /// those of a basis on a line, numbered first along x, then along y and z.
@@ -55,8 +80,11 @@ ANSATZ_FUNCTION constexpr bool needs_values_after(Targets targets, std::size_t a
 /// ```cpp
 /// using Basis = tensor::LagrangeBasis<sbp::Lobatto, 4, sbp::Gauss, 5>;
 /// const tensor::CellEvaluator<Basis, 3, 1, Real> evaluator(mesh.cell_size());
-/// const auto fields = evaluator.evaluate(eval::value + eval::gradient, u);
-/// Real first = fields.value(0)[0];
+/// auto fields = evaluator.evaluate(eval::gradient, u);
+/// evaluator.for_each_point([&](std::size_t q) {
+///   fields.set_flux(q, flux(fields.gradient(q)));
+/// });
+/// evaluator.integrate(eval::gradient, fields, out);
 /// ```
 ///
 /// It works along one direction after the other. In 3D with \f$n\f$ nodes and points along each,
@@ -64,8 +92,8 @@ ANSATZ_FUNCTION constexpr bool needs_values_after(Targets targets, std::size_t a
 /// it does not interpolate at all. Nothing allocates memory; intermediate results of one component
 /// are on the stack.
 ///
-/// The result depends linearly on the values, so its derivative along a direction is the evaluation
-/// of that direction.
+/// `evaluate` and `integrate` are linear, so the derivative of each along a direction is the same
+/// function, called with the direction.
 ///
 /// @tparam Basis The nodes and the quadrature along each direction.
 /// @tparam Dimension Number of directions, from 1 to 3.
@@ -111,6 +139,7 @@ public:
       const auto length = static_cast<Real>(lengths[d]);
       assert(core::all_of(length > Real(0)));
       inverse_lengths_[d] = Real(1) / length;
+      volume_ *= length;
     }
   }
 
@@ -144,12 +173,57 @@ public:
     }
   }
 
+  /// Calls a function for each point.
+  ///
+  /// @param function Called as `function(q)` with the number of the point. It may only change
+  ///   results of its own point, so that a GPU can work on all points at once.
+  template <std::invocable<std::size_t> Function>
+  ANSATZ_FUNCTION void for_each_point(const Function& function) const {
+    for (std::size_t q = 0; q < point_count; ++q) function(q);
+  }
+
+  /// The weight of a point in an integral over the cell.
+  ///
+  /// @param q Number of the point.
+  /// @return Its part of the volume of the cell, which is the sum of all weights.
+  /// @pre `q` is less than `point_count`.
+  [[nodiscard]] ANSATZ_FUNCTION Real weight(std::size_t q) const {
+    assert(q < point_count);
+    return weights_[q] * volume_;
+  }
+
+  /// Integrates what was stored at the points, multiplied with each test function.
+  ///
+  /// There is one test function \f$\varphi\f$ for each value at the nodes: the field in which it is
+  /// 1 and all others are 0. The integrals, listed in point_fields.hpp, are sums over the points with
+  /// their weights. So this is the transpose of `evaluate`: with the same targets, the dot product
+  /// of the result with values \f$u\f$ is the weighted sum over all points of what is stored, times
+  /// what `evaluate` gives for \f$u\f$.
+  ///
+  /// @param targets What the result is tested with, a sum of tags. It may be a part of what can be
+  ///   stored.
+  /// @param fields What was stored.
+  /// @param[in,out] out The integrals are added to these numbers, one for each value at the nodes.
+  /// @pre At each point, something was stored for each of the targets. Otherwise the integral is
+  ///   that of what `evaluate` left there.
+  template <eval::TargetSet Targets, auto Read, auto Write>
+    requires(Write.contains(Targets{}))
+  ANSATZ_FUNCTION void integrate([[maybe_unused]] Targets targets,
+                                 const Fields<Read, Write>& fields, CellValues& out) const {
+    for (std::size_t c = 0; c < component_count; ++c) {
+      integrate_from<0, values, Targets{}>(
+          fields, c, std::span(out).subspan(c * node_count).template first<node_count>());
+    }
+  }
+
 private:
   /// The type of the numbers in matrices: that of one lane.
   using Scalar = decltype(core::reduce(Real()));
 
   /// Matrices of the basis, which turn numbers at nodes into numbers at points.
   using ToPoints = linalg::SmallMatrix<Scalar, line_points, line_nodes>;
+  /// Their transposes.
+  using ToNodes = linalg::SmallMatrix<Scalar, line_nodes, line_points>;
 
   /// Stands for the values, where another number stands for the derivatives along that direction.
   static constexpr std::size_t values = dimension;
@@ -238,9 +312,106 @@ private:
     }
   }
 
+  /// Integrates along the directions from `Axis` on. The reverse of `evaluate_from`.
+  ///
+  /// @tparam Axis The first of these directions.
+  /// @tparam Part What `out` is multiplied with later: derivatives along an earlier direction, or
+  ///   `values`.
+  /// @tparam Targets What to integrate.
+  /// @param fields What is stored at the points.
+  /// @param c The component.
+  /// @param[in,out] out The results are added to it. These are numbers at the points along earlier
+  ///   directions and at the nodes along the others.
+  template <std::size_t Axis, std::size_t Part, auto Targets, class PointResults>
+  ANSATZ_FUNCTION void integrate_from(const PointResults& fields, std::size_t c,
+                                      std::span<Real, mixed_count<Axis>> out) const {
+    if constexpr (Part == values) {
+      if (detail::needs<dimension>(Targets, Axis, c)) {
+        integrate_along<Axis, Axis, false, Targets>(derivative_transposed_, fields, c, out);
+      }
+      if (!detail::needs_values_after<dimension>(Targets, Axis, c)) return;
+    }
+    integrate_along<Axis, Part, Basis::is_collocated, Targets>(interpolation_transposed_, fields, c,
+                                                               out);
+  }
+
+  /// Integrates along all directions after `Axis`, then goes from points to nodes along `Axis`.
+  ///
+  /// @tparam Axis The direction.
+  /// @tparam Part What the numbers that this step starts with are multiplied with.
+  /// @tparam Skip Whether the matrix is the identity.
+  /// @tparam Targets What to integrate.
+  /// @param matrix The matrix for this step.
+  /// @param fields What is stored at the points.
+  /// @param c The component.
+  /// @param[in,out] out The results are added to it.
+  template <std::size_t Axis, std::size_t Part, bool Skip, auto Targets, class PointResults>
+  ANSATZ_FUNCTION void integrate_along(const ToNodes& matrix, const PointResults& fields,
+                                       std::size_t c,
+                                       std::span<Real, mixed_count<Axis>> out) const {
+    constexpr bool is_last = Axis + 1 == dimension;
+    if constexpr (Skip && is_last) {
+      add_weighted<Part, Targets>(fields, c, out);
+    } else if constexpr (Skip) {
+      integrate_from<Axis + 1, Part, Targets>(fields, c, out);
+    } else {
+      std::array<Real, mixed_count<Axis + 1>> in{};
+      if constexpr (is_last) {
+        add_weighted<Part, Targets>(fields, c, in);
+      } else {
+        integrate_from<Axis + 1, Part, Targets>(fields, c, in);
+      }
+      constexpr std::size_t before = detail::power(line_points, Axis);
+      constexpr std::size_t after = detail::power(line_nodes, dimension - Axis - 1);
+      apply_along<before, after>(
+          matrix, std::span(in),
+          [&](std::size_t place, const Real& result) { out[place] += result; });
+    }
+  }
+
+  /// Adds what is stored at the points, times their weights. The reverse of `store_at_point`.
+  ///
+  /// @tparam Part What it is multiplied with later: derivatives along a direction, or `values`.
+  /// @tparam Targets What to integrate.
+  /// @param fields What is stored at the points.
+  /// @param c The component.
+  /// @param[in,out] out One number for each point.
+  template <std::size_t Part, auto Targets, class PointResults>
+  ANSATZ_FUNCTION void add_weighted(const PointResults& fields, std::size_t c,
+                                    std::span<Real, point_count> out) const {
+    if constexpr (Part == values) {
+      if constexpr (Targets.contains(eval::value)) {
+        const auto sources = fields.values(c);
+        for (std::size_t q = 0; q < point_count; ++q) out[q] += sources[q] * weight(q);
+      }
+    } else {
+      const Real scale = volume_ * inverse_lengths_[Part];
+      if constexpr (Targets.contains(eval::gradient)) {
+        const auto fluxes = fields.derivatives(c, Part);
+        for (std::size_t q = 0; q < point_count; ++q) out[q] += fluxes[q] * (weights_[q] * scale);
+      }
+      if constexpr (Targets.contains(eval::divergence)) {
+        if (c != Part) return;
+        const auto pressures = fields.divergences();
+        for (std::size_t q = 0; q < point_count; ++q) {
+          out[q] += pressures[q] * (weights_[q] * scale);
+        }
+      }
+    }
+  }
+
   static constexpr ToPoints interpolation_{Basis().interpolation()}; ///< Values from values.
   static constexpr ToPoints derivative_{Basis().derivative()};       ///< Derivatives from values.
 
+  /// From points to nodes, for values.
+  static constexpr ToNodes interpolation_transposed_ = detail::transpose(interpolation_);
+  /// From points to nodes, for derivatives.
+  static constexpr ToNodes derivative_transposed_ = detail::transpose(derivative_);
+  /// The weight of each point in a cell with edges of length 1.
+  static constexpr std::array<Scalar, point_count> weights_ =
+      detail::products<Scalar, point_count, line_points>(Basis().weights());
+
+  Real volume_ = 1;                               ///< Volume of the cell.
   std::array<Real, dimension> inverse_lengths_{}; ///< 1 over the length along each direction.
 };
 
