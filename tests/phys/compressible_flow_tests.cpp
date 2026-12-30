@@ -2,10 +2,13 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/mesh/cartesian.hpp>
 #include <ansatz/phys/compressible_flow.hpp>
+#include <ansatz/phys/compressible_flux.hpp>
 #include <ansatz/phys/concepts.hpp>
+#include <ansatz/phys/flux_kernels.hpp>
 #include <ansatz/sbp/polynomial_operator.hpp>
 #include <ansatz/sbp/quadrature.hpp>
 #include <ansatz/tensor/basis.hpp>
+#include <ansatz/tensor/cell_evaluator.hpp>
 
 #include <array>
 #include <cmath>
@@ -111,6 +114,34 @@ const suite<"compressible flow"> compressible_flow_suite = [] {
           expect(result.error().error_code == core::EvaluationError::invalid_state);
         }
         expect(static_cast<bool>(compute(1, 0.51))) << "after a failure";
+      };
+
+  // With the mass matrix M of the quadrature, the implicit residual is M u' minus the explicit one.
+  tag("fn:ansatz::phys::ImplicitFluxKernel") / tag("fn:ansatz::phys::FluxKernel") /
+      "both kernels compute the same flux, and notice an impossible state"_test = [] {
+        using Flux = phys::CompressibleFlux<PerfectGas, double, 1>;
+        using Evaluator = ansatz::tensor::CellEvaluator<Linear, 1, 3, double>;
+        const Evaluator evaluator(std::array{2.0});
+        const Flux flux{.fluid = gas, .viscosity = 0.1, .conductivity = conductivity};
+        const phys::FluxKernel<Evaluator, Flux> explicit_kernel{evaluator, flux};
+        const phys::ImplicitFluxKernel<Evaluator, Flux> implicit_kernel{evaluator, flux};
+        // Density, momentum and energy at both nodes, which are the points. Half of the cell belongs
+        // to each.
+        std::array<double, 6> u{1, 1.5, 0.3, -0.2, 2, 3};
+        const std::array<double, 6> u_dot{1, 2, 3, 4, 5, 6};
+        for (const auto want : {core::EvaluationError::none, core::EvaluationError::invalid_state}) {
+          decltype(explicit_kernel)::Scratch fields;
+          decltype(implicit_kernel)::Scratch scratch;
+          std::array<double, 6> increase{};
+          std::array<double, 6> residual{};
+          expect(explicit_kernel(0, std::tuple(u), fields, increase) == want);
+          expect(implicit_kernel(0, std::tuple(u, u_dot), scratch, residual) == want);
+          for (std::size_t i = 0; i < u.size() and want == core::EvaluationError::none; ++i) {
+            constexpr double tolerance = 1e-14;
+            expect(approx(residual[i], u_dot[i] - increase[i], tolerance)) << "value" << i;
+          }
+          u[1] = -1;  // the density at the second node
+        }
       };
 
   tag("fn:ansatz::phys::CompressibleFlow") / "rejects parameters that make no sense"_test = [] {

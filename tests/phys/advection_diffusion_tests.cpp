@@ -138,6 +138,51 @@ const suite<"advection-diffusion"> advection_diffusion_suite = [] {
         expect(that % compute(8) == compute(16));
       };
 
+  // The equation of node i in finite elements with linear functions and exact integrals, on cells
+  // of length h: h (u'[i-1] + 4 u'[i] + u'[i+1]) / 6 + a (u[i+1] - u[i-1]) / 2
+  // - k (u[i+1] - 2 u[i] + u[i-1]) / h = 0.
+  tag("fn:ansatz::phys::AdvectionDiffusion") / tag("fn:ansatz::phys::CellResidual") /
+      "the implicit residual has the full mass matrix of its quadrature"_test = []<class Points>() {
+        constexpr bool is_exact = std::same_as<Points, sbp::Gauss>;
+        constexpr std::size_t size = 7;
+        constexpr double h = 2.0 / size;
+        const core::Context context;
+        const mesh::CartesianMesh<1> cells(context.communication(),
+                                           {.cells = {size}, .upper = {2}});
+        const mesh::FunctionSpace<1, mesh::ContinuousNodes<1>> space(cells);
+        core::MemoryRegistry registry(context);
+        const linalg::Layout layout(registry.create_layout(space.shape()));
+        linalg::Vector u = layout.create_vector<double>(core::Lifetime::persistent);
+        linalg::Vector u_dot = layout.create_vector<double>(core::Lifetime::persistent);
+        linalg::Vector out = layout.create_vector<double>(core::Lifetime::scratch);
+        phys::CellResidual residual(
+            phys::AdvectionDiffusion<ansatz::tensor::LagrangeBasis<sbp::Lobatto, 2, Points, 2>, 1>(
+                {.velocity = {0.7}, .diffusivity = 0.3}, cells.cell_size()),
+            space, layout);
+        registry.connect(residual);
+        registry.allocate();
+        const auto x = [](std::size_t i) {
+          return std::sin(1 + 2.7 * static_cast<double>(i % size));
+        };
+        const auto x_dot = [](std::size_t i) {
+          return std::cos(5.1 * static_cast<double>(i % size));
+        };
+        for (std::size_t i = 0; i < size; ++i) {
+          u.values()[i] = x(i);
+          u_dot.values()[i] = x_dot(i);
+        }
+        expect(static_cast<bool>(residual(0.0, u, u_dot, out)));
+        for (std::size_t i = 0; i < size; ++i) {
+          const std::size_t before = i + size - 1;
+          const double mass =
+              is_exact ? (x_dot(before) + 4 * x_dot(i) + x_dot(i + 1)) / 6 : x_dot(i);
+          const double want = h * mass + 0.7 * (x(i + 1) - x(before)) / 2 -
+                              0.3 * (x(i + 1) - 2 * x(i) + x(before)) / h;
+          constexpr double tolerance = 1e-14;
+          expect(approx(out.values()[i], want, tolerance)) << "node" << i;
+        }
+      } | std::tuple<sbp::Lobatto, sbp::Gauss>{};
+
   tag("fn:ansatz::phys::AdvectionDiffusion") / "rejects parameters that make no sense"_test = [] {
     const auto create = []<class T = double>(double velocity, double diffusivity, T /*number*/ = 0) {
       const phys::AdvectionDiffusion<Linear, 1, T> physics(
