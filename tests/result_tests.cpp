@@ -117,6 +117,39 @@ const suite<"result"> result_suite = [] {
     expect(that % number.value() == 2);
   };
 
+  tag("fn:ansatz::core::Result::and_also") / "runs each step and keeps the first failure"_test = [] {
+    int steps = 0;
+    const auto step = [&](double density) {
+      return [&steps, density] {
+        ++steps;
+        return check_density(density);
+      };
+    };
+    const auto fail = [&]() -> Status {
+      ++steps;
+      return core::recoverable(EvaluationError::other, "second");
+    };
+    const Status good = check_density(1).and_also(step(2)).and_also(step(3));
+    expect(static_cast<bool>(good));
+    expect(that % steps == 2);
+
+    const Status first = check_density(-1).and_also(fail).and_also(step(3));
+    expect(not first) << fatal;
+    expect(that % first.error().message == "negative density"sv);
+    expect(that % steps == 4);
+
+    const Status later = check_density(1).and_also(fail).and_also(step(-1));
+    expect(not later) << fatal;
+    expect(that % later.error().message == "second"sv);
+    expect(that % steps == 6);
+  };
+
+  tag("fn:ansatz::core::Result::and_also") / "its result has to be inspected"_test = [] {
+    expect_asserts("was never inspected", [] {
+      const Status dropped = check_density(-1).and_also([] { return check_density(-1); });
+    });
+  };
+
   tag("fn:ansatz::core::Result::or_else") / "recovers only from a failure"_test = [] {
     const auto recover = [](const core::Failure<EvaluationError>& failure) -> Number {
       expect(failure.error_code == EvaluationError::other);
