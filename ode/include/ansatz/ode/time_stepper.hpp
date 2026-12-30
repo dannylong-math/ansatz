@@ -83,13 +83,15 @@ enum class Method : std::uint8_t {
   std::unreachable();
 }
 
-/// Why a time stepper stopped before the end time.
+/// Why a time stepper stopped before the end time, or tried a smaller step.
 enum class [[nodiscard]] StepError : std::uint8_t {
   evaluation_failed, ///< A function supplied by the user, such as a residual, failed.
-  /// The time step limit is so small that the time would not change in double precision.
+  /// The time step limit, or what failed steps have left of the size, is so small that the time
+  /// would not change in double precision.
   time_step_too_small,
   /// The nonlinear solver did not solve the equation of an implicit step, for whatever reason. That
-  /// can also be a failure of a function that it called.
+  /// can also be a failure of a function that it called. A smaller step may help, so
+  /// `TimeStepper::solve` never returns this: the smallest step ends with a `core::FatalError`.
   nonlinear_solve_failed,
 };
 
@@ -117,7 +119,22 @@ struct TimeStepperSettings {
   /// The steps before the end time, or before a time that a schedule asks for, are shorter if
   /// necessary: the last one, or the last two if that avoids one of less than half the size. A step
   /// can also be longer by a millionth, which is for rounding.
+  ///
+  /// After a failure, steps are smaller for a while, see `failed_step_factor`.
   double time_step = std::numeric_limits<double>::quiet_NaN();
+  /// Smallest step that is tried after a failure. If it fails too, the run ends with a
+  /// `core::FatalError`. 0 stands for a millionth of the size that the step would have without any
+  /// failure. With the value of `time_step`, no failed step is repeated.
+  ///
+  /// Steps that end at a given time, or that `TimeStepper::add_time_step_limit` asks for, can be
+  /// smaller.
+  double min_time_step = 0;
+  /// A step that fails is repeated with this fraction of its size, which is at most 0.9. The
+  /// default is that of ARKODE, a part of SUNDIALS.
+  double failed_step_factor = 0.25;
+  /// After a failure, each step may be larger than the one before by this factor, until `time_step`
+  /// is reached. 1 keeps the smaller steps until the end of the run.
+  double step_growth = 1.2;
   Method method = Method::ssprk3; ///< How to get from one time to the next.
   /// Error of an unknown that is acceptable, as a fraction of its size. Together with
   /// `absolute_tolerance`, it tells the nonlinear solver of an implicit method how much each
@@ -133,6 +150,7 @@ struct StepStatistics {
   double time = 0; ///< The time of the state.
   double dt = 0;   ///< Size of the last step that was tried, or 0 before the first one.
   std::size_t step = 0;                          ///< Number of steps so far.
+  std::size_t rejected_steps = 0;                ///< How often a step was tried and failed.
   std::size_t explicit_residual_evaluations = 0; ///< How often the explicit residual was called.
   std::size_t time_step_limit_evaluations = 0;   ///< How often the time step limit was called.
   std::size_t implicit_residual_evaluations = 0; ///< How often the implicit residual was called.
@@ -146,6 +164,11 @@ struct StepStatistics {
 ///
 /// The first form is for explicit methods, the second for implicit ones. Add the
 /// functions that make up the equation, then connect the stepper to the registry.
+///
+/// If a step fails, for example because a density gets negative or the nonlinear solver does not
+/// converge, the stepper goes back to the state before it and takes a smaller step. The next steps
+/// grow back slowly. So the functions of a step can be called again for an earlier time than
+/// before. All counters in `statistics()` include failed tries.
 ///
 /// The registry refers to the stepper, so it stays at its place in memory: it can be neither
 /// copied nor moved. The size of the layout may change between two calls of `solve`.
@@ -163,7 +186,8 @@ public:
   /// @param layout Size of the state.
   /// @throws core::FatalError if a time is missing or not finite, if the end is before the start,
   ///   or if the time step is not positive or too small to change the time, or
-  ///   if a tolerance is negative or not finite, or the absolute one 0.
+  ///   if a tolerance is negative or not finite, or the absolute one 0, or if the smallest step,
+  ///   the factor after a failure or the growth is outside of its range.
   TimeStepper(const TimeStepperSettings& settings, const layout_type& layout)
       : settings_(settings), layout_(layout) {
     if (!std::isfinite(settings.start_time) || !std::isfinite(settings.end_time) ||
@@ -181,6 +205,15 @@ public:
         !std::isfinite(settings.absolute_tolerance) || settings.absolute_tolerance <= 0) {
       core::fatal("the tolerances have to be finite, the relative one not negative, and the "
                   "absolute one positive");
+    }
+    if (!(settings.min_time_step >= 0 && settings.min_time_step <= settings.time_step)) {
+      core::fatal("the smallest time step has to be between 0 and the time step");
+    }
+    if (!(settings.failed_step_factor > 0 && settings.failed_step_factor <= 0.9)) {
+      core::fatal("the factor for a failed step has to be positive and at most 0.9");
+    }
+    if (!(settings.step_growth >= 1 && std::isfinite(settings.step_growth))) {
+      core::fatal("the growth of the steps has to be at least 1, and finite");
     }
   }
 
@@ -380,8 +413,9 @@ public:
 
   /// Adds a function that runs after every step, and may change the new state.
   ///
-  /// It runs after the functions for the last stage. If it fails, the step does not count, and the
-  /// state is the one before the step. `statistics()` does not count the step yet when it runs.
+  /// It runs after the functions for the last stage. If it fails, the step does not count, and a
+  /// smaller one is tried from the state before it. `statistics()` does not count the step yet when
+  /// it runs.
   ///
   /// If there are several functions, they run in the order in which they were added, all of them
   /// also after a failure of one.
@@ -407,7 +441,8 @@ public:
   /// step, which ends at one of them. Times after the end time are ignored.
   ///
   /// If several functions are due, they run in the order in which they were added, all of them also
-  /// after a failure of one. A failure ends the run after the step.
+  /// after a failure of one. A failure ends the run after the step. The step is not repeated, as
+  /// the functions have already seen the new state, and may have written it to a file.
   ///
   /// ```cpp
   /// stepper.add_postprocessor(write_file, core::EverySteps(100));
@@ -437,7 +472,7 @@ public:
   template <class Registry>
   void create_storage([[maybe_unused]] Registry& registry) {
     // An explicit method needs the state of a stage and its time derivative. For an implicit one,
-    // see step_backward_euler.
+    // see try_backward_euler.
     const std::size_t count = settings_.method == Method::ssprk3 ? 2 : 5;
     work_.reserve(count);
     while (work_.size() < count) {
@@ -449,20 +484,27 @@ public:
   ///
   /// Each call starts at the start time, also after a failure, so set `u` again before the next one.
   ///
+  /// A step that fails is repeated with a smaller size. This does not help if a function fails for
+  /// a state that was already accepted: the first stage of an explicit method, the error weights,
+  /// the time step limit, or a function of `add_postprocessor`. Then the run ends at once. To find
+  /// a bad state while the step can still be repeated, check it in `add_step_postprocessor`.
+  ///
   /// @param[in,out] u The state at the start time, which becomes that at the end time. After a
-  ///   failure, it is the one after the last good step, at `statistics().time`.
-  /// @return A failure on all ranks if a function failed on one of them. The first of the ranks
-  ///   where it failed returns the message of the function, and all others name that rank. Also a
-  ///   failure if the time step limit is too small for the time to advance, or if the nonlinear
-  ///   solver does not solve the equation of a step.
-  /// @throws core::FatalError before the first step, if the method needs a function that was not
-  ///   added, or if the stepper was not connected to the registry.
+  ///   failure or a fatal error in a step, it is the one after the last good step, at
+  ///   `statistics().time`.
+  /// @return A failure on all ranks if a function failed on one of them for an accepted state. The
+  ///   first of the ranks where it failed returns the message of the function, and all others name
+  ///   that rank. Also a failure if the time step limit is too small for the time to advance.
+  /// @throws core::FatalError on all ranks, if a step also fails with the smallest size, with the
+  ///   message of the last failure. Before the first step, if the method needs a function that was
+  ///   not added, or if the stepper was not connected to the registry.
   /// @pre `u` has the layout of the stepper, and `ansatz::core::MemoryRegistry::allocate` was
   ///   called.
   core::Result<void, StepError> solve(V& u) {
     check_ready();
     statistics_ = {.time = settings_.start_time};
     time_rest_ = 0;
+    reduced_step_ = std::numeric_limits<double>::infinity();
     if (auto result = run_scheduled(u); !result) return result;
     while (statistics_.time < settings_.end_time) {
       PlannedStep planned{};
@@ -490,6 +532,9 @@ private:
     /// Asks its schedule.
     std::function<core::ScheduleAnswer(const StepStatistics&)> ask;
   };
+
+  /// How much longer than allowed a step may be, as a fraction of its size.
+  static constexpr double rounding = 1e-6;
 
   /// Where the next step ends.
   struct PlannedStep {
@@ -576,7 +621,6 @@ private:
     const double target = requested_time_ < latest ? requested_time_ : end;
     const double remaining = (target - time) - time_rest_;
     // The times are rounded, so the step may have to be a little longer than the others.
-    constexpr double rounding = 1e-6;
     if (remaining <= largest * (1 + rounding)) {
       return {.dt = remaining, .time = target, .time_rest = 0};
     }
@@ -625,38 +669,39 @@ private:
     return explicit_residual_(t, u, u_dot);
   }
 
-  /// Starts a step: evaluates the time step limit for the state, and decides on the size of the
-  /// step.
+  /// Computes what the method needs from the state at the start of a step, whatever its size.
   ///
   /// @param u The state.
-  /// @param evaluated Whether what the method computed for the same state succeeded on this rank.
-  ///   It shares its message with the limit.
-  /// @param planned Receives the size of the step, and the time after it.
-  /// @return Whether all succeeded on all ranks.
-  core::Result<void, StepError> start_step(const V& u, EvaluationResult evaluated,
-                                           PlannedStep& planned) {
-    double largest = settings_.time_step;
-    if (!time_step_limit_) {
-      if (auto result = agree(std::move(evaluated)); !result) return result;
-    } else {
-      ++statistics_.time_step_limit_evaluations;
-      double limit = std::numeric_limits<double>::infinity();
-      auto result = std::move(evaluated).and_also([&] { return limit_step(u, limit); });
-      const bool failed = !result;
-      // The largest of the negative limits, and whether there is a failure on any rank.
-      std::array numbers{failed ? 0.0 : -limit, failed ? 1.0 : 0.0};
-      const auto& communication = layout_.context().communication();
-      core::detail::check_in_step(communication, core::detail::Step::maximum);
-      communication.max(numbers);
-      if (numbers[1] > 0) return agree(std::move(result));
-      largest = std::min(largest, -numbers[0]);
+  /// @return Whether it succeeded on this rank.
+  EvaluationResult evaluate_start(const V& u) {
+    switch (settings_.method) {
+    case Method::ssprk3: return evaluate_here(statistics_.time, u, work_[1]);
+    case Method::backward_euler: return weigh(u, work_[1]);
     }
-    planned = plan_step(largest);
-    statistics_.dt = planned.dt;
-    if (planned.time > statistics_.time) return core::ok();
-    return core::recoverable(StepError::time_step_too_small,
-                             std::format("a step of {} does not change the time {}", planned.dt,
-                                         statistics_.time));
+    std::unreachable();
+  }
+
+  /// Starts a step: evaluates what the method needs from the state, and the time step limit, which
+  /// share their message.
+  ///
+  /// @param u The state.
+  /// @param[in,out] largest The largest step that is allowed, which the limit may reduce.
+  /// @return Whether all succeeded on all ranks.
+  core::Result<void, StepError> start_step(const V& u, double& largest) {
+    EvaluationResult evaluated = evaluate_start(u);
+    if (!time_step_limit_) return agree(std::move(evaluated));
+    ++statistics_.time_step_limit_evaluations;
+    double limit = std::numeric_limits<double>::infinity();
+    auto result = std::move(evaluated).and_also([&] { return limit_step(u, limit); });
+    const bool failed = !result;
+    // The largest of the negative limits, and whether there is a failure on any rank.
+    std::array numbers{failed ? 0.0 : -limit, failed ? 1.0 : 0.0};
+    const auto& communication = layout_.context().communication();
+    core::detail::check_in_step(communication, core::detail::Step::maximum);
+    communication.max(numbers);
+    if (numbers[1] > 0) return agree(std::move(result));
+    largest = std::min(largest, -numbers[0]);
+    return core::ok();
   }
 
   /// Calls the time step limit on this rank, and checks what it says.
@@ -722,15 +767,63 @@ private:
     return core::ok();
   }
 
-  /// Takes one step.
+  /// Takes one step, and tries smaller ones after a failure.
+  ///
+  /// The ranks know the same numbers and agree on each failure, so all of them decide the same.
   ///
   /// @param u The state, which stays as it is after a failure.
   /// @param planned Receives the size of the step, and the time after it.
-  /// @return Whether it succeeded.
+  /// @return A failure if no smaller step can help.
+  /// @throws core::FatalError if the smallest step fails.
   core::Result<void, StepError> step(V& u, PlannedStep& planned) {
+    double largest = settings_.time_step;
+    if (auto result = start_step(u, largest); !result) return result;
+    // Relative to the step without failures, so that a run cannot creep on with ever smaller ones.
+    const double smallest =
+        settings_.min_time_step > 0 ? settings_.min_time_step : 1e-6 * plan_step(largest).dt;
+    planned = plan_step(std::min(largest, reduced_step_));
+    statistics_.dt = planned.dt;
+    if (!(planned.time > statistics_.time)) {
+      return core::recoverable(StepError::time_step_too_small,
+                               std::format("a step of {} does not change the time {}", planned.dt,
+                                           statistics_.time));
+    }
+    for (bool is_repeated = false;; is_repeated = true) {
+      auto result = try_step(u, planned, is_repeated);
+      if (result) break;
+      ++statistics_.rejected_steps;
+      if (planned.dt <= smallest * (1 + rounding)) give_up(result.error());
+      reduced_step_ = std::max(settings_.failed_step_factor * planned.dt, smallest);
+      planned = plan_step(std::min(largest, reduced_step_));
+      if (!(planned.time > statistics_.time)) give_up(result.error());
+      statistics_.dt = planned.dt;
+    }
+    // Also after a step that was short for another reason. Otherwise, steps that are halved to end
+    // at requested times would stay so.
+    reduced_step_ *= settings_.step_growth;
+    return core::ok();
+  }
+
+  /// Ends the run, as a step failed and there is no smaller one to try.
+  ///
+  /// @param failure What happened in the last try, whose size is in the statistics.
+  /// @throws core::FatalError Always.
+  [[noreturn]] void give_up(const core::Failure<StepError>& failure) const {
+    core::fatal(std::format("the step from the time {} failed, also with the smallest size {}: {}",
+                            statistics_.time, statistics_.dt, failure.message),
+                failure.where);
+  }
+
+  /// Tries a step of a given size, after `start_step`.
+  ///
+  /// @param u The state, which stays as it is after a failure.
+  /// @param planned The size of the step, and the time after it.
+  /// @param is_repeated Whether another size was tried from the same state.
+  /// @return Whether it succeeded on all ranks.
+  core::Result<void, StepError> try_step(V& u, const PlannedStep& planned, bool is_repeated) {
     switch (settings_.method) {
-    case Method::ssprk3: return step_ssprk3(u, planned);
-    case Method::backward_euler: return step_backward_euler(u, planned);
+    case Method::ssprk3: return try_ssprk3(u, planned, is_repeated);
+    case Method::backward_euler: return try_backward_euler(u, planned);
     }
     std::unreachable();
   }
@@ -746,16 +839,15 @@ private:
     return core::ok();
   }
 
-  /// Takes one step with `Method::backward_euler`.
+  /// Tries a step with `Method::backward_euler`.
   ///
   /// @param u The state, which stays as it is after a failure.
-  /// @param planned Receives the size of the step, and the time after it.
-  /// @return Whether it succeeded.
-  core::Result<void, StepError> step_backward_euler(V& u, PlannedStep& planned) {
+  /// @param planned The size of the step, and the time after it.
+  /// @return Whether it succeeded on all ranks.
+  core::Result<void, StepError> try_backward_euler(V& u, const PlannedStep& planned) {
     V& next = work_[0];
-    V& weights = work_[1];
+    const V& weights = work_[1]; // from evaluate_start
     V& residual_scale = work_[2];
-    if (auto result = start_step(u, weigh(u, weights), planned); !result) return result;
     if (residual_scale_) {
       auto scaled = agree(residual_scale_(planned.dt, u, weights, residual_scale));
       if (!scaled) return scaled;
@@ -779,18 +871,21 @@ private:
     return finish_step(planned.time, next, u);
   }
 
-  /// Takes one step with `Method::ssprk3`.
+  /// Tries a step with `Method::ssprk3`.
   ///
   /// @param u The state, which stays as it is after a failure.
-  /// @param planned Receives the size of the step, and the time after it.
-  /// @return Whether it succeeded.
-  core::Result<void, StepError> step_ssprk3(V& u, PlannedStep& planned) {
+  /// @param planned The size of the step, and the time after it.
+  /// @param is_repeated Whether another size was tried from the same state.
+  /// @return Whether it succeeded on all ranks.
+  core::Result<void, StepError> try_ssprk3(V& u, const PlannedStep& planned, bool is_repeated) {
     const auto number = [](double x) { return static_cast<value_type>(x); };
     V& stage = work_[0];
-    V& u_dot = work_[1];
+    V& u_dot = work_[1]; // that of u, from evaluate_start
 
     const double t = statistics_.time;
-    if (auto result = start_step(u, evaluate_here(t, u, u_dot), planned); !result) return result;
+    if (is_repeated) { // u_dot may be that of a later stage
+      if (auto result = evaluate(t, u, u_dot); !result) return result;
+    }
     const double dt = planned.dt;
     stage = u + number(dt) * u_dot;
     if (auto result = postprocess(stage_postprocessors_, planned.time, stage); !result) {
@@ -814,6 +909,9 @@ private:
   /// What the time in the statistics lost to rounding: the exact sum of all steps is
   /// `statistics_.time + time_rest_`.
   double time_rest_ = 0;
+  /// The largest step that is allowed after a failure. It grows back with each step, beyond the
+  /// time step in the settings. Infinity if nothing failed so far.
+  double reduced_step_ = std::numeric_limits<double>::infinity();
   /// The first time that a schedule asks for, or infinity.
   double requested_time_ = std::numeric_limits<double>::infinity();
   /// Computes the time derivative. Empty if it was not added.

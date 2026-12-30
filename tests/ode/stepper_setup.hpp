@@ -40,6 +40,21 @@ std::string fatal_message(F f) {
   return "";
 }
 
+// How a run failed: with a result, or with a fatal error if no smaller step was left.
+struct FailedRun {
+  std::string message;
+  bool is_fatal;
+};
+template <class V>
+FailedRun failed_run(ansatz::ode::TimeStepper<V>& stepper, V& u) {
+  std::string returned;
+  const std::string thrown = fatal_message([&] {
+    if (const auto result = stepper.solve(u); !result) { returned = result.error().message; }
+  });
+  return thrown.empty() ? FailedRun{.message = returned, .is_fatal = false}
+                        : FailedRun{.message = thrown, .is_fatal = true};
+}
+
 // The residual u' = f(t, u) for each number on its own.
 template <class T, class F>
 auto entrywise(F f) {
