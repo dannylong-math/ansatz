@@ -17,6 +17,7 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -64,15 +65,34 @@ std::vector<double> reference(const std::vector<double>& sizes) {
   return u;
 }
 
-enum class Function { none, residual, jvp_setup, jvp, error_weights, residual_scale, limit, step };
+enum class Function {
+  none,
+  residual,
+  jvp_setup,
+  jvp,
+  error_weights,
+  residual_scale,
+  limit,
+  step,
+  update_state,
+  update_shift,
+  precondition
+};
 
-// Where one function reports failures, after it did all its work: from a call on, and for steps
-// that are too long.
+// Where one function reports failures, after it did all its work: from a call on, for steps that
+// are too long, and when the preconditioner is too old.
 struct Fault {
   Function function = Function::none;
   int rank = 0;
   int call = 0;
   double above_dt = -1;
+  std::size_t from_age = 0;
+};
+
+// Always due, or never.
+struct Due {
+  bool is_always;
+  [[nodiscard]] bool is_due(const ode::StepStatistics&) const { return is_always; }
 };
 
 // The equation on a ring that is divided among the ranks. Every function exchanges messages.
@@ -131,6 +151,7 @@ class DividedRing {
           if (stepper.statistics().step > 0) { sizes.push_back(stepper.statistics().dt); }
           return core::ok();
         })
+        .add_preconditioner(diagonal_, Due{fault.from_age == 0}, Due{fault.from_age == 0})
         .add_nonlinear_solver(newton_);
     ring_.connect(gmres_);
     ring_.connect(newton_);
@@ -149,6 +170,27 @@ class DividedRing {
   [[nodiscard]] int rank() const { return ring_.rank(); }
 
  private:
+  // Ignores the neighbors, but waits for them.
+  struct Diagonal {
+    ode::EvaluationResult update_state(double, const Vector& state, const Vector& u_dot) {
+      state.refresh_ghosts();
+      u_dot.refresh_ghosts();
+      return ring.check(Function::update_state);
+    }
+    ode::EvaluationResult update_shift(double new_shift) {
+      shift = new_shift;
+      std::ignore = ring.u.norm();  // needs all ranks
+      return ring.check(Function::update_shift);
+    }
+    ode::EvaluationResult apply(const Vector& r, Vector& z) {
+      r.refresh_ghosts();
+      z = 1 / (1 + shift) * r;
+      return ring.check(Function::precondition);
+    }
+    DividedRing& ring;
+    double shift = 0;
+  };
+
   // A value with those of the entries before and after it.
   [[nodiscard]] std::array<double, 3> around(const Vector& vector, std::size_t i) const {
     const int entry = own_[i / components];
@@ -161,7 +203,8 @@ class DividedRing {
 
   ode::EvaluationResult check(Function called) {
     if (called == fault_.function and ++calls_ >= fault_.call and rank() == fault_.rank and
-        stepper.statistics().dt > fault_.above_dt) {
+        stepper.statistics().dt > fault_.above_dt and
+        stepper.statistics().steps_since_state_update >= fault_.from_age) {
       return core::recoverable(core::EvaluationError::invalid_state, "negative density");
     }
     return core::ok();
@@ -172,6 +215,7 @@ class DividedRing {
   std::vector<int> local_;  // and then those of its ghosts
   Fault fault_;
   int calls_ = 0;  // of the function that fails
+  Diagonal diagonal_{.ring = *this};
   linalg::Gmres<Vector> gmres_{{.start_from_zero = true}, ring_.layout()};
   nonlin::NewtonSolver<Vector> newton_{{}, ring_.layout()};
 
@@ -197,54 +241,72 @@ const suite<"implicit steps on several ranks"> implicit_steps_mpi_suite = [] {
         divided.expect_state();
       } | std::vector{false, true};
 
-  tag("fn:ansatz::ode::TimeStepper::solve") / "all ranks see a failure in an implicit step"_test =
-      [](Function function) {
-        // The solver calls these several times in each step, and the others are called once.
-        const bool is_of_solver =
-            function == Function::residual or function == Function::jvp_setup or function == Function::jvp;
-        const int last_call = is_of_solver ? 9 : 3;
-        const int last_rank = core::comm::Mpi().size() - 1;
-        for (const int bad_rank : std::set{0, last_rank}) {
-          for (const int call : {1, last_call}) {
-            DividedRing divided(false, {.function = function, .rank = bad_rank, .call = call});
-            // It also fails for each smaller step.
-            const FailedRun run = failed_run(divided.stepper, divided.u);
-            const bool is_at_start =
-                function == Function::error_weights or function == Function::limit;
-            expect(that % run.is_fatal == not is_at_start)
-                << "bad_rank=" << bad_rank << "call=" << call;
-            const std::string expected =
-                divided.rank() == bad_rank ? "negative density" : "rank " + std::to_string(bad_rank);
-            expect(run.message.contains(expected)) << run.message;
-            const ode::StepStatistics& statistics = divided.stepper.statistics();
-            expect(is_same(static_cast<double>(statistics.step)));
-            expect(is_same(static_cast<double>(statistics.implicit_residual_evaluations)));
-            expect(that % statistics.time == static_cast<double>(statistics.step) * settings.time_step);
-            if (not is_of_solver) { expect(that % statistics.step == static_cast<std::size_t>(call - 1)); }
-            divided.expect_state();
-          }
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "all ranks see a failure in an implicit step"_test = [](Function function) {
+    // The solver calls these several times in each step, and the others are called once.
+    const bool is_of_solver = function == Function::residual or function == Function::jvp_setup or
+                              function == Function::jvp or function == Function::precondition;
+    const int last_call = is_of_solver ? 9 : 3;
+    const int last_rank = core::comm::Mpi().size() - 1;
+    for (const int bad_rank : std::set{0, last_rank}) {
+      for (const int call : {1, last_call}) {
+        DividedRing divided(false, {.function = function, .rank = bad_rank, .call = call});
+        // It also fails for each smaller step.
+        const FailedRun run = failed_run(divided.stepper, divided.u);
+        const bool is_at_start = function == Function::error_weights or function == Function::limit;
+        expect(that % run.is_fatal == not is_at_start)
+            << "bad_rank=" << bad_rank << "call=" << call;
+        const std::string expected =
+            divided.rank() == bad_rank ? "negative density" : "rank " + std::to_string(bad_rank);
+        expect(run.message.contains(expected)) << run.message;
+        const ode::StepStatistics& statistics = divided.stepper.statistics();
+        expect(is_same(static_cast<double>(statistics.step)));
+        expect(is_same(static_cast<double>(statistics.implicit_residual_evaluations)));
+        expect(that % statistics.time == static_cast<double>(statistics.step) * settings.time_step);
+        if (not is_of_solver) {
+          expect(that % statistics.step == static_cast<std::size_t>(call - 1));
         }
-      } | std::vector{Function::residual, Function::jvp_setup, Function::jvp, Function::error_weights,
-                      Function::residual_scale, Function::limit, Function::step};
+        divided.expect_state();
+      }
+    }
+  } | std::vector{Function::residual,      Function::jvp_setup,      Function::jvp,
+                  Function::error_weights, Function::residual_scale, Function::limit,
+                  Function::step,          Function::update_state,   Function::update_shift,
+                  Function::precondition};
 
   tag("fn:ansatz::ode::TimeStepper::solve") /
-      "all ranks repeat an implicit step that failed on one"_test =
-      [](Function function) {
-        const int last_rank = core::comm::Mpi().size() - 1;
-        for (const int bad_rank : std::set{0, last_rank}) {
-          DividedRing divided(false, {.function = function, .rank = bad_rank, .above_dt = 0.1});
-          expect(static_cast<bool>(divided.stepper.solve(divided.u)))
-              << "bad_rank=" << bad_rank << fatal;
-          const ode::StepStatistics& statistics = divided.stepper.statistics();
-          expect(that % statistics.time == 1.0);
-          expect(that % statistics.rejected_steps > 1U) << "when the steps have grown again";
-          expect(is_same(static_cast<double>(statistics.step)));
-          expect(is_same(static_cast<double>(statistics.rejected_steps)));
-          expect(is_same(static_cast<double>(statistics.implicit_residual_evaluations)));
-          divided.expect_state();
-        }
-      } |
-      std::vector{Function::residual, Function::jvp_setup, Function::jvp, Function::residual_scale,
-                  Function::step};
+      "all ranks repeat an implicit step that failed on one"_test = [](Function function) {
+    const int last_rank = core::comm::Mpi().size() - 1;
+    for (const int bad_rank : std::set{0, last_rank}) {
+      DividedRing divided(false, {.function = function, .rank = bad_rank, .above_dt = 0.1});
+      expect(static_cast<bool>(divided.stepper.solve(divided.u)))
+          << "bad_rank=" << bad_rank << fatal;
+      const ode::StepStatistics& statistics = divided.stepper.statistics();
+      expect(that % statistics.time == 1.0);
+      expect(that % statistics.rejected_steps > 1U) << "when the steps have grown again";
+      expect(is_same(static_cast<double>(statistics.step)));
+      expect(is_same(static_cast<double>(statistics.rejected_steps)));
+      expect(is_same(static_cast<double>(statistics.implicit_residual_evaluations)));
+      divided.expect_state();
+    }
+  } | std::vector{Function::residual,       Function::jvp_setup,   Function::jvp,
+                  Function::residual_scale, Function::step,        Function::update_state,
+                  Function::update_shift,   Function::precondition};
+
+  tag("fn:ansatz::ode::TimeStepper::add_preconditioner") /
+      "all ranks update a preconditioner that is too old for one"_test = [](Function function) {
+    const int last_rank = core::comm::Mpi().size() - 1;
+    for (const int bad_rank : std::set{0, last_rank}) {
+      DividedRing divided(false, {.function = function, .rank = bad_rank, .from_age = 3});
+      expect(static_cast<bool>(divided.stepper.solve(divided.u)))
+          << "bad_rank=" << bad_rank << fatal;
+      const ode::StepStatistics& statistics = divided.stepper.statistics();
+      expect(that % divided.sizes == std::vector<double>(8, 0.125)) << "no smaller step";
+      expect(that % statistics.rejected_steps == 2U) << "in the fourth and the seventh step";
+      expect(that % statistics.state_updates == 3U);
+      expect(that % statistics.shift_updates == 3U);
+      divided.expect_state();
+    }
+  } | std::vector{Function::residual, Function::jvp_setup, Function::jvp, Function::precondition};
 };
 }  // namespace

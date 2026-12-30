@@ -150,7 +150,8 @@ struct StepStatistics {
   double time = 0; ///< The time of the state.
   double dt = 0;   ///< Size of the last step that was tried, or 0 before the first one.
   std::size_t step = 0;                          ///< Number of steps so far.
-  std::size_t rejected_steps = 0;                ///< How often a step was tried and failed.
+  /// How often a step was tried and failed, also if it was then repeated with the same size.
+  std::size_t rejected_steps = 0;
   std::size_t explicit_residual_evaluations = 0; ///< How often the explicit residual was called.
   std::size_t time_step_limit_evaluations = 0;   ///< How often the time step limit was called.
   std::size_t implicit_residual_evaluations = 0; ///< How often the implicit residual was called.
@@ -428,7 +429,11 @@ public:
   ///
   /// The stepper updates it before a solve, for the state at the start of the step with a time
   /// derivative of 0, from which the solver starts. It does so in the first step, and then when a
-  /// schedule is due. The solver has no part in this, so a schedule of its own, such as that of
+  /// schedule is due. In addition, if the solver fails with a preconditioner for an earlier state,
+  /// another time or another shift, the stepper updates it, and solves again with the same size of
+  /// the step. Only if this fails too, it takes a smaller step, with an update before each try.
+  ///
+  /// The solver has no part in this, so a schedule of its own, such as that of
   /// `ansatz::nonlin::NewtonSolver::set_refresh_schedule`, does not matter here.
   ///
   /// The schedules get the statistics with the size of the step to come. All ranks have to get the
@@ -661,6 +666,9 @@ private:
     std::function<bool(const StepStatistics&)> is_shift_due; ///< Asks the schedule for the shift.
     bool is_missing = true; ///< Whether both are due, whatever the schedules say.
     double last_shift = 0;  ///< The shift of the last update.
+    double last_time = 0;   ///< The time of the last update of the state.
+    /// Whether a solve of this step failed with an old preconditioner.
+    bool is_suspect = false;
   };
 
   /// Where the next step ends.
@@ -981,8 +989,21 @@ private:
   /// @param planned The size of the first try, and the time after it.
   void ask_for_state_update(const PlannedStep& planned) {
     if (!implicit_.precondition) return;
+    updates_.is_suspect = false;
     compare_shift(planned);
     if (updates_.is_state_due(statistics_) && updates_.state) updates_.is_missing = true;
+  }
+
+  /// Tells whether the preconditioner was updated for another try than this one.
+  ///
+  /// @param planned The size of the step, and the time after it.
+  /// @return Whether an update can change it.
+  [[nodiscard]] bool is_preconditioner_old(const PlannedStep& planned) const {
+    // The same time is not enough: a failed step may have ended where this one does.
+    const bool is_state_old =
+        updates_.state &&
+        (statistics_.steps_since_state_update > 0 || updates_.last_time != planned.time);
+    return is_state_old || (updates_.shift && updates_.last_shift != 1 / planned.dt);
   }
 
   /// Calls the updates of the preconditioner that are due before a try.
@@ -995,6 +1016,7 @@ private:
     if (!implicit_.precondition) return core::ok();
     compare_shift(planned);
     const bool is_shift_due = updates_.is_shift_due(statistics_);
+    if (updates_.is_suspect && is_preconditioner_old(planned)) updates_.is_missing = true;
     if (updates_.is_missing) return update_preconditioner(u, planned, true);
     if (is_shift_due) return update_preconditioner(u, planned, false);
     return core::ok();
@@ -1029,6 +1051,7 @@ private:
     }
     updates_.is_missing = false;
     updates_.last_shift = shift;
+    if (updates_state) updates_.last_time = planned.time;
     statistics_.shift_ratio_since_update = 1;
     if (updates_state) statistics_.steps_since_state_update = 0;
     return core::ok();
@@ -1053,7 +1076,29 @@ private:
     auto updated = update_preconditioner_if_due(u, planned);
     if (!updated) return updated;
 
+    auto solved = solve_step(u, planned);
+    if (!solved && implicit_.precondition && is_preconditioner_old(planned)) {
+      // The preconditioner may be the reason. Smaller steps get a new one at once, so only one try
+      // in each step takes two solves.
+      updates_.is_suspect = true;
+      ++statistics_.rejected_steps;
+      updated = update_preconditioner(u, planned, true);
+      if (!updated) return updated;
+      solved = solve_step(u, planned);
+    }
+    if (!solved) return solved;
+    return finish_step(planned.time, next, u);
+  }
+
+  /// Solves the equation of a step with `Method::backward_euler`, with the scales in `work_[1]` and
+  /// `work_[2]`.
+  ///
+  /// @param u The state at the start of the step, which is the guess.
+  /// @param planned The size of the step, and the time after it.
+  /// @return Whether it succeeded on all ranks. The solution is in `work_[0]`.
+  core::Result<void, StepError> solve_step(const V& u, const PlannedStep& planned) {
     // After a failure, the solver leaves any state behind, so it does not work on that of the user.
+    V& next = work_[0];
     next = u;
     detail::PreconditionedStepEquation<V> equation{{.functions = implicit_,
                                                     .time = planned.time,
@@ -1061,12 +1106,11 @@ private:
                                                     .start = u,
                                                     .u_dot = work_[3],
                                                     .work = work_[4]}};
-    auto solved = solve_nonlinear_(equation, next, weights, residual_scale, statistics_);
+    auto solved = solve_nonlinear_(equation, next, work_[1], work_[2], statistics_);
     statistics_.implicit_residual_evaluations += equation.counts.residual;
     statistics_.jvp_setup_evaluations += equation.counts.jvp_setup;
     statistics_.jvp_evaluations += equation.counts.jvp;
-    if (!solved) return solved;
-    return finish_step(planned.time, next, u);
+    return solved;
   }
 
   /// Tries a step with `Method::ssprk3`.

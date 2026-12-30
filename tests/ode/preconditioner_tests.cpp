@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -60,7 +61,8 @@ struct Inverse {
   ode::EvaluationResult update_shift(double new_shift) {
     shift = new_shift;
     shifts.push_back(new_shift);
-    return core::ok();
+    if (shift >= smallest_shift) { return core::ok(); }
+    return core::recoverable(core::EvaluationError::inner_solve_failed, "singular");
   }
   ode::EvaluationResult apply(const Vector& r, Vector& z) const {
     expect(that % shift > 0.0) << "or it was never updated";
@@ -72,6 +74,7 @@ struct Inverse {
 
   std::array<double, 2> slopes{};
   double shift = 0;
+  double smallest_shift = 0;  // for which it works
   std::vector<double> times;
   std::vector<double> starts;
   std::vector<double> shifts;
@@ -211,6 +214,256 @@ const suite<"preconditioner"> preconditioner_suite = [] {
            statistics.nonlinear_iterations);
     expect(that % sum(linear, statistics.linear_iterations_last_step) ==
            statistics.linear_iterations);
+  };
+
+  tag("fn:ansatz::ode::StepStatistics") /
+      "counts the age of the state, whatever happens to the shift"_test = [] {
+    Inverse inverse;
+    const Run run({.end_time = 1, .time_step = 0.125, .method = backward_euler},
+                  [&](Stepper& stepper) {
+                    stepper.add_preconditioner(inverse, ode::UpdateStateIfOutdated{.max_age = 4},
+                                               core::Always());
+                  });
+    expect(that % inverse.times == std::vector{0.125, 0.625});
+    expect(that % inverse.shifts.size() == 8U);
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_preconditioner") /
+      "calls only the updates that there are"_test = [] {
+    struct Jacobi {
+      ode::EvaluationResult apply(const Vector& r, Vector& z) {
+        ++calls;
+        z = r;
+        return core::ok();
+      }
+      int calls = 0;
+    };
+    Jacobi fixed;
+    const Run run(one_step, [&](Stepper& stepper) { stepper.add_preconditioner(fixed); });
+    expect(that % fixed.calls > 0);
+    expect(that % run.stepper.statistics().state_updates == 0U);
+    expect(that % run.stepper.statistics().shift_updates == 0U);
+
+    struct WithShift : Jacobi {
+      ode::EvaluationResult update_shift(double) { return core::ok(); }
+    };
+    WithShift with_shift;
+    const Run shifted(long_run, [&](Stepper& stepper) { stepper.add_preconditioner(with_shift); });
+    expect(that % shifted.stepper.statistics().state_updates == 0U);
+    expect(that % shifted.stepper.statistics().shift_updates == 1U)
+        << "there is no state that gets old";
+  };
+
+  // A solver that gives up with an old preconditioner, as if that did not converge.
+  tag("fn:ansatz::ode::TimeStepper::add_preconditioner") /
+      "after a failed solve, updates an old one and repeats the step with the same size"_test = [] {
+    Inverse inverse;
+    std::vector<double> sizes;
+    const Run run({.end_time = 1, .time_step = 0.125, .method = backward_euler}, [&](Stepper&
+                                                                                         stepper) {
+      stepper.add_preconditioner(inverse, Never(), Never())
+          .add_jvp_setup([&](double t, const Vector&, const Vector&) -> ode::EvaluationResult {
+            if (t - inverse.times.back() < 0.3) { return core::ok(); }
+            return core::recoverable(core::EvaluationError::inner_solve_failed, "too old");
+          })
+          .add_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+            sizes.push_back(stepper.statistics().dt);
+            return core::ok();
+          });
+    });
+    expect(that % inverse.times == std::vector{0.125, 0.5, 0.875});
+    expect(that % inverse.shifts == std::vector{8.0, 8.0, 8.0});
+    expect(that % run.stepper.statistics().rejected_steps == 2U);
+    expect(that % run.stepper.statistics().step == 8U);
+    sizes.erase(sizes.begin());
+    expect(that % sizes == std::vector<double>(8, 0.125));
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "reduces the step if a new preconditioner does not help"_test = [] {
+    Inverse inverse;
+    std::vector<double> tried;
+    const Run run(
+        {.end_time = 1, .time_step = 0.125, .method = backward_euler}, [&](Stepper& stepper) {
+          stepper.add_preconditioner(inverse).add_jvp_setup(
+              [&](double, const Vector&, const Vector&) -> ode::EvaluationResult {
+                const ode::StepStatistics& statistics = stepper.statistics();
+                if (statistics.step != 2 or statistics.dt < 0.03) { return core::ok(); }
+                tried.push_back(statistics.dt);
+                return core::recoverable(core::EvaluationError::invalid_state, "negative density");
+              });
+        });
+    expect(that % tried == std::vector{0.125, 0.125, 0.03125});
+    // The start, the update after the failure, and then one before each smaller size, for its time.
+    expect(that % inverse.times.size() >= 4U) << fatal;
+    expect(that % inverse.times[1] == 0.375);
+    expect(that % inverse.times[2] == 0.28125);
+    expect(that % inverse.times[3] == 0.2578125);
+    expect(that % inverse.shifts.size() >= 4U) << fatal;
+    expect(that % inverse.shifts[1] == 8.0);
+    expect(that % inverse.shifts[2] == 32.0);
+    expect(that % inverse.shifts[3] == 128.0);
+    expect(that % run.stepper.statistics().rejected_steps == 3U);
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_preconditioner") /
+      "asks for the shift again if a step is repeated, but not for the state"_test = [] {
+    struct Counts {
+      int* asked;
+      [[nodiscard]] bool is_due(const ode::StepStatistics&) const {
+        ++*asked;
+        return false;
+      }
+    };
+    int state = 0;
+    int shift = 0;
+    Inverse inverse;
+    const Run run({.end_time = 1, .time_step = 0.125, .method = backward_euler}, [&](Stepper&
+                                                                                         stepper) {
+      stepper.add_preconditioner(inverse, Counts{&state}, Counts{&shift})
+          .add_step_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+            if (stepper.statistics().dt < 0.125) { return core::ok(); }
+            return core::recoverable(core::EvaluationError::invalid_state, "too long");
+          });
+    });
+    const auto steps = static_cast<int>(run.stepper.statistics().step);
+    const auto rejected = static_cast<int>(run.stepper.statistics().rejected_steps);
+    expect(that % rejected > 0);
+    expect(that % state == steps);
+    expect(that % shift == steps + rejected);
+  };
+
+  // The state was updated for the time after the step that failed, and works only for that.
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "after a failed solve, updates one for another time"_test = [] {
+    Inverse inverse;
+    const Run run(
+        {.end_time = 0.25, .time_step = 0.125, .method = backward_euler}, [&](Stepper& stepper) {
+          stepper.add_preconditioner(inverse)
+              .add_step_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+                if (stepper.statistics().dt < 0.125 or stepper.statistics().step > 0) {
+                  return core::ok();
+                }
+                return core::recoverable(core::EvaluationError::invalid_state, "too long");
+              })
+              .add_jvp_setup([&](double t, const Vector&, const Vector&) -> ode::EvaluationResult {
+                if (stepper.statistics().step > 0 or inverse.times.back() == t) {
+                  return core::ok();
+                }
+                return core::recoverable(core::EvaluationError::inner_solve_failed,
+                                         "for another time");
+              });
+        });
+    expect(that % inverse.times == std::vector{0.125, 0.03125});
+    expect(that % run.stepper.statistics().rejected_steps == 2U);
+  };
+
+  // The second step ends where the first one should have ended.
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "after a failed solve, updates one of an earlier step"_test = [] {
+    Inverse inverse;
+    const Run run(
+        {.end_time = 0.25, .time_step = 0.25, .failed_step_factor = 0.5, .method = backward_euler},
+        [&](Stepper& stepper) {
+          stepper.add_preconditioner(inverse)
+              .add_step_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+                if (stepper.statistics().dt < 0.25) { return core::ok(); }
+                return core::recoverable(core::EvaluationError::invalid_state, "too long");
+              })
+              .add_jvp_setup([&](double, const Vector&, const Vector&) -> ode::EvaluationResult {
+                if (stepper.statistics().steps_since_state_update == 0) { return core::ok(); }
+                return core::recoverable(core::EvaluationError::inner_solve_failed, "too old");
+              });
+        });
+    expect(that % inverse.times == std::vector{0.25, 0.25});
+    expect(that % inverse.starts[1] < inverse.starts[0]);
+    expect(that % run.stepper.statistics().step == 2U);
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::add_preconditioner") /
+      "an update that is due survives a failure before it"_test = [] {
+    Inverse inverse;
+    bool fails = true;
+    const Run run(
+        {.end_time = 1, .time_step = 0.125, .method = backward_euler}, [&](Stepper& stepper) {
+          stepper.add_preconditioner(inverse, core::EverySteps(4), Never())
+              .add_residual_scale([&](double dt, const Vector&, const Vector& weights,
+                                      Vector& scale) -> ode::EvaluationResult {
+                scale += dt * weights;
+                if (stepper.statistics().step != 4 or not fails) { return core::ok(); }
+                fails = false;
+                return core::recoverable(core::EvaluationError::invalid_state, "negative density");
+              });
+        });
+    expect(that % inverse.times.size() >= 2U) << fatal;
+    expect(that % inverse.times[0] == 0.125);
+    expect(that % inverse.times[1] == 0.53125) << "in the first try that gets there";
+  };
+
+  // Only the shift is due, and only once.
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "repeats an update that failed in a later step"_test = [] {
+    struct Once {
+      bool is_done = false;
+      [[nodiscard]] bool is_due(const ode::StepStatistics& statistics) {
+        return statistics.step == 2 and not std::exchange(is_done, true);
+      }
+    };
+    Inverse inverse;
+    const Run run({.end_time = 0.5, .time_step = 0.125, .method = backward_euler},
+                  [&](Stepper& stepper) {
+                    stepper.add_preconditioner(inverse, Never(), Once())
+                        .add_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+                          if (stepper.statistics().step == 2) { inverse.smallest_shift = 10; }
+                          return core::ok();
+                        });
+                  });
+    expect(that % inverse.shifts == std::vector{8.0, 8.0, 32.0});
+    expect(that % inverse.times == std::vector{0.125, 0.28125}) << "the state too";
+  };
+
+  // The solve fails with any shift but the right one.
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "after a failed solve, updates another shift"_test = [] {
+    struct WithShift {
+      ode::EvaluationResult update_shift(double new_shift) {
+        return inverse.update_shift(new_shift);
+      }
+      ode::EvaluationResult apply(const Vector& r, Vector& z) const { return inverse.apply(r, z); }
+      Inverse& inverse;
+    };
+    Inverse inverse;
+    WithShift with_shift{inverse};
+    const Run run(
+        {.end_time = 0.25, .time_step = 0.125, .method = backward_euler}, [&](Stepper& stepper) {
+          stepper.add_preconditioner(with_shift, Never(), Never())
+              .add_step_postprocessor([&](double, const Vector&) -> ode::EvaluationResult {
+                if (stepper.statistics().dt < 0.125) { return core::ok(); }
+                return core::recoverable(core::EvaluationError::invalid_state, "too long");
+              })
+              .add_jvp_setup([&](double, const Vector&, const Vector&) -> ode::EvaluationResult {
+                if (inverse.shift == 1 / stepper.statistics().dt) { return core::ok(); }
+                return core::recoverable(core::EvaluationError::inner_solve_failed, "wrong shift");
+              });
+        });
+    expect(that % inverse.shifts.size() >= 2U) << fatal;
+    expect(that % inverse.shifts[0] == 8.0);
+    expect(that % inverse.shifts[1] == 32.0) << "for the smaller step from the same state";
+    // One failure of the postprocessor, and one of the solver before each update but the first.
+    expect(that % run.stepper.statistics().rejected_steps == inverse.shifts.size());
+  };
+
+  tag("fn:ansatz::ode::TimeStepper::solve") /
+      "a failed update reduces the step, and is repeated"_test = [] {
+    Inverse fragile;
+    fragile.smallest_shift = 10;
+    const Run run(one_step,
+                  [&](Stepper& stepper) { stepper.add_preconditioner(fragile, Never(), Never()); });
+    expect(that % fragile.shifts.size() >= 2U) << fatal;
+    expect(that % fragile.shifts[0] == 4.0);
+    expect(that % fragile.shifts[1] == 16.0);
+    expect(that % fragile.times.size() == 2U) << "the state too, as nobody knows what was done";
+    expect(that % run.stepper.statistics().rejected_steps == 1U);
   };
 
   tag("fn:ansatz::ode::TimeStepper::add_preconditioner") / "rejects a second one"_test = [] {
