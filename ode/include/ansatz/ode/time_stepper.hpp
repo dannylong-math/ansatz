@@ -10,6 +10,24 @@
 /// // Set u to the state at the start time. Afterwards, it is the one at the end time.
 /// if (auto result = stepper.solve(u); !result) core::fatal(result.error().message);
 /// ```
+///
+/// An implicit method needs other functions, and a solver for the equation of each step:
+///
+/// ```cpp
+/// linalg::Gmres gmres({.start_from_zero = true}, layout);
+/// nonlin::NewtonSolver newton({}, layout);
+/// newton.add_linear_solver(gmres);
+///
+/// ode::TimeStepper stepper(
+///     {.end_time = 1.0, .time_step = 0.1, .method = ode::Method::backward_euler}, layout);
+/// stepper.add_implicit_residual(residual) // residual(t, u, u') = 0
+///     .add_jvp(jvp)                       // its derivative
+///     .add_nonlinear_solver(newton);
+/// registry.connect(gmres);
+/// registry.connect(newton);
+/// registry.connect(stepper);
+/// registry.allocate();
+/// ```
 #pragma once
 
 #include <ansatz/core/agree_on_failure.hpp>
@@ -20,6 +38,8 @@
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/core/vector.hpp>
 #include <ansatz/ode/callbacks.hpp>
+#include <ansatz/ode/nonlinear_solver.hpp>
+#include <ansatz/ode/step_equation.hpp>
 
 #include <algorithm>
 #include <array>
@@ -45,6 +65,10 @@ enum class Method : std::uint8_t {
   /// stability preserving: what a forward Euler step keeps, such as positive values, it keeps too,
   /// up to the same step size. Needs an explicit residual.
   ssprk3,
+  /// The implicit method of order 1 that takes the time derivative at the end of the step. It damps
+  /// what changes much faster than the step, so stability does not limit the step. Needs an
+  /// implicit residual, the products with its Jacobian, and a nonlinear solver.
+  backward_euler,
 };
 
 /// Name of a method, for logs.
@@ -54,6 +78,7 @@ enum class Method : std::uint8_t {
 [[nodiscard]] constexpr std::string_view to_string(Method method) noexcept {
   switch (method) {
   case Method::ssprk3: return "ssprk3";
+  case Method::backward_euler: return "backward_euler";
   }
   std::unreachable();
 }
@@ -63,6 +88,9 @@ enum class [[nodiscard]] StepError : std::uint8_t {
   evaluation_failed, ///< A function supplied by the user, such as a residual, failed.
   /// The time step limit is so small that the time would not change in double precision.
   time_step_too_small,
+  /// The nonlinear solver did not solve the equation of an implicit step, for whatever reason. That
+  /// can also be a failure of a function that it called.
+  nonlinear_solve_failed,
 };
 
 /// Name of an error, for logs.
@@ -73,6 +101,7 @@ enum class [[nodiscard]] StepError : std::uint8_t {
   switch (error) {
   case StepError::evaluation_failed: return "evaluation_failed";
   case StepError::time_step_too_small: return "time_step_too_small";
+  case StepError::nonlinear_solve_failed: return "nonlinear_solve_failed";
   }
   std::unreachable();
 }
@@ -90,6 +119,13 @@ struct TimeStepperSettings {
   /// can also be longer by a millionth, which is for rounding.
   double time_step = std::numeric_limits<double>::quiet_NaN();
   Method method = Method::ssprk3; ///< How to get from one time to the next.
+  /// Error of an unknown that is acceptable, as a fraction of its size. Together with
+  /// `absolute_tolerance`, it tells the nonlinear solver of an implicit method how much each
+  /// unknown matters. It does not change the time step, and explicit methods do not use it.
+  double relative_tolerance = 1e-3;
+  /// Acceptable error of an unknown in addition, which matters for values close to 0. It has the
+  /// unit of the unknowns.
+  double absolute_tolerance = 1e-6;
 };
 
 /// What a time stepper did so far, and where it is.
@@ -99,11 +135,16 @@ struct StepStatistics {
   std::size_t step = 0;                          ///< Number of steps so far.
   std::size_t explicit_residual_evaluations = 0; ///< How often the explicit residual was called.
   std::size_t time_step_limit_evaluations = 0;   ///< How often the time step limit was called.
+  std::size_t implicit_residual_evaluations = 0; ///< How often the implicit residual was called.
+  std::size_t jvp_evaluations = 0;      ///< How often the Jacobian was applied to a vector.
+  std::size_t nonlinear_iterations = 0; ///< Iterations of the nonlinear solver in all steps.
+  std::size_t linear_iterations = 0;    ///< Iterations of its linear solver in all steps.
 };
 
-/// Integrates \f$\dot u = R(t, u)\f$ from a start time to an end time.
+/// Integrates \f$\dot u = R(t, u)\f$ or \f$F(t, u, \dot u) = 0\f$ from a start time to an end time.
 ///
-/// Add the functions that make up the equation, then connect the stepper to the registry.
+/// The first form is for explicit methods, the second for implicit ones. Add the
+/// functions that make up the equation, then connect the stepper to the registry.
 ///
 /// The registry refers to the stepper, so it stays at its place in memory: it can be neither
 /// copied nor moved. The size of the layout may change between two calls of `solve`.
@@ -120,7 +161,8 @@ public:
   /// @param settings The options.
   /// @param layout Size of the state.
   /// @throws core::FatalError if a time is missing or not finite, if the end is before the start,
-  ///   or if the time step is not positive or too small to change the time.
+  ///   or if the time step is not positive or too small to change the time, or
+  ///   if a tolerance is negative or not finite, or the absolute one 0.
   TimeStepper(const TimeStepperSettings& settings, const layout_type& layout)
       : settings_(settings), layout_(layout) {
     if (!std::isfinite(settings.start_time) || !std::isfinite(settings.end_time) ||
@@ -133,6 +175,11 @@ public:
     if (settings.start_time + settings.time_step == settings.start_time ||
         settings.end_time - settings.time_step == settings.end_time) {
       core::fatal("the time step is too small to change the time in double precision");
+    }
+    if (!std::isfinite(settings.relative_tolerance) || settings.relative_tolerance < 0 ||
+        !std::isfinite(settings.absolute_tolerance) || settings.absolute_tolerance <= 0) {
+      core::fatal("the tolerances have to be finite, the relative one not negative, and the "
+                  "absolute one positive");
     }
   }
 
@@ -154,6 +201,69 @@ public:
     if (explicit_residual_) core::fatal("the time stepper has an explicit residual already");
     reject_empty(residual, "explicit residual");
     explicit_residual_ = with_output<Output>(std::move(residual));
+    return *this;
+  }
+
+  /// Sets the function that computes the residual of the equation for an implicit method.
+  ///
+  /// @tparam Output Whether the function adds to its output, which is then set to 0 before each
+  ///   call, or sets every entry of it.
+  /// @param residual The function, of which the stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already, or if the function is an empty
+  ///   `std::function` or a null pointer.
+  template <OutputMode Output = Accumulate, ImplicitResidual<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_implicit_residual(F residual) {
+    if (implicit_.residual) core::fatal("the time stepper has an implicit residual already");
+    reject_empty(residual, "implicit residual");
+    implicit_.residual = with_output<Output>(std::move(residual));
+    return *this;
+  }
+
+  /// Sets the function that computes products of a vector with the Jacobian of the implicit
+  /// residual.
+  ///
+  /// @tparam Output Whether the function adds to its output, which is then set to 0 before each
+  ///   call, or sets every entry of it.
+  /// @param jvp The function, of which the stepper keeps a copy.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already, or if the function is an empty
+  ///   `std::function` or a null pointer.
+  template <OutputMode Output = Accumulate, JacobianVectorProduct<V> F>
+    requires std::copy_constructible<F>
+  TimeStepper& add_jvp(F jvp) {
+    if (implicit_.jvp) core::fatal("the time stepper has a Jacobian-vector product already");
+    reject_empty(jvp, "Jacobian-vector product");
+    implicit_.jvp = with_output<Output>(std::move(jvp));
+    return *this;
+  }
+
+  /// Sets what solves the equation of each implicit step.
+  ///
+  /// The unknowns are multiplied by the error weights before the solver takes a norm,
+  /// 1 / (relative tolerance * size + absolute tolerance) for the state at the start of the step,
+  /// and the residual by the error weights times the size of the step. This suits a residual of the
+  /// form \f$\dot u - R(t, u)\f$. So the tolerances of the solver are fractions of those in
+  /// `TimeStepperSettings`. The guess is the state at the start of the step.
+  ///
+  /// @param solver The solver. This object refers to it, so it has to stay at its place in memory.
+  ///   Connect it to the registry as well.
+  /// @return This stepper, to add more.
+  /// @throws core::FatalError if there is one already.
+  template <NonlinearSolver<detail::StepEquation<V>, V> S>
+  TimeStepper& add_nonlinear_solver(S& solver) {
+    if (solve_nonlinear_) core::fatal("the time stepper has a nonlinear solver already");
+    solve_nonlinear_ = [&solver](detail::StepEquation<V>& equation, V& u, const V& weights,
+                                 const V& residual_scale, StepStatistics& statistics) {
+      auto result =
+          solver.solve(equation, u, {.unknowns = &weights, .residual = &residual_scale});
+      const auto& solve = solver.last_statistics();
+      statistics.nonlinear_iterations += static_cast<std::size_t>(solve.step);
+      statistics.linear_iterations += static_cast<std::size_t>(solve.linear_iterations);
+      return std::move(result).transform_error(
+          [](auto /*error*/) { return StepError::nonlinear_solve_failed; });
+    };
     return *this;
   }
 
@@ -255,7 +365,9 @@ public:
   /// @param registry The registry of the layout.
   template <class Registry>
   void create_storage([[maybe_unused]] Registry& registry) {
-    constexpr std::size_t count = 2; // the state of a stage, and its time derivative
+    // An explicit method needs the state of a stage and its time derivative. For an implicit one,
+    // see step_backward_euler.
+    const std::size_t count = settings_.method == Method::ssprk3 ? 2 : 5;
     work_.reserve(count);
     while (work_.size() < count) {
       work_.push_back(layout_.template create_vector<value_type>(core::Lifetime::scratch));
@@ -270,7 +382,8 @@ public:
   ///   failure, it is the one after the last good step, at `statistics().time`.
   /// @return A failure on all ranks if a function failed on one of them. The first of the ranks
   ///   where it failed returns the message of the function, and all others name that rank. Also a
-  ///   failure if the time step limit is too small for the time to advance.
+  ///   failure if the time step limit is too small for the time to advance, or if the nonlinear
+  ///   solver does not solve the equation of a step.
   /// @throws core::FatalError before the first step, if the method needs a function that was not
   ///   added, or if the stepper was not connected to the registry.
   /// @pre `u` has the layout of the stepper, and `ansatz::core::MemoryRegistry::allocate` was
@@ -365,6 +478,11 @@ private:
     switch (settings_.method) {
     case Method::ssprk3:
       require(bool(explicit_residual_), "an explicit residual", "add_explicit_residual");
+      break;
+    case Method::backward_euler:
+      require(bool(implicit_.residual), "an implicit residual", "add_implicit_residual");
+      require(bool(implicit_.jvp), "a Jacobian-vector product", "add_jvp");
+      require(bool(solve_nonlinear_), "a nonlinear solver", "add_nonlinear_solver");
       break;
     }
     if (work_.empty()) {
@@ -542,8 +660,37 @@ private:
   core::Result<void, StepError> step(V& u, PlannedStep& planned) {
     switch (settings_.method) {
     case Method::ssprk3: return step_ssprk3(u, planned);
+    case Method::backward_euler: return step_backward_euler(u, planned);
     }
     std::unreachable();
+  }
+
+  /// Takes one step with `Method::backward_euler`.
+  ///
+  /// @param u The state, which stays as it is after a failure.
+  /// @param planned Receives the size of the step, and the time after it.
+  /// @return Whether it succeeded.
+  core::Result<void, StepError> step_backward_euler(V& u, PlannedStep& planned) {
+    V& next = work_[0];
+    V& weights = work_[1];
+    V& residual_scale = work_[2];
+    if (auto result = start_step(u, core::ok(), planned); !result) return result;
+    weights.set_error_weights(u, settings_.relative_tolerance, settings_.absolute_tolerance);
+    residual_scale = static_cast<value_type>(planned.dt) * weights;
+
+    // After a failure, the solver leaves any state behind, so it does not work on that of the user.
+    next = u;
+    detail::StepEquation<V> equation{.functions = implicit_,
+                                     .time = planned.time,
+                                     .dt = planned.dt,
+                                     .start = u,
+                                     .u_dot = work_[3],
+                                     .work = work_[4]};
+    auto solved = solve_nonlinear_(equation, next, weights, residual_scale, statistics_);
+    statistics_.implicit_residual_evaluations += equation.counts.residual;
+    statistics_.jvp_evaluations += equation.counts.jvp;
+    if (!solved) return solved;
+    return finish_step(planned.time, next, u);
   }
 
   /// Takes one step with `Method::ssprk3`.
@@ -585,6 +732,12 @@ private:
   double requested_time_ = std::numeric_limits<double>::infinity();
   /// Computes the time derivative. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, V&)> explicit_residual_;
+  detail::ImplicitFunctions<V> implicit_; ///< The residual of implicit methods. Empty until added.
+  /// Calls the nonlinear solver with the scales of the unknowns and the residual, and counts its
+  /// iterations. Empty if none was added.
+  std::function<core::Result<void, StepError>(detail::StepEquation<V>&, V&, const V&, const V&,
+                                              StepStatistics&)>
+      solve_nonlinear_;
   /// Limits the size of a step. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, double&)> time_step_limit_;
   StatePostprocessors stage_postprocessors_; ///< Run after every stage.

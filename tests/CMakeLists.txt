@@ -314,6 +314,7 @@ ansatz_test(nonlin/newton_solver_ranks_tests.cpp RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::nonlin)
 ansatz_test(nonlin/newton_solver_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin)
 ansatz_test(nonlin/nonlinear_solver_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin)
+ansatz_test(ode/backward_euler_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin ansatz::ode)
 ansatz_test(ode/callbacks_tests.cpp LIBRARIES ansatz::ode)
 ansatz_test(ode/nonlinear_solver_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin ansatz::ode)
 ansatz_test(ode/postprocessors_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)
