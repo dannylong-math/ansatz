@@ -444,6 +444,7 @@ if(ANSATZ_MPI)
   add_run_end_test(caught "caught: [^\n]*out of memory\n") # by main, which then returns 1
   add_run_end_test(caught_in_context "caught: [^\n]*out of memory\n") # by main, which then calls end_run
   add_run_end_test(caught_during_a_copy "caught: [^\n]*out of memory\n") # between start and wait
+  add_run_end_test(caught_during_a_read "caught: [^\n]*out of memory\n") # between the starts of two reads
   add_run_end_test(caught_in_a_copy "caught: [^\n]*out of memory\n") # that a sum makes
   set(separate_ways "fatal error on rank [0-3]: [^\n]*the ranks went separate ways")
   add_run_end_test(arrays_end_in_another_order "${separate_ways}")

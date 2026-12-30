@@ -39,6 +39,9 @@ struct SharedNumbers {
       to.assign(numbers, numbers + node.size());
     });
   }
+  // Lets all ranks look at the numbers.
+  auto start_read() { return node.start_read(memory); }
+  [[nodiscard]] std::vector<int> now() const { return {numbers, numbers + node.size()}; }
   // One number for each rank, from a number that all of them know.
   [[nodiscard]] std::vector<int> expected(int number) const {
     std::vector<int> all(static_cast<std::size_t>(node.size()));
@@ -225,6 +228,111 @@ const suite<"ranks of a node"> node_ranks_suite = [] {
     other.reset();
     copy->wait();
     expect(that % copied == a.expected(5));
+  };
+
+  // The ranks end two reads in different orders, and then change their numbers at different times.
+  tag("fn:ansatz::core::detail::NodeRanks::start_read") / tag("slow") /
+      "nobody writes before all ranks have read"_test = [](int nodes) {
+    const PretendedNodes run(nodes);
+    const auto node = run.node_ranks();
+    std::minstd_rand random(static_cast<unsigned>(run.rank() + 1));
+    SharedNumbers a{*node};
+    SharedNumbers b{*node};
+    for (int step = 0; step < 200; ++step) {
+      a.own() = (100 * step) + node->rank();
+      auto read_a = a.start_read();
+      pause(random);
+      b.own() = (100 * (step + 7)) + node->rank();
+      auto read_b = b.start_read();
+      const bool a_first = random() % 2 == 0;
+      (a_first ? read_a : read_b)->wait();
+      (a_first ? read_b : read_a)->wait();
+      pause(random);
+      expect(that % a.now() == a.expected(step)) << "step=" << step;
+      expect(that % b.now() == b.expected(step + 7)) << "step=" << step;
+      const bool a_ends_first = random() % 2 == 0;
+      (a_ends_first ? read_a : read_b)->end();
+      pause(random);
+      expect(that % (a_ends_first ? b : a).now() ==
+             (a_ends_first ? b.expected(step + 7) : a.expected(step))) << "step=" << step;
+      (a_ends_first ? read_b : read_a)->end();
+      const bool writes_a_first = random() % 2 == 0;
+      (writes_a_first ? read_a : read_b)->wait_for_readers();
+      (writes_a_first ? a : b).own() = -1;
+      pause(random);
+      (writes_a_first ? read_b : read_a)->wait_for_readers();
+      (writes_a_first ? b : a).own() = -1;
+    }
+  } | std::array{1, 2};
+
+  // Some ranks write again at once, and the others start something else first. A copy that was
+  // started before is made before, during or after the read.
+  tag("fn:ansatz::core::detail::NodeRanks::start_read") / tag("slow") /
+      "ranks may write again before or after anything else"_test = [](int nodes) {
+    const PretendedNodes run(nodes);
+    const auto node = run.node_ranks();
+    std::minstd_rand random(static_cast<unsigned>(run.rank() + 1));
+    std::array numbers{1.0};
+    SharedNumbers a{*node};
+    SharedNumbers b{*node};
+    SharedNumbers c{*node};
+    const std::vector<std::function<void()>> something_else{
+        [&] { run.sum(numbers); },
+        [&] { run.start_max(numbers).wait(); },
+        [&] { (void)node->gather(1); },
+        [&] { (void)node->allocate(1); },
+        [&] {
+          c.own() = node->rank();
+          const auto read_c = c.start_read();
+          read_c->wait();
+          pause(random);
+          expect(that % c.now() == c.expected(0));
+        },
+    };
+    for (int step = 0; step < 20; ++step) {
+      for (std::size_t i = 0; i < something_else.size(); ++i) {
+        std::vector<int> from_b;
+        b.own() = (100 * step) + node->rank();
+        const auto copy_b = b.start_copy(from_b);
+        a.own() = (100 * step) + node->rank();
+        const auto read_a = a.start_read();
+        const unsigned when = random() % 3;
+        if (when == 0) { copy_b->wait(); }
+        read_a->wait();
+        pause(random);
+        expect(that % a.now() == a.expected(step)) << "step=" << step << "i=" << i;
+        read_a->end();
+        const auto write = [&] {
+          pause(random);
+          read_a->wait_for_readers();
+          a.own() = -1;
+        };
+        const bool writes_first = random() % 2 == 0;
+        if (writes_first) { write(); }
+        if (when == 1) { copy_b->wait(); }
+        something_else[i]();
+        if (not writes_first) { write(); }
+        copy_b->wait();
+        expect(that % from_b == b.expected(step)) << "step=" << step << "i=" << i;
+      }
+    }
+  } | std::array{1, 2};
+
+  tag("fn:ansatz::core::detail::NodeRanks::start_read") / "waits for the others when it is dropped"_test = [] {
+    const core::comm::Mpi run;
+    const auto node = run.node_ranks();
+    SharedNumbers a{*node};
+    a.own() = 300 + node->rank();
+    {
+      const auto read = a.start_read();
+      if (run.rank() != 0) {
+        read->wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        expect(that % a.now() == a.expected(3));
+      }
+    }
+    expect(that % a.own() == 300 + node->rank());
+    a.own() = -1;
   };
 
   tag("fn:ansatz::core::detail::NodeRanks::start_copy") / "is finished when it is dropped"_test = [] {

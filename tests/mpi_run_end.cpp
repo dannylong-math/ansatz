@@ -57,6 +57,17 @@ void out_of_memory_during_a_copy(const core::comm::Mpi& communication) {
   out_of_memory_on_rank_1(communication);
 }
 
+// The others wait for the second read, which rank 1 does not start, and never end the first one.
+void out_of_memory_during_a_read(const core::comm::Mpi& communication) {
+  const auto node = communication.node_ranks();
+  const auto memory = node->allocate(1);
+  const auto first = node->start_read(memory);
+  first->wait();
+  if (communication.rank() == 1) core::fatal("out of memory");
+  const auto second = node->start_read(memory);
+  second->wait();
+}
+
 // The sum makes the copies. The one in the middle fails, and the others end after it.
 void out_of_memory_in_a_copy(const core::comm::Mpi& communication) {
   const auto node = communication.node_ranks();
@@ -119,6 +130,7 @@ int main(int argc, char** argv) {
     // Without end_run(), the end of the context would wait for the other ranks.
     try {
       if (problem == "caught_during_a_copy") { out_of_memory_during_a_copy(communication); }
+      if (problem == "caught_during_a_read") { out_of_memory_during_a_read(communication); }
       if (problem == "caught_in_a_copy") { out_of_memory_in_a_copy(communication); }
       out_of_memory_on_rank_1(communication);
     } catch (const core::FatalError& error) {
