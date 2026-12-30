@@ -99,7 +99,8 @@ the number of vectors. A second call with the result removes most of what is lef
 ## Linear systems
 
 `ansatz::linalg::Gmres` solves `A x = b` for any matrix `A`, also one that is not symmetric. It needs
-only the action of the matrix on a vector. An operator is an object with a function `apply`:
+only the action of the matrix on a vector. An operator is an object with a function `apply`. As a
+template, it works for vectors of `float` as well:
 
 <CppSnippet file="guides/linalg_tests.cpp" tag="operator" />
 
@@ -125,6 +126,45 @@ The solver takes its memory from the registry, like any other object with vector
   0.1 percent. A larger `.restart` or a better preconditioner can help.
 - On many ranks, `Orthogonalization::delayed` sends one message in each iteration instead of two.
 - `solver.add_monitor(f, core::EverySteps(10))` calls `f` with the statistics in every tenth iteration.
+
+## Operators made of others
+
+In an implicit time step, the matrix is often a sum. Here, one part is the heat that the cells store,
+and the other the conduction from above:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="composed" />
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="sum" />
+
+The result is an operator like any other. When the time step changes, `storage.set_factor(1 / dt)` is
+all that is needed.
+
+- `ansatz::linalg::ScaledOperator`, `ansatz::linalg::SumOperator` and
+  `ansatz::linalg::ComposedOperator` stand for `c * A`, `A + B` and `A * B`.
+- `ansatz::linalg::NeumannSeries` approximates the inverse of `I - N` with a few applications of `N`. It
+  is a preconditioner without dot products.
+- `ansatz::linalg::InnerSolve` turns a solver into an operator, the inverse of a matrix.
+- `ansatz::linalg::PrecisionCast` applies an operator that works in `float` to vectors of `double`.
+
+An object with a name, such as `storage`, is only referred to, so it has to live longer. Connect each
+such object to the registry if it has vectors. A temporary object, such as the `Conduction`, is moved
+into the new operator, which also connects it.
+
+Together, the last two let a preconditioner work in single precision. It takes half of the memory, and
+the solution is still as accurate as in `double`, because the outer solver computes the residual in
+`double`:
+
+<CppSnippet file="guides/linalg_tests.cpp" tag="inner" />
+
+An inner solve that does not reach its tolerance is a failure, unless you set
+`.accept_any_progress = true` in `ansatz::linalg::InnerSolveSettings`. Then every result that reduced
+the residual is used:
+
+- In `float`, rounding errors can keep a solver from its tolerance if the condition number is above
+  about 1e6. The outer solver then needs more iterations, but usually still reaches its own tolerance
+  up to about 1e8.
+- To limit the work, set `.max_iterations` of the inner solver. With `.relative_tolerance = 0`, it uses
+  that many iterations each time, unless it finds the exact solution or stops making progress.
 
 ## Small vectors and matrices
 
