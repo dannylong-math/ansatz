@@ -32,16 +32,76 @@ class Species:
     thermo: Polynomials
 
 
+@dataclass(frozen=True)
+class Arrhenius:
+    """A T^b exp(-Ea / (R T)), in m^3, mol, s and K."""
+
+    A: float
+    b: float
+    Ea: float  # [J/mol]
+
+    def parts(self) -> list:
+        return [self]
+
+
+@dataclass(frozen=True)
+class Lindemann:
+    low: Arrhenius  # its unit counts one molecule more than that of high
+    high: Arrhenius
+
+    def parts(self) -> list:
+        return [self.low, self.high]
+
+
+@dataclass(frozen=True)
+class Troe(Lindemann):
+    a: float
+    T3: float  # [K]
+    T1: float  # [K]
+    T2: float | None  # [K], None without the last term
+
+
+@dataclass(frozen=True)
+class ChemicallyActivated:
+    falloff: Lindemann  # or Troe
+
+    def parts(self) -> list:
+        return self.falloff.parts()
+
+
+@dataclass(frozen=True)
+class Plog:
+    rows: tuple  # pairs of a pressure [Pa] and an Arrhenius, with rising pressures
+
+    def parts(self) -> list:
+        return [rate for _, rate in self.rows]
+
+
+@dataclass(frozen=True)
+class Reaction:
+    equation: str  # as in the file
+    reactants: dict  # number of molecules of each species, without M
+    products: dict
+    reversible: bool
+    third_body: str  # "none", "collision" for + M, or "falloff" for (+M)
+    efficiencies: dict  # of the species that do not count as 1 in M
+    rate: object  # one of the classes above
+    duplicate: bool  # whether the file says that there is another one with the same equation
+
+
 @dataclass
 class Mechanism:
-    source: str  # name of the file, without folders
+    source: str  # name of the file, without folders, and what identifies a part of it
     species: list
+    reactions: list
     notices: list = field(default_factory=list)  # what the user should know, such as ignored data
 
     def check(self) -> None:
         """Stops at contradictions, which could be in a file of any format."""
         names = set()
         for species in self.species:
+            if species.name == "M":
+                raise MechanismError("a species cannot have the name M, which is any molecule")
             if species.name in names:
                 raise MechanismError(f'species "{species.name}" is there twice')
             names.add(species.name)
@@ -50,6 +110,12 @@ class Mechanism:
             if species.molar_mass <= 0:
                 raise MechanismError(f"{where}: its molar mass is not positive")
             _check_thermo(species.thermo, where)
+        if not self.reactions:
+            raise MechanismError("there are no reactions")
+        compositions = {species.name: species.composition for species in self.species}
+        for i, reaction in enumerate(self.reactions):
+            where = f'reaction {i + 1} "{reaction.equation}"'
+            _check_reaction(reaction, compositions, where)
 
 
 def _check_numbers(values, where: str) -> None:
@@ -79,3 +145,32 @@ def _check_thermo(thermo: Polynomials, where: str) -> None:
     count = {"NASA7": 7, "NASA9": 9}[thermo.model]
     if any(len(numbers) != count for numbers in thermo.coefficients):
         raise MechanismError(f"{where}: each range needs {count} coefficients")
+
+
+def _check_reaction(reaction: Reaction, compositions: dict, where: str) -> None:
+    for name in [*reaction.reactants, *reaction.products, *reaction.efficiencies]:
+        if name not in compositions:
+            raise MechanismError(f'{where}: there is no species "{name}"')
+    atoms = [{}, {}]
+    for side, total in zip((reaction.reactants, reaction.products), atoms):
+        for name, count in side.items():
+            for element, number in compositions[name].items():
+                total[element] = total.get(element, 0) + count * number
+    _check_numbers([*atoms[0].values(), *atoms[1].values()], where)
+    for element in sorted({*atoms[0], *atoms[1]}):
+        left, right = (float(total.get(element, 0)) for total in atoms)
+        if abs(left - right) > 1e-4:
+            raise MechanismError(f"{where}: there are {left:g} atoms of {element} on the left and "
+                                 f"{right:g} on the right")
+    if not reaction.reversible:
+        raise MechanismError(f"{where}: reactions in only one direction are not supported")
+    rate = reaction.rate.falloff if isinstance(reaction.rate, ChemicallyActivated) else reaction.rate
+    last = [rate.a, rate.T3, rate.T1, rate.T2 or 0] if isinstance(rate, Troe) else []
+    pressures = [p for p, _ in rate.rows] if isinstance(rate, Plog) else []
+    _check_numbers([*(x for part in rate.parts() for x in (part.A, part.b, part.Ea)), *last,
+                    *pressures, *reaction.efficiencies.values()], where)
+    if any(value < 0 for value in reaction.efficiencies.values()):
+        raise MechanismError(f"{where}: an efficiency is negative")
+    if any(float(part.A) <= 0 for part in rate.parts()):
+        raise MechanismError(f"{where}: a factor A is negative or 0, which is not supported. It "
+                             "would need a rate constant that is the sum of several ones")
