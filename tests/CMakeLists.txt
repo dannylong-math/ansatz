@@ -171,6 +171,8 @@ ansatz_test(guides/eos_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(guides/linalg_small_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
 ansatz_test(guides/nonlin_tests.cpp LIBRARIES ansatz::nonlin)
 ansatz_test(guides/sbp_tests.cpp LIBRARIES ansatz::sbp)
+ansatz_test(guides/tensor_tests.cpp LIBRARIES ansatz::linalg ansatz::mesh ansatz::tensor)
+ansatz_test(guides/tensor_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::tensor)
 
 if(ANSATZ_ALPAKA)
   ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka ansatz::linalg)

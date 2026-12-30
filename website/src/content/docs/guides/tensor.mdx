@@ -1,0 +1,102 @@
+---
+title: tensor
+description: Values and gradients of fields in cells, integrals over cells, and kernels made from them.
+---
+
+import { CppSnippet } from "varde/components";
+
+A finite element method spends most of its time in the cells of the mesh. For each cell, it
+
+1. *evaluates* the field and its gradient at the points of a quadrature,
+2. calculates something at each point, such as a flux,
+3. *integrates* the results, multiplied with each test function.
+
+`ansatz::tensor` does the first and the last step, for cells that are boxes. You write what happens at a
+point.
+
+## Evaluators
+
+An evaluator knows the nodes and the quadrature of a cell. Both are products of those on a line, from
+[`sbp`](/ansatz/guides/sbp/):
+
+<CppSnippet file="guides/tensor_tests.cpp" tag="evaluator" />
+
+An `ansatz::tensor::CellEvaluator` works along one direction after the other. In 3D with `n` nodes and
+points along each, that takes a multiple of `n^4` operations for a cell, not `n^6`. If the points are the
+nodes, as with `ansatz::sbp::PolynomialOperator`, it does not interpolate at all.
+
+## Kernels
+
+This kernel is the residual of diffusion with decay, for `ansatz::core::run_pass`:
+
+<CppSnippet file="guides/tensor_tests.cpp" tag="kernel" />
+
+What to evaluate, and what to integrate, is a sum of tags:
+
+| Tag | Read at a point | Set at a point | Term it adds |
+| --- | --- | --- | --- |
+| `eval::value` | `value()` | `set_source(s)` | integral of `s` times the test function |
+| `eval::gradient` | `gradient()` | `set_flux(f)` | integral of `f` times its gradient |
+| `eval::divergence` | `divergence()` | `set_pressure(p)` | integral of `p` times its divergence |
+
+- Reading or setting anything else does not compile, and takes no memory. If a flux depends on values
+  only, write `Fields<eval::value, eval::gradient>`: the first is what can be read, the second what can be
+  set.
+- `value()` is a small vector with a number for each component. `gradient()` is a small matrix with a row for
+  each component and a column for each direction. Derivatives are by physical coordinates.
+- The function at a point gets a copy of what was evaluated, and returns what to integrate. What it does
+  not set is 0.
+- The results at all points can be too large for the stack: 80 kB for 5 components at 512 points, and
+  that for each lane. So they are the `Scratch` of the kernel. An `ansatz::core::KernelScratch`
+  lets the memory registry allocate them once, and they appear in its report.
+
+A kernel runs in a pass over the cells of a function space:
+
+<CppSnippet file="guides/tensor_tests.cpp" tag="pass" />
+
+`integrate` adds to its output, and so does this pass. Set the residual to 0 before the first one.
+
+## Sums over the points
+
+A function given to `for_each_point` may change only results of its own point. To combine all points of a
+cell, use `sum`:
+
+<CppSnippet file="guides/tensor_tests.cpp" tag="sum" />
+
+`sum` has no weights of its own. `evaluator.weight(q)` is the part of the volume that belongs to a point,
+so multiply with it for an integral. For several integrals at once, return an `ansatz::linalg::SmallVector`.
+
+## Jacobians
+
+Implicit methods need the Jacobian of the residual times a vector. `evaluate` and `integrate` are linear, so
+only the function at a point has to be differentiated. `ansatz::core::jvp` does that:
+
+<CppSnippet file="guides/tensor_derivatives_tests.cpp" tag="jacobian" />
+
+Here `for_each_point` passes the number of the point, as the function needs two fields. In this form, what
+is stored takes the place of what was evaluated there. So read everything first.
+
+Give the residual the same function, with `evaluator.for_each_point(fields, function)`. Then the two cannot
+disagree.
+
+## Any points
+
+If a wall cuts through a cell, only a part of it counts, and the points in this part form no grid. An
+`ansatz::tensor::PointEvaluator` takes any list of points. It has the same members, so the kernels above
+work without a change. What is new is that each cell has points of its own, so the evaluator, and the
+kernel with it, are created for each batch:
+
+<CppSnippet file="guides/tensor_tests.cpp" tag="points" />
+
+`residual_in_cut_cells` returns a kernel for the cut cells, and `Residual<InCells>` is one for the others. If
+your kernel has coefficients, pass them to it in `create_kernel`.
+
+- The largest number of points is fixed at compile time, because the memory depends on it. The number of
+  points can be smaller, also 0.
+- All lanes have the same number of points. A lane that needs fewer gets more with the weight 0. The function
+  at a point is called for them as well, so put them where the state is valid: here, at the first point of
+  the cell, or in its center if it has none.
+- The evaluator refers to the places and weights, so keep them as long as you use it.
+- Each point takes a multiple of `n^3` operations in 3D. Use a `CellEvaluator` wherever the points form a grid.
+- At the points of a `CellEvaluator`, both give the same results up to rounding errors. These differ, as the
+  numbers are added in another order.
