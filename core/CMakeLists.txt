@@ -65,6 +65,10 @@ target_compile_options(ansatz_derivatives INTERFACE
   "SHELL:-mllvm -enzyme-loop-invariant-cache=0"
   "SHELL:-mllvm -enzyme-max-type-offset=8000"
   "SHELL:-mllvm -enzyme-max-int-offset=8000")
+# Clang notes on calls of log and the like that they may set errno. Enzyme does not know what to do with
+# the note on some of them, and prints "unknown tbaa call instruction" for each, hundreds of times in a
+# file. Nothing in ansatz reads errno after a mathematical function.
+target_compile_options(ansatz_derivatives INTERFACE -fno-math-errno)
 if(CPP_CHECKS STREQUAL "analyze")
   # clang-tidy takes Enzyme for a plugin of its static analyzer, and warns that it is not.
   target_compile_options(ansatz_derivatives INTERFACE -Wno-analyzer-incompatible-plugin)
