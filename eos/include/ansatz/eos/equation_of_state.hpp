@@ -118,7 +118,7 @@ public:
   /// | --- | --- |
   /// | Helmholtz energy | None |
   /// | Pressure | None of the ideal part, first of the residual part |
-  /// | Entropy, internal energy, enthalpy, chemical potentials | First |
+  /// | Entropy, internal energy, enthalpy, chemical potentials and their parts | First |
   /// | Heat capacities, speed of sound | Second |
   ///
   /// With `Simd`, each lane is a point of its own.
@@ -158,6 +158,20 @@ public:
     all.internal_energy = all.helmholtz_energy + T * all.entropy;
     all.enthalpy = all.internal_energy + all.pressure;
     all.chemical_potential = ideal.by_concentration + residual.by_concentration;
+    all.residual_chemical_potential = residual.by_concentration;
+    if constexpr (Wanted::contains(prop::chemical_potential_without_log)) {
+      // By `IdealModel`, only the logarithms in the ideal part depend on the concentrations. They
+      // are 0 at 1 mol/m^3, also in the derivatives by the actual concentrations.
+      // TODO(benchmarks): with -O2, a Simd still calculates these logarithms of 1. With -O3 not.
+      linalg::SmallVector<Real, component_count> ones;
+      for (std::size_t i = 0; i < component_count; ++i) ones[i] = 1;
+      constexpr detail::Needs potentials{.by_concentration = true};
+      const auto ideal_at_ones = detail::energy_derivatives<potentials>(ideal_, ones, T);
+      for (std::size_t i = 0; i < component_count; ++i) {
+        all.chemical_potential_without_log[i] =
+            ideal_at_ones.by_concentration[i] + residual.by_concentration[i];
+      }
+    }
     all.heat_capacity_v = -T * (ideal.by_temperature_twice + residual.by_temperature_twice);
 
     if constexpr (needs_compression<Wanted>) {
@@ -194,6 +208,10 @@ private:
   template <class Wanted> static consteval detail::Needs residual_needs() {
     if (std::is_same_v<Residual, NoResidual<component_count>>) return {};
     detail::Needs needs = ideal_needs<Wanted>();
+    if (Wanted::contains(prop::chemical_potential_without_log) ||
+        Wanted::contains(prop::residual_chemical_potential)) {
+      needs.by_concentration = true;
+    }
     if (Wanted::contains(prop::pressure) || Wanted::contains(prop::enthalpy)) {
       needs.value = true;
       needs.by_scale = true;

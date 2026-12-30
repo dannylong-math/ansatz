@@ -80,6 +80,18 @@ inline constexpr Properties<1U << 7U> heat_capacity_p;
 /// Speed of sound without reactions, at constant entropy [m/s].
 inline constexpr Properties<1U << 8U> sound_speed;
 
+/// Chemical potential of each species without the logarithm of its concentration,
+/// \f$\hat\mu_i = \mu_i - R T \ln (\rho_i / (1\,\mathrm{mol/m^3}))\f$.
+///
+/// It is finite for an absent species, whose chemical potential is minus infinity, and so are its
+/// derivatives. For an ideal gas it depends only on the temperature [J/mol].
+inline constexpr Properties<1U << 9U> chemical_potential_without_log;
+
+/// What the interactions of the molecules add to the chemical potential of each species,
+/// \f$\mu_i^\mathrm{res} = \partial \Psi^\mathrm{res} / \partial \rho_i\f$. It is 0 for an
+/// ideal gas [J/mol].
+inline constexpr Properties<1U << 10U> residual_chemical_potential;
+
 } // namespace prop
 
 /// Room for every property at one point.
@@ -99,6 +111,12 @@ template <core::Number Real, std::size_t N> struct AllProperties {
   Real heat_capacity_v{};                            ///< See `prop::heat_capacity_v` [J/(m^3 K)].
   Real heat_capacity_p{};                            ///< See `prop::heat_capacity_p` [J/(m^3 K)].
   Real sound_speed{};                                ///< See `prop::sound_speed` [m/s].
+
+  /// See `prop::chemical_potential_without_log` [J/mol].
+  linalg::SmallVector<Real, N> chemical_potential_without_log{};
+
+  /// See `prop::residual_chemical_potential` [J/mol].
+  linalg::SmallVector<Real, N> residual_chemical_potential{};
 };
 
 namespace detail {
@@ -129,7 +147,9 @@ public:
       : pressure_(all.pressure), helmholtz_energy_(all.helmholtz_energy), entropy_(all.entropy),
         internal_energy_(all.internal_energy), enthalpy_(all.enthalpy),
         chemical_potential_(all.chemical_potential), heat_capacity_v_(all.heat_capacity_v),
-        heat_capacity_p_(all.heat_capacity_p), sound_speed_(all.sound_speed) {}
+        heat_capacity_p_(all.heat_capacity_p), sound_speed_(all.sound_speed),
+        chemical_potential_without_log_(all.chemical_potential_without_log),
+        residual_chemical_potential_(all.residual_chemical_potential) {}
 
   /// Pressure.
   /// @return See `prop::pressure` [Pa].
@@ -203,6 +223,23 @@ public:
     return sound_speed_;
   }
 
+  /// Chemical potential of each species without the logarithm of its concentration.
+  /// @return See `prop::chemical_potential_without_log` [J/mol].
+  ANSATZ_FUNCTION constexpr const linalg::SmallVector<Real, N>&
+  chemical_potential_without_log() const
+    requires(Wanted::contains(prop::chemical_potential_without_log))
+  {
+    return chemical_potential_without_log_;
+  }
+
+  /// Residual part of the chemical potential of each species.
+  /// @return See `prop::residual_chemical_potential` [J/mol].
+  ANSATZ_FUNCTION constexpr const linalg::SmallVector<Real, N>& residual_chemical_potential() const
+    requires(Wanted::contains(prop::residual_chemical_potential))
+  {
+    return residual_chemical_potential_;
+  }
+
 private:
   template <class Property, class Value = Real>
   using Stored = detail::Stored<Wanted, std::remove_const_t<Property>, Value>;
@@ -225,6 +262,12 @@ private:
       heat_capacity_p_; ///< Or nothing, if not wanted.
   [[no_unique_address]] Stored<decltype(prop::sound_speed)>
       sound_speed_; ///< Or nothing, if not wanted.
+  [[no_unique_address]] Stored<decltype(prop::chemical_potential_without_log),
+                               linalg::SmallVector<Real, N>>
+      chemical_potential_without_log_; ///< Or nothing, if not wanted.
+  [[no_unique_address]] Stored<decltype(prop::residual_chemical_potential),
+                               linalg::SmallVector<Real, N>>
+      residual_chemical_potential_; ///< Or nothing, if not wanted.
 };
 
 } // namespace ansatz::eos
