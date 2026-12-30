@@ -15,6 +15,7 @@
 #include <concepts>
 #include <cstddef>
 #include <span>
+#include <type_traits>
 
 namespace ansatz::tensor {
 
@@ -81,8 +82,10 @@ consteval std::array<T, Points> products(const linalg::SmallVector<double, N>& w
 /// using Basis = tensor::LagrangeBasis<sbp::Lobatto, 4, sbp::Gauss, 5>;
 /// const tensor::CellEvaluator<Basis, 3, 1, Real> evaluator(mesh.cell_size());
 /// auto fields = evaluator.evaluate(eval::gradient, u);
-/// evaluator.for_each_point([&](std::size_t q) {
-///   fields.set_flux(q, flux(fields.gradient(q)));
+/// evaluator.for_each_point(fields, [&](const auto& in) {
+///   typename decltype(fields)::Output out;
+///   out.set_flux(diffusivity * in.gradient());
+///   return out;
 /// });
 /// evaluator.integrate(eval::gradient, fields, out);
 /// ```
@@ -93,7 +96,8 @@ consteval std::array<T, Points> products(const linalg::SmallVector<double, N>& w
 /// are on the stack.
 ///
 /// `evaluate` and `integrate` are linear, so the derivative of each along a direction is the same
-/// function, called with the direction.
+/// function, called with the direction. Only what happens at a point has to be differentiated, with
+/// `core::jvp(function, at_u.read(q), at_v.read(q))` for the direction `v`.
 ///
 /// @tparam Basis The nodes and the quadrature along each direction.
 /// @tparam Dimension Number of directions, from 1 to 3.
@@ -182,6 +186,22 @@ public:
     for (std::size_t q = 0; q < point_count; ++q) function(q);
   }
 
+  /// Replaces what was evaluated at each point by what a function makes of it.
+  ///
+  /// The function gets a copy, and its result is stored after it has returned, so it can use what
+  /// was evaluated in any order. What it does not set is stored as 0.
+  ///
+  /// @param[in,out] fields What was evaluated, then what to integrate.
+  /// @param function Called as `function(in)` with a `Fields::Input`. Returns a `Fields::Output`.
+  template <auto Read, auto Write, class Function>
+    requires std::same_as<
+        std::invoke_result_t<const Function&, const typename Fields<Read, Write>::Input&>,
+        typename Fields<Read, Write>::Output>
+  ANSATZ_FUNCTION void for_each_point(Fields<Read, Write>& fields,
+                                      const Function& function) const {
+    for (std::size_t q = 0; q < point_count; ++q) fields.store(q, function(fields.read(q)));
+  }
+
   /// The weight of a point in an integral over the cell.
   ///
   /// @param q Number of the point.
@@ -205,7 +225,7 @@ public:
   /// @param fields What was stored.
   /// @param[in,out] out The integrals are added to these numbers, one for each value at the nodes.
   /// @pre At each point, something was stored for each of the targets. Otherwise the integral is
-  ///   that of what `evaluate` left there.
+  ///   that of what `evaluate` left there. The form of `for_each_point` with `fields` ensures it.
   template <eval::TargetSet Targets, auto Read, auto Write>
     requires(Write.contains(Targets{}))
   ANSATZ_FUNCTION void integrate([[maybe_unused]] Targets targets,
