@@ -6,14 +6,17 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/mpi.hpp>
+#include <ansatz/core/node_ranks.hpp>
 #include <ansatz/core/result.hpp>
 
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace {
 namespace core = ansatz::core;
@@ -50,33 +53,47 @@ void end_arrays_out_of_step(const MpiContext& context, bool alone) {
   core::agree_on_failure(context, core::Result<void, core::EvaluationError>(core::ok())).ignore();
 }
 
+// All ranks, if they wait for each other with counters. Null for a barrier.
+std::shared_ptr<const core::detail::NodeNeighbors> neighbors(const core::detail::NodeRanks& node,
+                                                             bool with_counters) {
+  if (not with_counters) return nullptr;
+  node.prepare_counters();
+  const std::vector all{0, 1, 2, 3};
+  return std::make_shared<const core::detail::NodeNeighbors>(all, all);
+}
+
 // The end of the copy waits for the other ranks, which wait for rank 1 in the sum.
-void out_of_memory_during_a_copy(const core::comm::Mpi& communication) {
+void out_of_memory_during_a_copy(const core::comm::Mpi& communication, bool with_counters) {
   const auto node = communication.node_ranks();
-  const auto copy = node->start_copy(node->allocate(1), [] {});
+  const auto all = neighbors(*node, with_counters);
+  const auto copy = node->start_copy(node->allocate(1), [] {}, all);
   out_of_memory_on_rank_1(communication);
 }
 
 // The others wait for the second read, which rank 1 does not start, and never end the first one.
-void out_of_memory_during_a_read(const core::comm::Mpi& communication) {
+void out_of_memory_during_a_read(const core::comm::Mpi& communication, bool with_counters) {
   const auto node = communication.node_ranks();
+  const auto all = neighbors(*node, with_counters);
   const auto memory = node->allocate(1);
-  const auto first = node->start_read(memory);
+  const auto first = node->start_read(memory, all);
   first->wait();
   if (communication.rank() == 1) core::fatal("out of memory");
-  const auto second = node->start_read(memory);
+  const auto second = node->start_read(memory, all);
   second->wait();
 }
 
-// The sum makes the copies. The one in the middle fails, and the others end after it.
-void out_of_memory_in_a_copy(const core::comm::Mpi& communication) {
+// The sum makes the copies. The one in the middle fails, and the others end after it. With counters,
+// it is the last one, as a later copy would tell the others that this one is made. Two ranks fail,
+// which must not wait for each other then.
+void out_of_memory_in_a_copy(const core::comm::Mpi& communication, bool with_counters) {
   const auto node = communication.node_ranks();
+  const auto all = neighbors(*node, with_counters);
   const auto memory = node->allocate(1);
-  const auto first = node->start_copy(memory, [] {});
+  const auto first = node->start_copy(memory, [] {}, all);
   const auto fails = node->start_copy(memory, [&communication] {
-    if (communication.rank() == 1) core::fatal("out of memory");
-  });
-  const auto last = node->start_copy(memory, [] {});
+    if (communication.rank() == 1 or communication.rank() == 2) core::fatal("out of memory");
+  }, all);
+  const auto last = with_counters ? nullptr : node->start_copy(memory, [] {}, all);
   std::array numbers{1.0};
   communication.sum(numbers);
 }
@@ -129,9 +146,10 @@ int main(int argc, char** argv) {
   if (problem.starts_with("caught_")) {
     // Without end_run(), the end of the context would wait for the other ranks.
     try {
-      if (problem == "caught_during_a_copy") { out_of_memory_during_a_copy(communication); }
-      if (problem == "caught_during_a_read") { out_of_memory_during_a_read(communication); }
-      if (problem == "caught_in_a_copy") { out_of_memory_in_a_copy(communication); }
+      const bool counters = problem.ends_with("_with_counters");
+      if (problem.starts_with("caught_during_a_copy")) { out_of_memory_during_a_copy(communication, counters); }
+      if (problem.starts_with("caught_during_a_read")) { out_of_memory_during_a_read(communication, counters); }
+      if (problem.starts_with("caught_in_a_copy")) { out_of_memory_in_a_copy(communication, counters); }
       out_of_memory_on_rank_1(communication);
     } catch (const core::FatalError& error) {
       std::fprintf(stderr, "caught: %s\n", error.what());
