@@ -21,6 +21,7 @@
 #include <concepts>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -119,8 +120,16 @@ template <class Physics>
 /// The registry and the time stepper refer to this object, so it stays at its place in memory: it
 /// can be neither copied nor moved.
 ///
-/// After the size of the state has changed, assign the new function space to the object that was
-/// given to the constructor. This does not work yet for methods with fields on other spaces.
+/// If the mesh changes, its parts have to follow in this order:
+///
+/// ```cpp
+/// space = Space(finer); // the object that was given to the constructor
+/// residual.replace_physics(Physics(parameters, finer.cell_size()));
+/// registry.resize(layout, space.shape(), transfer); // also resizes the auxiliary fields
+/// ```
+///
+/// A residual stops with a `core::FatalError` if the sizes do not fit each other. It cannot notice
+/// physics with an old size of the cells.
 ///
 /// If this object ends before the registry, call `registry.disconnect(residual)` first. Otherwise
 /// the next change of a size uses it after its end.
@@ -148,13 +157,8 @@ public:
   /// @throws core::FatalError if the space does not fit the layout or the physics.
   CellResidual(Physics physics, const Space& space, layout_type layout)
       : physics_(std::move(physics)), space_(&space), layout_(std::move(layout)) {
-    const core::Shape expected = space.shape();
-    const core::Shape& shape = layout_.shape();
-    if (expected.owned != shape.owned || expected.ghost != shape.ghost ||
-        expected.components != shape.components) {
-      core::fatal("the layout of the state does not have the size of its function space");
-    }
-    if (expected.components != Physics::component_count) {
+    require_size_of_space();
+    if (space.shape().components != Physics::component_count) {
       core::fatal("the function space has another number of components than the physics");
     }
   }
@@ -169,6 +173,7 @@ public:
   ///
   /// @param registry Allocates them.
   void create_storage(core::MemoryRegistry<B, C>& registry) {
+    registry_ = &registry;
     // One after the other, as all ranks have to create their arrays in the same order.
     StoredFields auxiliary = std::apply(
         [&](const auto&... field) {
@@ -182,8 +187,34 @@ public:
     is_set_up_ = false; // the arrays are new
   }
 
-  /// Lets the next residual prepare again. `ansatz::core::MemoryRegistry::resize` calls it.
-  void after_resize() noexcept { is_set_up_ = false; }
+  /// Replaces the equations and the method, such as for another size of the cells or other spaces of
+  /// auxiliary fields. The next residual prepares again.
+  ///
+  /// If the size of the state or of an auxiliary field changes, call
+  /// `ansatz::core::MemoryRegistry::resize` afterwards, as described at this class.
+  ///
+  /// All ranks call it together, as they also prepare together.
+  ///
+  /// @param physics The new physics, of which this object keeps a copy.
+  void replace_physics(Physics physics) {
+    physics_ = std::move(physics);
+    is_set_up_ = false;
+    if (storage_ == nullptr) return;
+    // The declarations point to spaces that may have ended with the old physics.
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+      const auto fields = physics_.auxiliary_fields();
+      ((std::get<I>(storage_->auxiliary).field = std::get<I>(fields)), ...);
+    }(std::make_index_sequence<std::tuple_size_v<StoredFields>>());
+  }
+
+  /// Gives auxiliary fields the size of their spaces, and lets the next residual prepare again.
+  /// `ansatz::core::MemoryRegistry::resize` calls it, on all ranks.
+  ///
+  /// @throws core::FatalError if there is not enough memory.
+  void after_resize() {
+    is_set_up_ = false;
+    std::apply([&](const auto&... stored) { (resize_vector(stored), ...); }, storage_->auxiliary);
+  }
 
   /// Computes the time derivative of the state. This is an `ansatz::ode::ExplicitResidual`.
   ///
@@ -199,10 +230,18 @@ public:
   ///   that writes it replaces that, or starts with 0 if it is a `field_operation`. Auxiliary fields
   ///   keep their values from one residual to the next until a step writes them.
   /// @return A success, or the first failure on this rank.
+  /// @throws core::FatalError if a vector has another layout than the state, or if a function space
+  ///   and its layout do not have the same size.
   /// @pre The registry has called `create_storage` and allocated its arrays.
   // TODO: give the time to the steps, once a method has a source that depends on it.
   result_type operator()([[maybe_unused]] double t, const vector_type& u, vector_type& u_dot) {
     assert(storage_ != nullptr && "a CellResidual was used before MemoryRegistry::connect");
+    if (!(u.layout() == layout_) || !(u_dot.layout() == layout_)) {
+      core::fatal("a residual was called with a vector that does not have the layout of the state");
+    }
+    require_size_of_space();
+    std::apply([&](const auto&... stored) { (require_size_of_space(stored), ...); },
+               storage_->auxiliary);
     if (result_type ready = set_up(); !ready) return ready;
     return run(physics_.explicit_residual_steps(), storage_->explicit_scratch,
                std::tuple_cat(std::tuple(name_field<field::State>(u, space_->index_map()),
@@ -241,7 +280,6 @@ private:
   /// @param field The declaration of the field.
   /// @return The vector.
   // TODO: with several ranks, a layout needs the neighbors and the sharing of that of the state.
-  // TODO: change the size of these layouts as well when that of the state changes.
   template <class Name, class FieldSpace>
   [[nodiscard]] vector_type create_vector(core::MemoryRegistry<B, C>& registry,
                                           const AuxiliaryField<Name, FieldSpace>& field) const {
@@ -251,6 +289,60 @@ private:
       const layout_type layout(registry.create_layout(field.space->shape()));
       return layout.template create_vector<value_type>(core::Lifetime::scratch);
     }
+  }
+
+  /// Gives an auxiliary field the size of its space. Those on the space of the state have it already.
+  ///
+  /// @param stored The field.
+  template <class Name, class FieldSpace>
+  void resize_vector(
+      const detail::StoredField<AuxiliaryField<Name, FieldSpace>, vector_type>& stored) {
+    if constexpr (!std::same_as<FieldSpace, StateSpace>) {
+      // Also if this rank has the right size, as another one may not. There is nothing to convert.
+      registry_->resize(stored.vector.layout(), stored.field.space->shape(),
+                        []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
+    }
+  }
+
+  /// Stops unless the state has the size of its function space.
+  ///
+  /// @throws core::FatalError otherwise.
+  void require_size_of_space() const {
+    if (!has_size_of(layout_, *space_)) {
+      core::fatal("the layout of the state does not have the size of its function space");
+    }
+  }
+
+  /// Stops unless an auxiliary field has the size of its space, on as many cells as the state.
+  ///
+  /// @param stored The field.
+  /// @throws core::FatalError otherwise.
+  template <class Name, class FieldSpace>
+  void require_size_of_space(
+      const detail::StoredField<AuxiliaryField<Name, FieldSpace>, vector_type>& stored) const {
+    if constexpr (!std::same_as<FieldSpace, StateSpace>) {
+      const FieldSpace& space = *stored.field.space;
+      if (space.template batches<1>().size() != space_->template batches<1>().size()) {
+        core::fatal("the function spaces of the state and of an auxiliary field do not have the same "
+                    "number of cells");
+      }
+      if (!has_size_of(stored.vector.layout(), space)) {
+        core::fatal("an auxiliary field does not have the size of its function space; replace the "
+                    "physics before the size of the state is changed");
+      }
+    }
+  }
+
+  /// Whether a layout has the size of a function space.
+  ///
+  /// @param layout The layout.
+  /// @param space The space.
+  /// @return True if all numbers of their shapes are equal.
+  [[nodiscard]] static bool has_size_of(const layout_type& layout, const auto& space) {
+    const core::Shape expected = space.shape();
+    const core::Shape& shape = layout.shape();
+    return expected.owned == shape.owned && expected.ghost == shape.ghost &&
+           expected.components == shape.components;
   }
 
   /// Where the values of each cell are in an auxiliary field.
@@ -373,6 +465,7 @@ private:
   Physics physics_;    ///< The equations and the method.
   const Space* space_; ///< Where the values of each cell are in the state.
   layout_type layout_; ///< The layout of the state.
+  core::MemoryRegistry<B, C>* registry_ = nullptr; ///< Where the arrays are from.
   std::unique_ptr<Storage> storage_; ///< The arrays, once there is a registry.
   bool is_set_up_ = false; ///< Whether the setup was done for the current size.
 };
