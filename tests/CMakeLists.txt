@@ -10,7 +10,7 @@
 #   ansatz_test(solve_tests.cpp DERIVATIVES LIBRARIES ansatz::solve)
 #
 # Enzyme relies on the optimizer and can crash the compiler without it, so such a file is
-# only built if ANSATZ_DERIVATIVE_TESTS is on, as in the presets release and checked. It
+# only built if ANSATZ_DERIVATIVE_TESTS is on, as in the presets release, checked and coverage. It
 # also gets the CTest label "derivatives" and links to ansatz::derivatives. Tests of the
 # same code that need no derivatives go in a file of their own, so that they run in every
 # preset.
@@ -210,10 +210,15 @@ set_source_files_properties(eos/ideal_gas_properties_tests.cpp PROPERTIES COMPIL
 ansatz_test(eos/ideal_gas_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/needed_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(eos/properties_tests.cpp LIBRARIES ansatz::eos)
-ansatz_test(eos/real_gas_properties_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos misaligned_malloc)
-set_source_files_properties(eos/real_gas_properties_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
+# With counters for coverage, Enzyme fails on this file. The next one runs the same code.
+if(NOT CPP_CHECKS STREQUAL "coverage")
+  ansatz_test(eos/real_gas_properties_native_tests.cpp DERIVATIVES
+              LIBRARIES ansatz::eos misaligned_malloc)
+  set_source_files_properties(eos/real_gas_properties_native_tests.cpp
+                              PROPERTIES COMPILE_OPTIONS -march=native)
+else()
+  set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests eos/real_gas_properties_native_tests.cpp)
+endif()
 ansatz_test(eos/real_gas_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 set_source_files_properties(eos/real_gas_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(eos/temperature_derivatives_native_tests.cpp DERIVATIVES
@@ -249,7 +254,9 @@ set_source_files_properties(linalg/small_derivatives_native_tests.cpp
 # With the least optimization that is supported. More of it hides mistakes of Enzyme in loops,
 # because the compiler unrolls them first.
 ansatz_test(linalg/small_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
-set_source_files_properties(linalg/small_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
+if(NOT CPP_CHECKS STREQUAL "coverage") # its counters need more, see core/CMakeLists.txt
+  set_source_files_properties(linalg/small_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
+endif()
 ansatz_test(linalg/small_lu_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_matrix_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/small_vector_tests.cpp LIBRARIES ansatz::linalg)

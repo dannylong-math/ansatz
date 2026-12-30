@@ -50,7 +50,8 @@ it is installed.
 | `debug` | `-O0`, assertions on | no | no | no |
 | `release` | optimized, assertions off | yes | no | no |
 | `checked` | `-O2`, assertions on | yes | yes | yes |
-| `asan`, `coverage`, `analyze` | `-O0` or `-O1` with one kind of check | no | yes | yes |
+| `asan`, `analyze` | `-O0` or `-O1` with one kind of check | no | yes | yes |
+| `coverage` | `-O0`, but `-O2` for derivative tests | yes | yes | yes |
 | `tsan` | `-O1` with ThreadSanitizer | no | no | yes |
 
 Enzyme relies on the optimizer and can crash the compiler without it. Tests that use it are

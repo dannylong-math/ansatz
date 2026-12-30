@@ -68,6 +68,10 @@ target_compile_options(ansatz_derivatives INTERFACE
 if(CPP_CHECKS STREQUAL "analyze")
   # clang-tidy takes Enzyme for a plugin of its static analyzer, and warns that it is not.
   target_compile_options(ansatz_derivatives INTERFACE -Wno-analyzer-incompatible-plugin)
+elseif(CPP_CHECKS STREQUAL "coverage")
+  # Enzyme needs the optimizer, and with counters in the code -O1 is not always enough. The counts
+  # stay right, as Clang places the counters before it optimizes.
+  target_compile_options(ansatz_derivatives INTERFACE -O2)
 endif()
 
 # Communication between processes, for <ansatz/core/mpi.hpp>. Nothing else needs MPI.
