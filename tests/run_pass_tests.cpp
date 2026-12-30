@@ -33,6 +33,17 @@ struct View {
   std::span<double> values() const { return numbers; }
 };
 
+// Three values of its own and a copy of another one.
+struct FieldWithCopies {
+  struct Refresh {
+    void wait() const {}
+  };
+  std::vector<double> numbers{1, 2, 3, 4};
+  [[nodiscard]] std::span<const double> values() const { return numbers; }
+  [[nodiscard]] std::span<const double> owned_values() const { return values().first(3); }
+  [[nodiscard]] Refresh start_refresh_ghosts() const { return {}; }
+};
+
 template <class Field>
 concept CanBeWritten =
     requires(Field& field) { core::scatter_into<Combine::add>(field, PerCell()); };
@@ -103,6 +114,25 @@ const suite<"run_pass"> run_pass_suite = [] {
       core::run_pass(context, batches, CopyPositive(), std::tuple{core::gather_from(three, PerCell())},
                      core::scatter_into<Combine::add>(out, PerCell())).ignore();
     });
+  };
+
+  tag("fn:ansatz::core::run_pass") / "a ghost value in an interior batch is caught"_test = [] {
+    const core::Context context;
+    constexpr std::array<core::LocalIndex, 4> cells{0, 1, 2, 3};
+    const auto run = [&](const auto& field, core::LocalIndex interior_cells) {
+      Numbers<double> out{std::vector<double>(4)};
+      return core::run_pass(context, core::ListedCellBatches<1>(cells, interior_cells), CopyPositive(),
+                            std::tuple{core::gather_from(field, PerCell())},
+                            core::scatter_into<Combine::add>(out, PerCell()));
+    };
+    // Both have three values of their own.
+    const FieldInPlace elsewhere;
+    const FieldWithCopies copies;
+    expect(static_cast<bool>(run(elsewhere, 3)));
+    expect(static_cast<bool>(run(copies, 3)));
+    const std::string message = "or to a ghost value in an interior batch";
+    expect_asserts(message, [&] { run(elsewhere, 4).ignore(); });
+    expect_asserts(message, [&] { run(copies, 4).ignore(); });
   };
 
   tag("fn:ansatz::core::run_pass") / "writing a field that it reads is caught"_test = [] {

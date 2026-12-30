@@ -105,7 +105,8 @@ private:
 // and ends all reads of the group before it starts or waits for anything else. Only one thing is
 // allowed in between: to wait for the end of reads of earlier groups, before a value changes or is
 // read again. Builds with assertions also compare the steps of the ranks at the start of each read,
-// which counts as a message of the group.
+// which counts as a message of the group. A rank may compute in between, as this waits for nobody:
+// run_pass computes batches that read no ghost values before it waits.
 // TODO: report a sum that breaks the rule, which now lets ranks wait forever.
 //
 // Why ranks never wait in a circle: all start copies, reads, sums, messages and so on in one common

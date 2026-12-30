@@ -107,9 +107,11 @@ struct Square {
   struct Scratch {
     std::array<ansatz::core::Simd<double, 4>, 3> copies;
   };
+  std::vector<std::string_view>* log = nullptr;  // gets an entry for each batch
   ansatz::core::EvaluationError operator()(const auto& /*batch*/, const auto& in, Scratch& scratch,
                                            auto& out) const {
     const auto& [u] = in;
+    if (log != nullptr) { log->emplace_back("batch"); }
     scratch.copies[2] = u[0];
     out[0] = scratch.copies[2] * scratch.copies[2];
     return ansatz::core::EvaluationError::none;
@@ -142,6 +144,107 @@ void add_pass_tests() {
     expect(static_cast<bool>(result));
     expect(that % out.numbers == std::vector<double>{101, 202, 303, 1010, 3030});
     expect(that % u.log == std::vector{"start"sv, "wait"sv, "loop"sv, "end"sv});
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
+      "computes interior batches while it waits for ghost values"_test = []<class B>() {
+    const core::Context context{B()};
+    struct Case {
+      std::vector<core::LocalIndex> cells;
+      core::LocalIndex interior_cells;
+      core::PassOptions options;
+      std::vector<std::string_view> log;
+      std::vector<double> want;
+    };
+    const std::vector<double> all{1, 2, 3, 10, 30};
+    const std::vector<double> none(5);
+    const core::PassOptions wait_first{.compute_while_waiting = false};
+    const auto start = "start"sv, batch = "batch"sv, wait = "wait"sv, end = "end"sv;
+    const std::vector<Case> cases{
+        {{2, 0, 1, 4, 3}, 3, {}, {start, batch, wait, batch, batch, end}, all},
+        {{2, 0, 1, 4, 3}, 3, wait_first, {start, wait, batch, batch, batch, end}, all},
+        {{2, 0, 1, 4, 3}, 0, {}, {start, wait, batch, batch, batch, end}, all},
+        {{2, 0, 1}, 3, {}, {start, batch, batch, wait, end}, {1, 2, 3, 0, 0}},
+        {{4, 3}, 0, {}, {start, wait, batch, end}, {0, 0, 0, 10, 30}},
+        {{}, 0, {}, {start, wait, end}, none},
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+      const auto& [cells, interior_cells, options, log, want] = cases[i];
+      const FieldInPlace u;
+      Numbers<double> out{none};
+      const auto result = core::run_pass(
+          context, core::ListedCellBatches<2>(cells, interior_cells),
+          [log = &u.log](const auto& /*batch*/, const auto& in, auto& local) {
+            log->emplace_back("batch");
+            local = std::get<0>(in);
+            return EvaluationError::none;
+          },
+          std::tuple{core::gather_from(u, PerCell())},
+          core::scatter_into<Combine::add>(out, PerCell()), options);
+      expect(static_cast<bool>(result)) << "case" << i;
+      expect(that % out.numbers == want) << "case" << i;
+      expect(that % u.log == log) << "case" << i;
+    }
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::PassOptions") /
+      "a failure is the same if interior batches do not wait"_test = []<class B>() {
+    const core::Context context{B()};
+    constexpr std::array<core::LocalIndex, 5> cells{2, 0, 1, 4, 3};  // the last two read ghosts
+    struct Case {
+      std::vector<double> memory;  // the cells find 0 to 4 at 2, 3, 4, 0, 7
+      EvaluationError code;
+      std::string_view message;
+      std::vector<double> want;
+    };
+    const std::array cases{
+        Case{{10, 0, 1, -2, 3, 0, 0, 30}, EvaluationError::invalid_state,
+             "invalid_state in batch 2 (cells 1)", {1, 0, 3, 10, 30}},
+        Case{{0, 0, 1, 2, 3, 0, 0, 30}, EvaluationError::other,
+             "other in batch 4 (cells 3)", {1, 2, 3, 0, 30}},
+        Case{{0, 0, 0, 2, -3, 0, 0, -30}, EvaluationError::invalid_state,
+             "invalid_state in batch 0 (cells 2)", {0, 2, 0, 0, 0}},
+    };
+    for (const auto& [memory, code, message, want] : cases) {
+      for (const bool compute_while_waiting : {true, false}) {
+        const FieldInPlace u{.memory = memory, .log = {}};
+        Numbers<double> out{std::vector<double>(5)};
+        const auto result = core::run_pass(
+            context, core::ListedCellBatches<1>(cells, 3), CopyPositive(),
+            std::tuple{core::gather_from(u, PerCell())},
+            core::scatter_into<Combine::add>(out, PerCell()),
+            {.compute_while_waiting = compute_while_waiting});
+        expect(not result) << message << fatal;
+        expect(result.error().error_code == code) << message;
+        expect(that % result.error().message == message) << compute_while_waiting;
+        expect(that % out.numbers == want) << message;
+        expect(that % u.log == std::vector{"start"sv, "wait"sv, "end"sv}) << message;
+      }
+    }
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::run_pass") / tag("fn:ansatz::core::KernelScratch") /
+      "interior and other batches share the scratch memory"_test = []<class B>() {
+    const core::Context context{B()};
+    core::MemoryRegistry registry(context);
+    core::KernelScratch<Square, B> scratch(registry);
+    registry.allocate();
+    constexpr std::array<core::LocalIndex, 6> cells{2, 0, 1, 0, 4, 3};  // 0 twice, to fill a batch
+    const auto start = "start"sv, batch = "batch"sv, wait = "wait"sv, end = "end"sv;
+    for (const bool compute_while_waiting : {true, false}) {
+      const FieldInPlace u;
+      Numbers<double> out{std::vector<double>(5)};
+      const auto result = core::run_pass(
+          context, core::ListedCellBatches<4>(cells, 4), Square{&u.log}, scratch,
+          std::tuple{core::gather_from(u, PerCell())},
+          core::scatter_into<Combine::add>(out, PerCell()),
+          {.compute_while_waiting = compute_while_waiting});
+      expect(static_cast<bool>(result));
+      expect(that % out.numbers == std::vector<double>{2, 4, 9, 100, 900});
+      const auto want = compute_while_waiting ? std::vector{start, batch, wait, batch, end}
+                                              : std::vector{start, wait, batch, batch, end};
+      expect(that % u.log == want) << compute_while_waiting;
+    }
   } | std::tuple<Backends...>{};
 
   tag("fn:ansatz::core::run_pass") / "adds what neighboring cells contribute"_test = []<class B>() {
