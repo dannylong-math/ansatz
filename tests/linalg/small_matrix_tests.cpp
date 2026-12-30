@@ -42,6 +42,12 @@ constexpr SmallMatrix numbered({{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}});
 static_assert(std::same_as<decltype(numbered), const SmallMatrix<double, 2, 3>>);
 static_assert(numbered[1, 0] == 4.0);
 static_assert((numbered * SmallVector{1.0, 0.0, -2.0})[1] == -8.0);
+static_assert((numbered - 2 * numbered)[1, 2] == -6.0);
+
+template <class A, class B>
+concept CanBeAdded = requires(const A& a, const B& b) { a + b; };
+static_assert(CanBeAdded<SmallMatrix<double, 2, 3>, SmallMatrix<double, 2, 3>>);
+static_assert(not CanBeAdded<SmallMatrix<double, 2, 3>, SmallMatrix<double, 3, 2>>);
 
 const suite<"small matrix"> small_matrix_suite = [] {
   tag("fn:ansatz::linalg::SmallMatrix::apply") / "multiplies a vector"_test = []<class T>() {
@@ -100,6 +106,39 @@ const suite<"small matrix"> small_matrix_suite = [] {
           }
         }
       } | std::tuple<float, Simd<double, 2>, Simd<float, 4>>{};
+
+  tag("fn:ansatz::linalg::SmallMatrix") / tag("fn:ansatz::linalg::outer") /
+      "sums and products read like formulas"_test = []<class T>() {
+        T speed = 0; // 1, 2, ...
+        for (int l = 0; l < lanes<T>; ++l) { set_lane(speed, l, 1.0 + l); }
+        const SmallVector<T, 2> u{3, 5};
+        const SmallVector<T, 3> velocity{speed, 0, -2};
+        const SmallMatrix<T, 2, 3> gradient({{1, 2, 3}, {4, 5, 6}});
+        const SmallMatrix<T, 2, 3> flux = outer(u, velocity) - speed * gradient + 2 * -gradient;
+        SmallMatrix<T, 2, 3> steps = outer(u, velocity);
+        steps -= speed * gradient;
+        steps *= 2;
+        steps += flux;
+        for (int l = 0; l < lanes<T>; ++l) {
+          const double v = 1.0 + l;
+          const std::array<double, 6> product{3 * v, 0, -6, 5 * v, 0, -10};
+          for (std::size_t i = 0; i < 2; ++i) {
+            for (std::size_t j = 0; j < 3; ++j) {
+              const auto k = static_cast<double>(3 * i + j + 1);
+              const double p = product[3 * i + j];
+              expect(that % double{lane(flux[i, j], l)} == p - (v + 2) * k) << l << i << j;
+              expect(that % double{lane(steps[i, j], l)} == 3 * p - (3 * v + 2) * k) << l << i << j;
+            }
+          }
+        }
+      } | all_types{};
+
+  tag("fn:ansatz::linalg::SmallMatrix") / "can be scaled by one of its numbers"_test = [] {
+    SmallMatrix a({{2.0, 3.0}});
+    a *= a[0, 0];
+    expect(that % a[0, 0] == 4.0);
+    expect(that % a[0, 1] == 6.0);
+  };
 
   tag("fn:ansatz::linalg::SmallMatrix") / "reports an index that is too large"_test = [] {
     const auto read = [](std::size_t i, std::size_t j) {

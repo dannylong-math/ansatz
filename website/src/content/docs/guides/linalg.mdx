@@ -135,6 +135,10 @@ allocate memory. Small vectors have the algebra above.
 `y = a * x` multiplies a matrix by a vector. The function `apply` does the same for solvers, which
 take any linear operator and check whether it succeeded.
 
+Matrices of the same size can be added, subtracted and multiplied by a number. With
+`ansatz::linalg::outer`, the flux of a field that moves and diffuses is
+`outer(u, velocity) - diffusivity * gradient`.
+
 `ansatz::linalg::SmallLU` solves small systems of equations. This is one step of Newton's method,
 with the matrix from `ansatz::core::jacobian`:
 
