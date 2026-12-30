@@ -22,6 +22,12 @@
 /// `jvp`, `gradient` and `jacobian` then use `derivative` wherever `temperature` is called, also
 /// deep inside another function. Nothing compares the two, so test them against each other.
 ///
+/// `gradient` finds the derivative by each number of the argument with a call of `derivative` of its
+/// own. A function of many numbers can state all of them at once, in a third member function
+/// `transposed_derivative(x, weights, value)`: the gradient of the sum of its results, each
+/// multiplied by its weight. For the solution of a linear system by its right side, that is one
+/// solve with the transposed matrix.
+///
 /// Second derivatives differentiate `derivative`. There, `T` is again the result of `temperature`,
 /// with the derivative that it states. They do not compile if `derivative` itself calls `jvp` or
 /// `gradient`: write its formula out where second derivatives are needed. In nested derivatives,
@@ -50,6 +56,10 @@ namespace ansatz::core {
 /// value of the function at `x`. This returns the derivative along the direction `dx`, in the type
 /// of the function's result, and is linear in `dx`.
 ///
+/// It can also have `transposed_derivative(x, weights)` or `transposed_derivative(x, weights,
+/// value)`. This returns \f$f'(x)^T w\f$ for the weights \f$w\f$, in the type of `X`, and saves
+/// `gradient` time.
+///
 /// The function is trivially copyable, as kernels are copied to where they run.
 ///
 /// @tparam F Type of the function.
@@ -67,9 +77,11 @@ namespace detail {
 
 template <class N> struct Lane {
   using type = N;
+  using all = N;
 };
 template <class T, int N> struct Lane<Simd<T, N>> {
   using type = T;
+  using all = T __attribute__((ext_vector_type(N)));
 };
 
 template <PointValue V> void mark_point(const V& v) {
@@ -113,6 +125,47 @@ Y stated_derivative(const F& function, const X& x, const X& dx, const Y& value) 
   }
 }
 
+// Copies number by number, with `volatile` on the side of the memory that a rule uses, as the
+// optimizer and Enzyme otherwise misunderstand each other there:
+// - After Enzyme, the compiler can take what one call wrote for the result of the next call too,
+//   if both use the same memory. It never does so for a `volatile` load.
+// - Before Enzyme, the compiler can turn constants into integers of the same bits, which Enzyme then
+//   takes for their own derivatives. It never does so for a `volatile` store.
+template <PointValue V> void copy_numbers(const auto* from, auto* to) {
+  for (std::size_t i = 0; i < sizeof(V) / sizeof(*to); ++i) to[i] = from[i];
+}
+template <PointValue V> using LanesOf = typename Lane<typename NumberIn<V>::type>::all;
+template <PointValue V> V read_from_memory(const V& v) {
+  V copy{};
+  copy_numbers<V>(reinterpret_cast<const volatile LanesOf<V>*>(&v),
+                  reinterpret_cast<LanesOf<V>*>(&copy));
+  return copy;
+}
+template <PointValue V> void write_to_memory(const V& v, V& memory) {
+  copy_numbers<V>(reinterpret_cast<const LanesOf<V>*>(&v),
+                  reinterpret_cast<volatile LanesOf<V>*>(&memory));
+}
+
+// Whether F states the transposed derivative too, and whether that uses the value.
+template <class F, class X>
+concept TransposesWithValue =
+    requires(const F& f, const X& x, const ValueAt<F, X>& y) { f.transposed_derivative(x, y, y); };
+template <class F, class X>
+concept TransposesWithoutValue =
+    requires(const F& f, const X& x, const ValueAt<F, X>& y) { f.transposed_derivative(x, y); };
+template <class F, class X>
+concept StatesTransposedDerivative = TransposesWithValue<F, X> || TransposesWithoutValue<F, X>;
+
+template <class F, class X, class Y>
+X stated_transposed_derivative(const F& function, const X& x, const Y& weights, const Y& value) {
+  const F f = constant_copy(function);
+  if constexpr (TransposesWithValue<F, X>) {
+    return f.transposed_derivative(x, weights, value);
+  } else {
+    return f.transposed_derivative(x, weights);
+  }
+}
+
 // A call that a gradient has passed on its way forward, and needs again on its way back.
 template <class F, class X> struct RecordedCall {
   F f;
@@ -130,7 +183,8 @@ template <class F, class X> struct RuleInput {
   // Takes the point by value. With a reference, the compiler copies two `float`s as one integer,
   // whose second derivative Enzyme cannot handle. The function is copied as a constant, as Enzyme
   // cannot tell the type of what a plain copy of several numbers holds.
-  RuleInput(const F& function, X point) : f(constant_copy(function)), x(point) {
+  RuleInput(const F& function, X point) : f(constant_copy(function)) {
+    write_to_memory(point, x);
     set_null_unnoticed(last_call);
   }
 
@@ -184,13 +238,19 @@ template <class F, class X> struct DerivativeRule {
     auto& input_bar = *static_cast<Input*>(in_bar);
     assert(input_bar.last_call != nullptr);
     const RecordedCall<F, X>& call = *input_bar.last_call;
-    // TODO(benchmarks): for many inputs, let Enzyme transpose `derivative` instead.
-    for (std::size_t j = 0; j < number_count<X>(); ++j) {
-      X direction{};
-      number_at(direction, j) = 1;
-      Y column = stated_derivative(call.f, call.x, direction, call.value);
-      for (std::size_t i = 0; i < number_count<Y>(); ++i) {
-        number_at(input_bar.x, j) += number_at(column, i) * number_at(weights, i);
+    if constexpr (StatesTransposedDerivative<F, X>) {
+      X slopes = stated_transposed_derivative(call.f, call.x, weights, call.value);
+      for (std::size_t j = 0; j < number_count<X>(); ++j) {
+        number_at(input_bar.x, j) += number_at(slopes, j);
+      }
+    } else {
+      for (std::size_t j = 0; j < number_count<X>(); ++j) {
+        X direction{};
+        number_at(direction, j) = 1;
+        Y column = stated_derivative(call.f, call.x, direction, call.value);
+        for (std::size_t i = 0; i < number_count<Y>(); ++i) {
+          number_at(input_bar.x, j) += number_at(column, i) * number_at(weights, i);
+        }
       }
     }
     input_bar.last_call = call.previous;
@@ -208,8 +268,9 @@ template <class F, class X> struct DerivativeRule {
 /// a lambda's captures would take part. So the argument has to contain all that a derivative is
 /// taken by: a temperature from energy and density takes both, in one array.
 ///
-/// `gradient` calls `derivative` once for each number in the argument. It remembers each call on
-/// the heap until then, so it does not work on a GPU.
+/// `gradient` calls `derivative` once for each number in the argument, or `transposed_derivative`
+/// once if the function has it. It remembers each call on the heap until then, so it does not work
+/// on a GPU.
 ///
 /// The compiler does not inline the function, so it suits work that takes longer than a call.
 ///
@@ -236,7 +297,7 @@ public:
     // Without this, Enzyme can delay the call until a gradient comes back, although the result is
     // read before. It never delays a call that is followed by code it does not know.
     asm volatile("");
-    return y;
+    return detail::read_from_memory(y);
   }
 
 private:

@@ -47,6 +47,32 @@ struct TripledProducts {
 };
 constexpr WithDerivative tripled_products{TripledProducts{}};
 
+// Its derivative uses the value, which is given to it.
+struct DoubledExp {
+  template <class Real>
+  Real operator()(Real x) const { return core::exp(x); }
+
+  template <class Real>
+  Real derivative(Real /*x*/, Real dx, Real value) const { return 2 * value * dx; }
+};
+constexpr WithDerivative doubled_exp{DoubledExp{}};
+
+// (x y, y^2), with the derivative tripled, and its transpose multiplied by 5.
+struct ProductsBothWays : TripledProducts {
+  template <class Real>
+  Pair<Real> transposed_derivative(const Pair<Real>& x, const Pair<Real>& weights) const {
+    return {5 * x[1] * weights[0], 5 * (x[0] * weights[0] + 2 * x[1] * weights[1])};
+  }
+};
+
+// The same, for a derivative that uses the value.
+struct ExpBothWays : DoubledExp {
+  template <class Real>
+  Real transposed_derivative(Real /*x*/, Real weight, Real value) const {
+    return 5 * value * weight;
+  }
+};
+
 // Holds a pointer to its coefficient, as a function that needs a table would.
 struct ScaledProduct {
   const double* factor;
@@ -67,16 +93,6 @@ struct ScaledSquare {
   double operator()(double x) const { return factor * x * x; }
   double derivative(double x, double dx) const { return 2 * factor * x * dx; }
 };
-
-// Its derivative uses the value, which is given to it.
-struct DoubledExp {
-  template <class Real>
-  Real operator()(Real x) const { return core::exp(x); }
-
-  template <class Real>
-  Real derivative(Real /*x*/, Real dx, Real value) const { return 2 * value * dx; }
-};
-constexpr WithDerivative doubled_exp{DoubledExp{}};
 
 template <class Real, class Want>
 void expect_each_lane(Real got, Real x, const Want& want) {
@@ -118,6 +134,28 @@ const suite<"with derivative"> with_derivative_suite = [] {
         expect_each_lane(jvp(f, x, Real(1)).derivative, x, slope);
         expect_each_lane(gradient(f, x), x, slope);
       } | all_types{};
+
+  // Both ways state other numbers, so the result tells which one was used.
+  tag("fn:ansatz::core::WithDerivative") / tag("fn:ansatz::core::gradient") /
+      "a gradient uses the transposed derivative"_test = []<class Real>() {
+    const WithDerivative products{ProductsBothWays{}};
+    // y (x y) + y^2 has the gradient (y^2, 2 x y + 2 y), where 1 x y is not from the products.
+    const auto f = [&](const std::array<Real, 2>& x) {
+      const auto y = products(x);
+      return x[1] * y[0] + y[1];
+    };
+    const Real y = sample<Real>();
+    const std::array<Real, 2> x{y + 1, y};
+    const auto slopes = [&](const std::array<Real, 2>& at) { return gradient(f, at); };
+    const auto [first, second] = jvp(slopes, x, std::array<Real, 2>{1, 0});
+    expect_each_lane(first[0], y, [](double at) { return 5 * at * at; });
+    expect_each_lane(first[1], y, [](double at) { return (6 * (at + 1) + 10) * at; });
+    expect_each_lane(second[1], y, [](double at) { return (3 + 5) * at; });
+    expect_each_lane(jvp(f, x, {1, 0}).derivative, y, [](double at) { return 3 * at * at; });
+
+    const WithDerivative exp{ExpBothWays{}};
+    expect_each_lane(gradient(exp, y), y, [](double at) { return 5 * std::exp(at); });
+  } | all_types{};
 
   // The function runs forward through the loop, and its derivative backward.
   tag("fn:ansatz::core::WithDerivative") / tag("fn:ansatz::core::gradient") /
