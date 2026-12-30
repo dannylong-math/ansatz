@@ -671,14 +671,13 @@ set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests compile_failures/re
 function(result_compile_test name)
   set(command "${CMAKE_CXX_COMPILER}" ${cxx_flags} -std=c++23 -fsyntax-only
       ${core_includes} ${core_definitions} ${core_options})
-  if(ARGC GREATER 1)
-    list(APPEND command "-D${ARGV1}")
-  endif()
-  add_test(NAME result_${name}
-    COMMAND ${command} "${CMAKE_CURRENT_SOURCE_DIR}/compile_failures/result.cpp"
-    COMMAND_EXPAND_LISTS)
-  if(ARGC GREATER 1)
-    set_tests_properties(result_${name} PROPERTIES PASS_REGULAR_EXPRESSION "error: ${ARGV2}")
+  list(APPEND command "${CMAKE_CURRENT_SOURCE_DIR}/compile_failures/result.cpp")
+  if(ARGC EQUAL 1)
+    add_test(NAME result_${name} COMMAND ${command} COMMAND_EXPAND_LISTS)
+  else()
+    add_test(NAME result_${name}
+      COMMAND "${CMAKE_COMMAND}" -D "COMMAND=${command};-D${ARGV1}" -D "EXPECTED=error: ${ARGV2}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_error.cmake")
   endif()
 endfunction()
 
@@ -767,15 +766,18 @@ if(undeclared)
   message(FATAL_ERROR "Declare these with ansatz_test in tests/CMakeLists.txt: ${undeclared}")
 endif()
 
-# add_project_test(<name> <directory> [<option>...]) builds the project in a directory, which uses
-# ansatz as another project would, as a test.
+# add_project_test(<name> <directory> [EXPECTED <regex>] [<option>...]) builds the project in a
+# directory, which uses ansatz as another project would, as a test. With EXPECTED, it has to fail
+# with this error.
 function(add_project_test name directory)
+  cmake_parse_arguments(PARSE_ARGV 2 arg "" "EXPECTED" "")
   add_test(NAME ${name}
     COMMAND "${CMAKE_COMMAND}"
       -D "SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/${directory}"
       -D "BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/${name}"
       -D "GENERATOR=${CMAKE_GENERATOR}"
-      -D "OPTIONS=-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER};-DEnzyme_DIR=${Enzyme_DIR};${ARGN}"
+      -D "OPTIONS=-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER};-DEnzyme_DIR=${Enzyme_DIR};${arg_UNPARSED_ARGUMENTS}"
+      -D "EXPECTED=${arg_EXPECTED}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/build_project.cmake")
 endfunction()
 
@@ -789,10 +791,10 @@ endif()
 # loop_misuse/.
 if(ANSATZ_DERIVATIVE_TESTS)
   function(add_loop_misuse_test name mistake)
-    add_project_test(${name} loop_misuse "-DMISTAKE=${mistake}" ${ARGN})
-    set_tests_properties(${name} PROPERTIES
-      TIMEOUT 300 # Enzyme may not finish if it follows the code of alpaka
-      PASS_REGULAR_EXPRESSION "error: Enzyme: [^\n]*take derivatives inside a loop, not of a loop")
+    add_project_test(${name} loop_misuse "-DMISTAKE=${mistake}" ${ARGN}
+      EXPECTED "error: Enzyme: [^\n]*take derivatives inside a loop, not of a loop")
+    # Enzyme may not finish if it follows the code of alpaka.
+    set_tests_properties(${name} PROPERTIES TIMEOUT 300)
   endfunction()
 
   add_project_test(loop_misuse_none loop_misuse)
@@ -821,9 +823,7 @@ add_index_sizes_test(both_32 -DANSATZ_GLOBAL_INDEX_BITS=32
                      -DEXPECTED_GLOBAL_BITS=32 -DEXPECTED_LOCAL_BITS=32)
 add_index_sizes_test(both_64 -DANSATZ_LOCAL_INDEX_BITS=64
                      -DEXPECTED_GLOBAL_BITS=64 -DEXPECTED_LOCAL_BITS=64)
-add_index_sizes_test(global_smaller -DANSATZ_GLOBAL_INDEX_BITS=32 -DANSATZ_LOCAL_INDEX_BITS=64)
-set_tests_properties(index_sizes_global_smaller PROPERTIES
-  PASS_REGULAR_EXPRESSION "ANSATZ_GLOBAL_INDEX_BITS \\(32\\) is smaller")
-add_index_sizes_test(unsupported -DANSATZ_LOCAL_INDEX_BITS=16)
-set_tests_properties(index_sizes_unsupported PROPERTIES
-  PASS_REGULAR_EXPRESSION "ANSATZ_LOCAL_INDEX_BITS is '16'")
+add_index_sizes_test(global_smaller -DANSATZ_GLOBAL_INDEX_BITS=32 -DANSATZ_LOCAL_INDEX_BITS=64
+                     EXPECTED "ANSATZ_GLOBAL_INDEX_BITS [(]32[)] is smaller")
+add_index_sizes_test(unsupported -DANSATZ_LOCAL_INDEX_BITS=16
+                     EXPECTED "ANSATZ_LOCAL_INDEX_BITS is '16'")
