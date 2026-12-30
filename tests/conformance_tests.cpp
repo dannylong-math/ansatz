@@ -10,6 +10,7 @@
 #include <ansatz/core/vector.hpp>
 #include <ansatz/eos/concepts.hpp>
 #include <ansatz/eos/constant_heat_capacity.hpp>
+#include <ansatz/eos/equation_of_state.hpp>
 #include <ansatz/eos/nasa_7.hpp>
 #include <ansatz/eos/nasa_9.hpp>
 #include <ansatz/eos/peng_robinson.hpp>
@@ -22,6 +23,8 @@
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/mesh/function_space.hpp>
 #include <ansatz/phys/concepts.hpp>
+#include <ansatz/phys/fluid.hpp>
+#include <ansatz/phys/pure_fluid.hpp>
 
 namespace {
 using namespace boost::ut;
@@ -62,6 +65,10 @@ static_assert(eos::HelmholtzModel<eos::PengRobinson<2>>);
 
 static_assert(phys::FunctionSpace<mesh::FunctionSpace<1, mesh::ContinuousNodes<1>>>);
 static_assert(phys::FunctionSpace<mesh::FunctionSpace<3, mesh::ContinuousNodes<4>, 5>>);
+
+static_assert(phys::Fluid<phys::PureFluid<eos::ConstantHeatCapacity<1>, eos::NoResidual<1>>>);
+static_assert(phys::Fluid<phys::PureFluid<eos::Nasa7<1>, eos::PengRobinson<1>>,
+                          core::Simd<float, 8>>);
 
 const suite<"conformance"> conformance_suite = [] {
   "every type satisfies its concepts"_test = [] { expect(true) << "or this does not compile"; };
