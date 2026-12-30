@@ -51,7 +51,7 @@ template <std::size_t N> struct NoResidual {
 /// `-O1` or higher.
 ///
 /// @tparam Ideal Type of the ideal part, such as `ConstantHeatCapacity`.
-/// @tparam Residual Type of the residual part.
+/// @tparam Residual Type of the residual part, such as `PengRobinson`.
 template <IdealModel Ideal, HelmholtzModel Residual = NoResidual<Ideal::component_count>>
   requires(Ideal::component_count == Residual::component_count)
 class EquationOfState {

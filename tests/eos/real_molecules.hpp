@@ -20,10 +20,13 @@ using ansatz::linalg::SmallVector;
 struct Molecule {
   double critical_temperature;  // [K]
   double critical_pressure;     // [Pa]
+  double acentric_factor;       // [-]
 };
-inline constexpr Molecule nitrogen{126.192, 3.3958e6};
-inline constexpr Molecule oxygen{154.581, 5.043e6};
-inline constexpr Molecule carbon_dioxide{304.1282, 7.3773e6};
+inline constexpr Molecule methane{190.564, 4.5992e6, 0.011};
+inline constexpr Molecule nitrogen{126.192, 3.3958e6, 0.0372};
+inline constexpr Molecule oxygen{154.581, 5.043e6, 0.0222};
+inline constexpr Molecule carbon_dioxide{304.1282, 7.3773e6, 0.22394};
+inline constexpr Molecule heavy{650, 1.5e6, 0.6};  // made up, as a long chain
 
 // The species of fugacity_reference.hpp as real molecules, and corrections for their pairs. Not
 // symmetric, as only the mean of both numbers of a pair counts.

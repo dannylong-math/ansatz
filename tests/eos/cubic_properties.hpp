@@ -9,13 +9,16 @@
 #include <ansatz/eos/constant_heat_capacity.hpp>
 #include <ansatz/eos/equation_of_state.hpp>
 #include <ansatz/eos/gas_constant.hpp>
+#include <ansatz/eos/peng_robinson.hpp>
 #include <ansatz/eos/van_der_waals.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 
 #include "cubic_fluids.hpp"
 #include "fugacity_reference.hpp"
+#include "peng_robinson_reference.hpp"
 #include "property_checks.hpp"
 #include "real_molecules.hpp"
 #include "van_der_waals_reference.hpp"
@@ -23,6 +26,7 @@
 namespace {
 using namespace boost::ut;
 using namespace property_checks;
+using cubic_fluids::peng_robinson;
 using cubic_fluids::van_der_waals;
 using real_molecules::Molecule;
 
@@ -60,6 +64,55 @@ const suite<"cubic equations of state"> cubic_properties_suite = [] {
       const double density = 8 * molecule.critical_pressure /
                              (3 * eos::gas_constant * molecule.critical_temperature);
       expect_critical_point<Real>(van_der_waals(molecule), molecule, density);
+    }
+  } | all_types{};
+
+  tag("fn:ansatz::eos::PengRobinson") / tag("fn:ansatz::eos::EquationOfState::evaluate") /
+      "Peng-Robinson: all properties match Fugacity"_test = []<class Real>() {
+    namespace reference = peng_robinson_reference;
+    check_properties<Real>(peng_robinson(real_molecules::carbon_dioxide),
+                           reference::carbon_dioxide);
+    check_properties<Real>(peng_robinson(real_molecules::heavy), reference::heavy);
+    check_properties<Real>(peng_robinson(real_molecules::mixture, real_molecules::pairs),
+                           reference::mixture<Real>);
+  } | all_types{};
+
+  // At a compressibility p / (c R T) of 0.3074013, for every species.
+  tag("fn:ansatz::eos::PengRobinson") / tag("fn:ansatz::eos::EquationOfState::evaluate") /
+      "Peng-Robinson: the critical point is where it should be"_test = []<class Real>() {
+    for (const Molecule& molecule : {real_molecules::carbon_dioxide, real_molecules::heavy}) {
+      const double density =
+          molecule.critical_pressure /
+          (0.30740130869870386 * eos::gas_constant * molecule.critical_temperature);
+      expect_critical_point<Real>(peng_robinson(molecule), molecule, density);
+    }
+  } | all_types{};
+
+  // The formula divides by the volume that the molecules take up.
+  tag("fn:ansatz::eos::PengRobinson") / tag("fn:ansatz::eos::EquationOfState::evaluate") /
+      "Peng-Robinson: a vacuum with a few molecules is an ideal gas"_test = []<class Real>() {
+    constexpr double RT = eos::gas_constant * 300;
+    constexpr double cp = 37.1;
+    constexpr double cv = cp - eos::gas_constant;
+    for (const double c : {1e-3, 1e-5, 1e-10, 1e-15, 1e-20}) {
+      const auto fluid = peng_robinson(real_molecules::carbon_dioxide)
+                             .evaluate(everything, SmallVector<Real, 1>{Real(c)}, 300);
+      const auto expect_near = [&](const Real& got, double want, const char* name) {
+        for (int lane = 0; lane < lanes<Real>; ++lane) {
+          expect(approx(lane_of(got, lane), want, 1e-5 * want)) << name << "c=" << c;
+        }
+      };
+      expect_near(fluid.pressure(), c * RT, "pressure");
+      expect_near(fluid.heat_capacity_v(), c * cv, "c_v");
+      expect_near(fluid.heat_capacity_p(), c * cp, "c_p");
+      expect_near(fluid.sound_speed(), std::sqrt(cp / cv * RT / 0.044), "sound");
+
+      const auto heat_capacity = [](const Real& rho) {
+        return peng_robinson(real_molecules::carbon_dioxide)
+            .evaluate(prop::heat_capacity_p, SmallVector<Real, 1>{rho}, 300)
+            .heat_capacity_p();
+      };
+      expect_near(core::jvp(heat_capacity, Real(c), Real(1)).derivative, cp, "slope of c_p");
     }
   } | all_types{};
 };
