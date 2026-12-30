@@ -26,6 +26,14 @@
 
 namespace ansatz::ode {
 
+namespace detail {
+
+// Stands for all arguments of a function, to find those that take anything. Such a generic function
+// is written for one node, although its declaration also accepts the spans of a slab.
+struct AnyArgument {};
+
+} // namespace detail
+
 /// What a function given to a time stepper returns.
 using EvaluationResult = core::Result<void, core::EvaluationError>;
 
@@ -155,8 +163,15 @@ concept JacobianVectorProduct =
 /// };
 /// ```
 ///
-/// A function that communicates finishes all nodes also after a failure of one. A lambda whose
-/// parameters are all `auto` seems to have this form too, so name their types.
+/// The spans and the numbers in their vectors are valid until the function returns.
+///
+/// A function that communicates finishes all nodes also after a failure of one.
+///
+/// If the parameters or the result of the second form have other types, it is not used, and nothing
+/// reports that. To check it, write
+/// `static_assert(ansatz::ode::SlabImplicitResidual<Decay, Vector>)`, or compare the number of calls
+/// in `StepStatistics`. A generic function whose parameters are all `auto` does not count as having
+/// this form, and gets one node at a time. Such a function has to state its result type.
 ///
 /// @tparam F Type of the function.
 /// @tparam V Type of the vectors.
@@ -169,12 +184,13 @@ concept SlabImplicitResidual =
     requires(F& residual, std::span<const Time, Extent> t, std::span<const V, Extent> u,
              std::span<V, Extent> out) {
       { residual(t, u, u, out) } -> std::same_as<EvaluationResult>;
-    };
+    } && !requires(F& residual, detail::AnyArgument any) { residual(any, any, any, any); };
 
 /// A `JacobianVectorProductSetup` that can also prepare for all nodes of a time slab in one call.
 ///
-/// `setup(t, u, u_dot)` gets spans as `SlabImplicitResidual` does. It is used only together with a
-/// `SlabJacobianVectorProduct`, which then finds the data of all nodes.
+/// `setup(t, u, u_dot)` gets spans as `SlabImplicitResidual` does, which also says how to check that
+/// this form is found. It is used only together with a `SlabJacobianVectorProduct`, which then finds
+/// the data of all nodes.
 ///
 /// @tparam F Type of the function.
 /// @tparam V Type of the vectors.
@@ -185,14 +201,15 @@ concept SlabJacobianVectorProductSetup =
     JacobianVectorProductSetup<F, V, Time> &&
     requires(F& setup, std::span<const Time, Extent> t, std::span<const V, Extent> u) {
       { setup(t, u, u) } -> std::same_as<EvaluationResult>;
-    };
+    } && !requires(F& setup, detail::AnyArgument any) { setup(any, any, any); };
 
 /// A `JacobianVectorProduct` that can also compute the products at all nodes of a time slab in one
 /// call.
 ///
-/// `jvp(t, u, u_dot, v, v_dot, out)` gets spans as `SlabImplicitResidual` does. If there is a setup
-/// too, but not as a `SlabJacobianVectorProductSetup`, only the form for one node is used, with a
-/// setup before each product.
+/// `jvp(t, u, u_dot, v, v_dot, out)` gets spans as `SlabImplicitResidual` does, which also says how
+/// to check that this form is found. If there is a setup too, but not as a
+/// `SlabJacobianVectorProductSetup`, only the form for one node is used, with a setup before each
+/// product.
 ///
 /// @tparam F Type of the function.
 /// @tparam V Type of the vectors.
@@ -204,7 +221,7 @@ concept SlabJacobianVectorProduct =
     requires(F& jvp, std::span<const Time, Extent> t, std::span<const V, Extent> u,
              std::span<V, Extent> out) {
       { jvp(t, u, u, u, u, out) } -> std::same_as<EvaluationResult>;
-    };
+    } && !requires(F& jvp, detail::AnyArgument any) { jvp(any, any, any, any, any, any); };
 
 /// A `Preconditioner` that has data for one state, which are expensive to compute.
 ///
