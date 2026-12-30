@@ -11,11 +11,8 @@ for use inside kernels.
 ## All memory from one place
 
 Vectors are created first and get their memory later, all at once. You can see what the memory
-is used for, and a run that needs more than the computer has ends right there with an error.
-
-Memory limits of a batch system or a container are not known to the library. A run that exceeds
-such a limit also ends there, but the system stops it without a message. Compare the printed
-total of a smaller run with your limit.
+is used for, and a run that needs more than the computer has ends right there with an error. On
+Linux, limits that a batch system or a container sets for the run count as well.
 
 A `ansatz::core::MemoryRegistry` knows every vector. A `ansatz::linalg::Layout` says how many
 entries a rank holds and how many components each has, and creates the vectors:

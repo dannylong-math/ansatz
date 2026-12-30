@@ -521,9 +521,7 @@ private:
 /// Knows every array that is as large as a field, and allocates them all at one place.
 ///
 /// Arrays are created first, and get their memory together in `allocate()`. A run that needs
-/// too much memory therefore ends there, and not hours later, normally with an error that says
-/// so. Limits of a batch system or a container are the exception: they are not known here, and
-/// the system ends a run that exceeds them without a message.
+/// too much memory therefore ends there, and not hours later, with an error that says so.
 ///
 /// It has to live longer than the layouts and arrays that come from it, which is the case if
 /// it is created before them.
@@ -621,9 +619,6 @@ public:
   ///
   /// Each rank writes the first values to its own part, which places it near the core that the
   /// rank runs on. All ranks call this together.
-  ///
-  /// If the arrays exceed a memory limit that a batch system or a container sets for the run,
-  /// the system ends it here without a message. Only what the computer has is checked.
   ///
   /// @return What the memory is used for, to be written to a log.
   /// @throws FatalError if there is not enough memory. If the backend can tell how much memory is
