@@ -3,12 +3,14 @@
 
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
 #include <ansatz/linalg/basis.hpp>
 #include <ansatz/linalg/linear_solver.hpp>
 #include <ansatz/linalg/vector.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <ostream>
@@ -70,6 +72,20 @@ inline Matrix transport(std::size_t n) {
   return a;
 }
 
+// The identity. Counts how often it is told of a change of the size.
+struct CountsResizes {
+  int* resizes;
+
+  template <class Registry>
+  void create_storage(Registry& /*registry*/) {}
+  void after_resize() { ++*resizes; }
+  template <class V>
+  Evaluation apply(const V& x, V& y) {
+    y = x;
+    return ansatz::core::ok();
+  }
+};
+
 // Moves each entry to the next place. GMRES makes no progress until it has all n vectors.
 inline Matrix shift(std::size_t n) {
   Matrix a{std::vector(n, std::vector<double>(n))};
@@ -90,6 +106,13 @@ struct System {
   Solver& connect(Solver& solver) {
     registry.connect(solver);
     return solver;
+  }
+
+  // Gives all vectors another size, with the value 1 in each entry.
+  void resize(ansatz::core::LocalIndex size) {
+    registry.resize(layout, {.owned = size}, []<class S>(std::span<const S>, std::span<S> to) {
+      std::ranges::fill(to, S(1));
+    });
   }
 
   static void set(auto& vector, const std::vector<double>& numbers) {
