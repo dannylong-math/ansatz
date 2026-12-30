@@ -5,6 +5,7 @@
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/cell_batches.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/ghost_neighbor.hpp>
 #include <ansatz/core/index.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/mesh/cartesian.hpp>
@@ -12,11 +13,13 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <limits>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ansatz::mesh {
@@ -98,32 +101,30 @@ public:
 
   struct Group {
     PerDirection<int, Dimension> offset{}; // where the cell is that numbers the nodes
+    int there = 0;                         // the number of the group in that cell
     int first = 0;                         // the first of them among all that this cell numbers
+    int nodes = 1;                         // how many
   };
   static constexpr auto groups = [] {
     std::array<Group, static_cast<std::size_t>(group_count)> all{};
-    std::array<int, static_cast<std::size_t>(group_count)> there{};
     int numbered = 0;
     for (std::size_t g = 0; g != all.size(); ++g) {
       int rest = static_cast<int>(g);
-      int nodes = 1;
       int stride = 1;
       for (std::size_t d = 0; d < directions; ++d) {
         const LineGroup& line = line_groups[static_cast<std::size_t>(rest % line_group_count)];
         rest /= line_group_count;
-        nodes *= line.nodes;
+        all[g].nodes *= line.nodes;
         all[g].offset[d] = line.offset;
-        there[g] += stride * line.there;
+        all[g].there += stride * line.there;
         stride *= line_group_count;
       }
-      if (there[g] != static_cast<int>(g)) continue;
+      if (all[g].there != static_cast<int>(g)) continue;
       all[g].first = numbered;
-      numbered += nodes;
+      numbered += all[g].nodes;
     }
     // The upper ends are lower ends of a neighbor, where they have the same number as here.
-    for (std::size_t g = 0; g != all.size(); ++g) {
-      all[g].first = all[static_cast<std::size_t>(there[g])].first;
-    }
+    for (Group& group : all) group.first = all[static_cast<std::size_t>(group.there)].first;
     return all;
   }();
 
@@ -152,6 +153,45 @@ public:
   }();
 };
 
+// A group of nodes that several ranks use. The order is that in which ranks send their unknowns:
+// the owner numbers its cells in the same order as others number their ghost cells of this owner.
+struct SharedGroup {
+  int rank;              // the other rank
+  core::LocalIndex cell; // the cell that numbers the nodes, by its number on this rank
+  int group;             // the number of the group in that cell
+  auto operator<=>(const SharedGroup&) const = default;
+};
+
+// The groups that this rank shares with others.
+struct SharedGroups {
+  std::vector<SharedGroup> from_others; // those that this rank uses, on its ghost cells
+  std::vector<SharedGroup> to_others;   // those of its own cells that others use
+};
+
+template <class Cell, int Dimension>
+[[nodiscard]] SharedGroups find_shared_groups(const CartesianMesh<Dimension>& mesh) {
+  SharedGroups shared;
+  const core::LocalIndex owned = mesh.owned_cells().end;
+  // TODO(benchmarks): this goes through all cells, but only those next to other ranks matter.
+  for (core::LocalIndex cell = 0; cell < owned; ++cell) {
+    for (const auto& group : Cell::groups) {
+      PerDirection<int, Dimension> back = group.offset;
+      for (int& offset : back) offset = -offset;
+      const core::LocalIndex owner = mesh.neighbor(cell, group.offset);
+      if (owner >= owned) shared.from_others.push_back({mesh.owner(owner), owner, group.there});
+      const core::LocalIndex user = mesh.neighbor(cell, back);
+      if (user >= owned) shared.to_others.push_back({mesh.owner(user), cell, group.there});
+    }
+  }
+  // Several cells of a rank can use the same group.
+  for (auto* const groups : {&shared.from_others, &shared.to_others}) {
+    std::ranges::sort(*groups);
+    const auto repeated = std::ranges::unique(*groups);
+    groups->erase(repeated.begin(), repeated.end());
+  }
+  return shared;
+}
+
 } // namespace detail
 
 /// Numbers the unknowns of a field on a mesh, and tells which ones belong to each cell.
@@ -163,12 +203,17 @@ public:
 /// ```cpp
 /// const mesh::CartesianMesh<3> box(context.communication(), {.cells = {64, 64, 64}});
 /// const mesh::FunctionSpace<3, mesh::ContinuousNodes<2>, 5> space(box); // five components
-/// const linalg::Layout layout(registry.create_layout(space.shape()));
+/// const linalg::Layout layout(registry.create_layout(space.shape()), space.ghost_neighbors());
 /// // In a pass over the cells:
 /// core::run_pass(context, space.batches<4>(), kernel,
 ///                std::tuple{core::gather_from(u, space.index_map())},
 ///                core::scatter_into<core::Combine::add>(residual, space.index_map()));
 /// ```
+///
+/// If the mesh is split between ranks, each unknown belongs to one of them. A rank numbers its own
+/// unknowns first. The unknowns of other ranks on its cells follow, sorted by rank: they are the
+/// ghosts. How their values get here is not decided by the space but by the layout, which gets
+/// `ghost_neighbors()`.
 ///
 /// Any number of spaces can use the same mesh. A space does not refer to it after its construction.
 ///
@@ -239,34 +284,53 @@ public:
 
   /// Numbers the unknowns.
   ///
+  /// All ranks create the space with the same mesh. They do not communicate for it.
+  ///
   /// @param mesh The cells.
-  /// @throws FatalError if the mesh is split between several ranks, which is not supported yet,
-  /// or if a `LocalIndex` cannot count the values.
-  // TODO: with several ranks, number the unknowns of neighbors that this rank uses after its own.
-  explicit FunctionSpace(const CartesianMesh<Dimension>& mesh) {
-    if (std::ranges::any_of(mesh.box().ranks, [](int ranks) { return ranks != 1; })) {
-      core::fatal("a FunctionSpace does not support meshes that are split between ranks yet");
-    }
-    cell_count_ = mesh.owned_cells().end;
-    constexpr core::LocalIndex most_values = std::numeric_limits<core::LocalIndex>::max();
-    if (cell_count_ > most_values / Cell::numbered_by_cell / Components) {
-      core::fatal("a rank has more values of a field than a LocalIndex can count");
-    }
+  /// @throws FatalError if a `LocalIndex` cannot count the values, those of ghosts included.
+  explicit FunctionSpace(const CartesianMesh<Dimension>& mesh)
+      : cell_count_(mesh.owned_cells().end) {
+    if (cell_count_ > most_unknowns / Cell::numbered_by_cell) fail_too_many();
+    const auto shared = detail::find_shared_groups<Cell>(mesh);
+    const std::vector<core::LocalIndex> first_ghosts = number_ghosts(shared.from_others);
+    list_neighbors(mesh, shared);
+
     // TODO: a GPU needs this table in its own memory.
     first_.reserve(static_cast<std::size_t>(cell_count_) * Cell::groups.size());
     for (core::LocalIndex cell = 0; cell < cell_count_; ++cell) {
       for (const auto& group : Cell::groups) {
         const core::LocalIndex neighbor = mesh.neighbor(cell, group.offset);
-        first_.push_back((neighbor * Cell::numbered_by_cell + group.first) * Components);
+        core::LocalIndex unknown = 0;
+        if (neighbor < cell_count_) {
+          unknown = neighbor * Cell::numbered_by_cell + group.first;
+        } else {
+          const detail::SharedGroup wanted{mesh.owner(neighbor), neighbor, group.there};
+          const auto found = std::ranges::lower_bound(shared.from_others, wanted);
+          unknown = first_ghosts[static_cast<std::size_t>(found - shared.from_others.begin())];
+        }
+        first_.push_back(unknown * Components);
       }
     }
   }
 
   /// How much of a field this rank holds, for `ansatz::core::MemoryRegistry::create_layout`.
   ///
-  /// @return The number of unknowns, and of the components of each.
+  /// @return The number of unknowns, those of other ranks that it uses, and the components of each.
   [[nodiscard]] core::Shape shape() const noexcept {
-    return {.owned = cell_count_ * Cell::numbered_by_cell, .components = Components};
+    return {.owned = cell_count_ * Cell::numbered_by_cell,
+            .ghost = ghost_count_,
+            .components = Components};
+  }
+
+  /// What this rank exchanges with others, for `ansatz::linalg::Layout`.
+  ///
+  /// If a space for another mesh takes the place of this one, give its list to
+  /// `ansatz::linalg::Layout::replace_neighbors` after the change of the size.
+  ///
+  /// @return Each rank with which it exchanges anything, once and in increasing order. Empty if the
+  ///   mesh is on one rank. Valid as long as this space.
+  [[nodiscard]] const std::vector<core::GhostNeighbor>& ghost_neighbors() const noexcept {
+    return neighbors_;
   }
 
   /// Where the values of each cell are, for `ansatz::core::gather_from` and
@@ -288,8 +352,64 @@ public:
   }
 
 private:
-  core::LocalIndex cell_count_ = 0;     ///< Number of cells.
-  std::vector<core::LocalIndex> first_; ///< The table of the index map.
+  /// How many unknowns a rank can have.
+  static constexpr core::LocalIndex most_unknowns =
+      std::numeric_limits<core::LocalIndex>::max() / Components;
+
+  /// Stops the run.
+  ///
+  /// @throws FatalError always.
+  [[noreturn]] static void fail_too_many() {
+    core::fatal("a rank has more values of a field than a LocalIndex can count");
+  }
+
+  /// Numbers the unknowns of other ranks that this rank uses.
+  ///
+  /// @param groups Their groups, sorted.
+  /// @return The first unknown of each group.
+  /// @throws FatalError if there are too many.
+  std::vector<core::LocalIndex> number_ghosts(const std::vector<detail::SharedGroup>& groups) {
+    const core::LocalIndex owned = cell_count_ * Cell::numbered_by_cell;
+    std::vector<core::LocalIndex> first;
+    first.reserve(groups.size());
+    for (const auto& [rank, cell, group] : groups) {
+      const int nodes = Cell::groups[static_cast<std::size_t>(group)].nodes;
+      if (nodes > most_unknowns - owned - ghost_count_) fail_too_many();
+      first.push_back(owned + ghost_count_);
+      ghost_count_ += nodes;
+    }
+    return first;
+  }
+
+  /// Lists what to exchange with each rank.
+  ///
+  /// @param mesh The cells.
+  /// @param shared The groups that several ranks use.
+  void list_neighbors(const CartesianMesh<Dimension>& mesh, const detail::SharedGroups& shared) {
+    core::LocalIndex next = cell_count_ * Cell::numbered_by_cell;
+    for (const NeighborRank& other : mesh.neighbor_ranks()) {
+      core::GhostNeighbor neighbor{.rank = other.rank, .send = {}, .receive = {next, next}};
+      const auto of_other = [&](const std::vector<detail::SharedGroup>& groups) {
+        return std::ranges::equal_range(groups, other.rank, {}, &detail::SharedGroup::rank);
+      };
+      for (const auto& [rank, cell, group] : of_other(shared.to_others)) {
+        const auto& nodes = Cell::groups[static_cast<std::size_t>(group)];
+        for (int i = 0; i < nodes.nodes; ++i) {
+          neighbor.send.push_back(cell * Cell::numbered_by_cell + nodes.first + i);
+        }
+      }
+      for (const auto& [rank, cell, group] : of_other(shared.from_others)) {
+        next += Cell::groups[static_cast<std::size_t>(group)].nodes;
+      }
+      neighbor.receive.end = next;
+      if (!neighbor.send.empty() || neighbor.receive.begin != next) neighbors_.push_back(std::move(neighbor));
+    }
+  }
+
+  core::LocalIndex cell_count_ = 0;            ///< Number of cells.
+  core::LocalIndex ghost_count_ = 0;           ///< Number of unknowns of other ranks.
+  std::vector<core::GhostNeighbor> neighbors_; ///< What to exchange with other ranks.
+  std::vector<core::LocalIndex> first_;        ///< The table of the index map.
 };
 
 } // namespace ansatz::mesh

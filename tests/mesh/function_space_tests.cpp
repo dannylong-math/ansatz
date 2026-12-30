@@ -230,14 +230,6 @@ const suite<"function space"> function_space_suite = [] {
     expect_asserts("the space has no such cell", [&] { expect(map(3, 0) >= 0); });
   };
 
-  tag("fn:ansatz::mesh::FunctionSpace") / "refuses a mesh that is split between ranks"_test = [] {
-    // Ranks without cells or ghost cells refuse as well.
-    for (const auto& part : meshes_of_all_ranks<1>({.cells = {1}}, 2)) {
-      expect_refused<mesh::FunctionSpace<1, mesh::ContinuousNodes<1>>>(
-          part, "a FunctionSpace does not support meshes that are split between ranks yet"sv);
-    }
-  };
-
   tag("fn:ansatz::mesh::FunctionSpace") /
       "refuses more unknowns than an index can count"_test = [] {
     const mesh::CartesianMesh<1> fine(core::comm::Single(), {.cells = {1 << 20}}); // 2^31 unknowns
