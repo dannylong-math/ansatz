@@ -265,6 +265,30 @@ const suite<"ranks of a node"> node_ranks_suite = [] {
     }
   } | std::array{1, 2};
 
+  // The copy is started later and made earlier than the read ends.
+  tag("fn:ansatz::core::detail::NodeRanks::start_read") / tag("fn:ansatz::core::detail::NodeRanks::start_copy") /
+      "a read goes on after a copy that was started with it"_test = [](int nodes) {
+    const PretendedNodes run(nodes);
+    const auto node = run.node_ranks();
+    SharedNumbers a{*node};
+    SharedNumbers b{*node};
+    for (int step = 0; step < 3; ++step) {
+      a.own() = (100 * step) + node->rank();
+      b.own() = a.own();
+      std::vector<int> from_b;
+      const auto read_a = a.start_read();
+      const auto copy_b = b.start_copy(from_b);
+      copy_b->wait();
+      read_a->wait();
+      if (node->rank() == 0) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+      expect(that % a.now() == a.expected(step));
+      expect(that % from_b == b.expected(step));
+      read_a->end();
+      read_a->wait_for_readers();
+      a.own() = -1;
+    }
+  } | std::array{1, 2};
+
   // Some ranks write again at once, and the others start something else first. A copy that was
   // started before is made before, during or after the read.
   tag("fn:ansatz::core::detail::NodeRanks::start_read") / tag("slow") /
