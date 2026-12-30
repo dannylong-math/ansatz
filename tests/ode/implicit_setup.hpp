@@ -2,6 +2,8 @@
 #pragma once
 
 #include <ansatz/core/result.hpp>
+#include <ansatz/linalg/block_basis.hpp>
+#include <ansatz/linalg/block_vector.hpp>
 #include <ansatz/linalg/gmres.hpp>
 #include <ansatz/linalg/vector.hpp>
 #include <ansatz/nonlin/newton_solver.hpp>
@@ -35,6 +37,31 @@ struct ImplicitSetup : Setup<T> {
 
   ansatz::linalg::Gmres<Vector> gmres{{.start_from_zero = true}, this->layout};
   ansatz::nonlin::NewtonSolver<Vector> newton;
+};
+
+// Two numbers with a stepper for any implicit method, whose solver takes all nodes of a slab at once.
+template <class T>
+struct SlabSetup : Setup<T> {
+  using Vector = ansatz::linalg::Vector<T>;
+  using Slab = ansatz::linalg::BlockVector<Vector>;
+
+  explicit SlabSetup(const ansatz::ode::TimeStepperSettings& settings,
+                     const ansatz::nonlin::NewtonSettings& newton_settings = {})
+      : stepper(settings, this->layout), newton(newton_settings, stepper.slab_layout()) {
+    newton.add_linear_solver(gmres);
+    stepper.add_nonlinear_solver(newton);
+  }
+
+  // Allocates, and sets both numbers.
+  void connect_and_start(T first, T second) {
+    this->registry.connect(gmres);
+    this->registry.connect(newton);
+    Setup<T>::start_from(stepper, first, second);
+  }
+
+  ansatz::ode::TimeStepper<Vector> stepper;
+  ansatz::linalg::Gmres<Slab> gmres{{.start_from_zero = true}, stepper.slab_layout()};
+  ansatz::nonlin::NewtonSolver<Slab> newton;
 };
 
 // Solves nothing: each solve keeps the guess or fails, as `succeeds` says, which may set the

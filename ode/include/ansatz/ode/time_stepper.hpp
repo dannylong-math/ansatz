@@ -28,6 +28,21 @@
 /// registry.connect(stepper);
 /// registry.allocate();
 /// ```
+///
+/// `Method::radau_slab` is more accurate, and solves for the states at several times of a step
+/// together. The solvers then work with one vector for each of these times. Such solvers work for
+/// each implicit method, so a program can leave the choice to its settings:
+///
+/// ```cpp
+/// ode::TimeStepper stepper({.end_time = 1.0,
+///                           .time_step = 0.1,
+///                           .method = ode::Method::radau_slab,
+///                           .slab_nodes = 3},
+///                          layout);
+/// linalg::Gmres gmres({.start_from_zero = true}, stepper.slab_layout()); // see block_basis.hpp
+/// nonlin::NewtonSolver newton({}, stepper.slab_layout());
+/// // The rest is as before, with the same functions.
+/// ```
 #pragma once
 
 #include <ansatz/core/agree_on_failure.hpp>
@@ -37,6 +52,7 @@
 #include <ansatz/core/result.hpp>
 #include <ansatz/core/schedule.hpp>
 #include <ansatz/core/vector.hpp>
+#include <ansatz/linalg/block_vector.hpp>
 #include <ansatz/ode/callbacks.hpp>
 #include <ansatz/ode/nonlinear_solver.hpp>
 #include <ansatz/ode/step_equation.hpp>
@@ -50,6 +66,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -70,6 +87,13 @@ enum class Method : std::uint8_t {
   /// what changes much faster than the step, so stability does not limit the step. Needs an
   /// implicit residual, the products with its Jacobian, and a nonlinear solver.
   backward_euler,
+  /// The implicit method Radau IIA, of order \f$2n - 1\f$, where \f$n\f$ is
+  /// `TimeStepperSettings::slab_nodes`. It solves for the states at \f$n\f$ times of the step
+  /// together, of which the last one is the end. Like the backward Euler method, it damps what
+  /// changes much faster than the step. For unknowns that depend on such a fast part of the
+  /// equation, the order can be lower, down to about \f$n\f$. Needs the same functions, and a
+  /// solver for `TimeStepper::slab_layout`.
+  radau_slab,
 };
 
 /// Name of a method, for logs.
@@ -80,6 +104,7 @@ enum class Method : std::uint8_t {
   switch (method) {
   case Method::ssprk3: return "ssprk3";
   case Method::backward_euler: return "backward_euler";
+  case Method::radau_slab: return "radau_slab";
   }
   std::unreachable();
 }
@@ -137,6 +162,10 @@ struct TimeStepperSettings {
   /// is reached. 1 keeps the smaller steps until the end of the run.
   double step_growth = 1.2;
   Method method = Method::ssprk3; ///< How to get from one time to the next.
+  /// Number of times in a step at which `Method::radau_slab` solves for the state, from 1 to 5.
+  /// Other methods do not use it. The stepper keeps five vectors for each node, and all vectors of
+  /// the solvers have a block for each.
+  int slab_nodes = 2;
   /// Error of an unknown that is acceptable, as a fraction of its size. Together with
   /// `absolute_tolerance`, it tells the nonlinear solver of an implicit method how much each
   /// unknown matters. It does not change the time step, and explicit methods do not use it.
@@ -237,6 +266,8 @@ class TimeStepper {
 public:
   using value_type = typename V::value_type;   ///< Type of the numbers.
   using layout_type = typename V::layout_type; ///< Type of the layout.
+  /// Type of the unknowns of an implicit step, over `slab_layout`.
+  using slab_type = linalg::BlockVector<V>;
 
   /// Checks the settings.
   ///
@@ -245,9 +276,12 @@ public:
   /// @throws core::FatalError if a time is missing or not finite, if the end is before the start,
   ///   or if the time step is not positive or too small to change the time, or
   ///   if a tolerance is negative or not finite, or the absolute one 0, or if the smallest step,
-  ///   the factor after a failure or the growth is outside of its range.
+  ///   the factor after a failure, the growth or the number of nodes is outside of its range.
   TimeStepper(const TimeStepperSettings& settings, const layout_type& layout)
-      : settings_(settings), layout_(layout) {
+      : settings_(settings), layout_(layout),
+        scheme_(detail::radau_scheme(
+            settings.method == Method::radau_slab ? settings.slab_nodes : 1)),
+        slab_layout_(layout, std::max(static_cast<int>(scheme_.nodes.size()), 1)) {
     if (!std::isfinite(settings.start_time) || !std::isfinite(settings.end_time) ||
         settings.end_time < settings.start_time) {
       core::fatal("the start and end time have to be finite, and the end not before the start");
@@ -273,10 +307,21 @@ public:
     if (!(settings.step_growth >= 1 && std::isfinite(settings.step_growth))) {
       core::fatal("the growth of the steps has to be at least 1, and finite");
     }
+    if (scheme_.nodes.empty()) {
+      core::fatal(std::format("a slab has to have between 1 and {} nodes", detail::max_slab_nodes));
+    }
   }
 
   TimeStepper(const TimeStepper&) = delete;
   TimeStepper& operator=(const TimeStepper&) = delete;
+
+  /// The unknowns of an implicit step: one block for each time at which the method solves for the
+  /// state. That is a single one, except for `Method::radau_slab`.
+  ///
+  /// @return The layout to create the nonlinear and the linear solver with.
+  [[nodiscard]] const linalg::BlockLayout<layout_type>& slab_layout() const noexcept {
+    return slab_layout_;
+  }
 
   /// Sets the function that computes the time derivative.
   ///
@@ -336,6 +381,10 @@ public:
 
   /// Sets a function that prepares for the products with the Jacobian at a new state. It can be
   /// left out.
+  ///
+  /// It can keep data for one state only. A slab with several nodes has as many states, so it is
+  /// then called again before each product. This helps only if it is cheap, so leave it out if the
+  /// product can compute the data itself.
   ///
   /// @param setup The function, of which the stepper keeps a copy. To share data with the function
   ///   for the products, let both refer to the same object.
@@ -404,29 +453,42 @@ public:
   /// and the residual by the error weights times the size of the step. This suits a residual of the
   /// form \f$\dot u - R(t, u)\f$. `add_error_weights` and `add_residual_scale` replace them. So the
   /// tolerances of the solver are fractions of the acceptable errors. The guess is the state at the
-  /// start of the step.
+  /// start of the step, at each node of a slab.
+  ///
+  /// A solver for vectors of type `V` works only for a single node, as in `Method::backward_euler`.
+  /// One that was created with `slab_layout` works for each implicit method.
   ///
   /// @param solver The solver. This object refers to it, so it has to stay at its place in memory.
   ///   Connect it to the registry as well.
   /// @return This stepper, to add more.
   /// @throws core::FatalError if there is one already.
-  template <NonlinearSolver<detail::StepEquation<V>, V> S>
-    requires NonlinearSolver<S, detail::PreconditionedStepEquation<V>, V>
+  template <class S>
+    requires detail::StepSolver<S, V, V> || detail::StepSolver<S, V, slab_type>
   TimeStepper& add_nonlinear_solver(S& solver) {
     if (solve_nonlinear_) core::fatal("the time stepper has a nonlinear solver already");
-    solve_nonlinear_ = [&solver](detail::PreconditionedStepEquation<V>& preconditioned, V& u,
-                                 const V& weights, const V& residual_scale,
+    solves_slabs_ = detail::StepSolver<S, V, slab_type>;
+    solve_nonlinear_ = [&solver](detail::NodeEquations<V>& equations, ImplicitStorage& storage,
                                  StepStatistics& statistics) {
-      const auto solve = [&](auto& equation) -> core::Result<void, StepError> {
-        return solver
-            .solve(equation, u,
-                   {.unknowns = &weights,
-                    .residual = &residual_scale,
-                    .max_step_length = std::numeric_limits<double>::infinity()})
-            .transform_error([](auto /*error*/) { return StepError::nonlinear_solve_failed; });
+      const auto solve = [&]<class U>(U& u, const U& weights, const U& residual_scale) {
+        const auto run = [&](auto equation) -> core::Result<void, StepError> {
+          return solver
+              .solve(equation, u,
+                     {.unknowns = &weights,
+                      .residual = &residual_scale,
+                      .max_step_length = std::numeric_limits<double>::infinity()})
+              .transform_error([](auto /*error*/) { return StepError::nonlinear_solve_failed; });
+        };
+        const detail::StepEquation<V, U> equation{equations};
+        if (!equations.functions.precondition) return run(equation);
+        return run(detail::PreconditionedStepEquation<V, U>{equation});
       };
-      detail::StepEquation<V>& plain = preconditioned;
-      auto result = plain.functions.precondition ? solve(preconditioned) : solve(plain);
+      auto result = [&] {
+        if constexpr (detail::StepSolver<S, V, slab_type>) {
+          return solve(storage.next, storage.weights, storage.residual_scale);
+        } else {
+          return solve(storage.next[0], storage.weights[0], storage.residual_scale[0]);
+        }
+      }();
       const auto& last = solver.last_statistics();
       statistics.nonlinear_iterations_last_step = static_cast<std::size_t>(last.step);
       statistics.linear_iterations_last_step = static_cast<std::size_t>(last.linear_iterations);
@@ -531,8 +593,10 @@ public:
   ///
   /// Limiters that keep the state positive go here.
   ///
-  /// The time is that of the stage. If there are several functions, they run in the order in which
-  /// they were added, all of them also after a failure of one, and before the next evaluation.
+  /// The time is that of the stage. `Method::radau_slab` calls them for the state at the end of the
+  /// step only, as the solver finds all states of a step together. If there are several functions,
+  /// they run in the order in which they were added, all of them also after a failure of one, and
+  /// before the next evaluation.
   ///
   /// With such functions, or those of `add_step_postprocessor`, a step copies the state once more.
   ///
@@ -607,9 +671,20 @@ public:
   /// @param registry The registry of the layout.
   template <class Registry>
   void create_storage([[maybe_unused]] Registry& registry) {
-    // An explicit method needs the state of a stage and its time derivative. For an implicit one,
-    // see try_backward_euler.
-    const std::size_t count = settings_.method == Method::ssprk3 ? 2 : 5;
+    if (settings_.method != Method::ssprk3) {
+      if (implicit_storage_) return;
+      const auto create = [this] {
+        return slab_layout_.template create_vector<value_type>(core::Lifetime::scratch);
+      };
+      implicit_storage_ = std::make_unique<ImplicitStorage>(ImplicitStorage{
+          .next = create(),
+          .weights = create(),
+          .residual_scale = create(),
+          .u_dot = create(),
+          .work = create()});
+      return;
+    }
+    const std::size_t count = 2; // the state of a stage and its time derivative
     work_.reserve(count);
     while (work_.size() < count) {
       work_.push_back(layout_.template create_vector<value_type>(core::Lifetime::scratch));
@@ -661,6 +736,15 @@ public:
   [[nodiscard]] const StepStatistics& statistics() const noexcept { return statistics_; }
 
 private:
+  /// The vectors of an implicit method.
+  struct ImplicitStorage {
+    slab_type next;           ///< The unknown states, of which the last is at the end of the step.
+    slab_type weights;        ///< 1 / (acceptable error) of the unknowns.
+    slab_type residual_scale; ///< 1 / (acceptable size) of the residuals.
+    slab_type u_dot;          ///< The time derivatives, for the products with the Jacobian.
+    slab_type work;           ///< Other time derivatives.
+  };
+
   /// Functions that may change the state.
   using StatePostprocessors = std::vector<std::function<EvaluationResult(double, V&)>>;
 
@@ -750,12 +834,15 @@ private:
       require(bool(explicit_residual_), "an explicit residual", "add_explicit_residual");
       break;
     case Method::backward_euler:
+    case Method::radau_slab:
       require(bool(implicit_.residual), "an implicit residual", "add_implicit_residual");
       require(bool(implicit_.jvp), "a Jacobian-vector product", "add_jvp");
       require(bool(solve_nonlinear_), "a nonlinear solver", "add_nonlinear_solver");
+      require(solves_slabs_ || scheme_.nodes.size() == 1, "a solver for all nodes of a slab",
+              "add_nonlinear_solver with one that was created with slab_layout()");
       break;
     }
-    if (work_.empty()) {
+    if (work_.empty() && !implicit_storage_) {
       core::fatal("the time stepper has no memory: connect it to the registry before solve");
     }
   }
@@ -831,7 +918,8 @@ private:
   EvaluationResult evaluate_start(const V& u) {
     switch (settings_.method) {
     case Method::ssprk3: return evaluate_here(statistics_.time, u, work_[1]);
-    case Method::backward_euler: return weigh(u, work_[1]);
+    case Method::backward_euler:
+    case Method::radau_slab: return weigh(u, implicit_storage_->weights);
     }
     std::unreachable();
   }
@@ -979,7 +1067,8 @@ private:
   core::Result<void, StepError> try_step(V& u, const PlannedStep& planned, bool is_repeated) {
     switch (settings_.method) {
     case Method::ssprk3: return try_ssprk3(u, planned, is_repeated);
-    case Method::backward_euler: return try_backward_euler(u, planned);
+    case Method::backward_euler:
+    case Method::radau_slab: return try_implicit(u, planned);
     }
     std::unreachable();
   }
@@ -987,12 +1076,26 @@ private:
   /// Finds how much an error in each unknown matters.
   ///
   /// @param u The state.
-  /// @param weights Receives 1 / (acceptable error).
+  /// @param weights Receives 1 / (acceptable error), the same for each node.
   /// @return Whether it succeeded on this rank.
-  EvaluationResult weigh(const V& u, V& weights) {
-    if (error_weights_) return error_weights_(u, weights);
-    weights.set_error_weights(u, settings_.relative_tolerance, settings_.absolute_tolerance);
-    return core::ok();
+  EvaluationResult weigh(const V& u, slab_type& weights) {
+    V& first = weights[0];
+    const auto compute = [&]() -> EvaluationResult {
+      if (error_weights_) return error_weights_(u, first);
+      first.set_error_weights(u, settings_.relative_tolerance, settings_.absolute_tolerance);
+      return core::ok();
+    };
+    EvaluationResult result = compute();
+    repeat_for_nodes(weights);
+    return result;
+  }
+
+  /// Copies the vector of the first node to all others.
+  ///
+  /// @param slab One vector for each node.
+  // TODO: the scales are the same for each node, but take memory for each.
+  static void repeat_for_nodes(slab_type& slab) {
+    for (V& node : slab.blocks().subspan(1)) node = slab[0];
   }
 
   /// Tells the schedules of the preconditioner how much the shift would change.
@@ -1042,7 +1145,7 @@ private:
     return core::ok();
   }
 
-  /// Updates the preconditioner for a step. It uses `work_[3]`.
+  /// Updates the preconditioner for a step. It uses the time derivatives.
   ///
   /// @param u The state at the start of the step.
   /// @param planned The size of the step, and the time after it.
@@ -1054,7 +1157,7 @@ private:
     const double shift = 1 / planned.dt;
     EvaluationResult result = core::ok();
     if (updates_state) {
-      V& u_dot = work_[3];
+      V& u_dot = implicit_storage_->u_dot[0];
       u_dot.zero(); // The solver starts from u.
       ++statistics_.state_updates;
       result = std::move(result).and_also([&] { return updates_.state(planned.time, u, u_dot); });
@@ -1090,18 +1193,18 @@ private:
     statistics_.extra_linear_iterations += linear - *updates_.new_rate * nonlinear;
   }
 
-  /// Tries a step with `Method::backward_euler`.
+  /// Tries a step with an implicit method.
   ///
   /// @param u The state, which stays as it is after a failure.
   /// @param planned The size of the step, and the time after it.
   /// @return Whether it succeeded on all ranks.
-  core::Result<void, StepError> try_backward_euler(V& u, const PlannedStep& planned) {
-    V& next = work_[0];
-    const V& weights = work_[1]; // from evaluate_start
-    V& residual_scale = work_[2];
+  core::Result<void, StepError> try_implicit(V& u, const PlannedStep& planned) {
+    slab_type& weights = implicit_storage_->weights; // from evaluate_start
+    slab_type& residual_scale = implicit_storage_->residual_scale;
     if (residual_scale_) {
-      auto scaled = agree(residual_scale_(planned.dt, u, weights, residual_scale));
+      auto scaled = agree(residual_scale_(planned.dt, u, weights[0], residual_scale[0]));
       if (!scaled) return scaled;
+      repeat_for_nodes(residual_scale);
     } else {
       residual_scale = static_cast<value_type>(planned.dt) * weights;
     }
@@ -1121,29 +1224,28 @@ private:
     }
     if (!solved) return solved;
     count_extra_iterations();
-    return finish_step(planned.time, next, u);
+    return finish_step(planned.time, implicit_storage_->next.blocks().back(), u);
   }
 
-  /// Solves the equation of a step with `Method::backward_euler`, with the scales in `work_[1]` and
-  /// `work_[2]`.
+  /// Solves the equations of an implicit step, with the scales in `implicit_storage_`.
   ///
-  /// @param u The state at the start of the step, which is the guess.
+  /// @param u The state at the start of the step, which is the guess for each node.
   /// @param planned The size of the step, and the time after it.
-  /// @return Whether it succeeded on all ranks. The solution is in `work_[0]`.
+  /// @return Whether it succeeded on all ranks. The solution is in `implicit_storage_->next`.
   core::Result<void, StepError> solve_step(const V& u, const PlannedStep& planned) {
     // After a failure, the solver leaves any state behind, so it does not work on that of the user.
-    V& next = work_[0];
-    next = u;
-    detail::PreconditionedStepEquation<V> equation{{.functions = implicit_,
-                                                    .time = planned.time,
-                                                    .dt = planned.dt,
-                                                    .start = u,
-                                                    .u_dot = work_[3],
-                                                    .work = work_[4]}};
-    auto solved = solve_nonlinear_(equation, next, work_[1], work_[2], statistics_);
-    statistics_.implicit_residual_evaluations += equation.counts.residual;
-    statistics_.jvp_setup_evaluations += equation.counts.jvp_setup;
-    statistics_.jvp_evaluations += equation.counts.jvp;
+    for (V& node : implicit_storage_->next.blocks()) node = u;
+    detail::NodeEquations<V> equations{.functions = implicit_,
+                                       .scheme = scheme_,
+                                       .end = planned.time,
+                                       .dt = planned.dt,
+                                       .start = u,
+                                       .u_dot = implicit_storage_->u_dot.blocks(),
+                                       .work = implicit_storage_->work.blocks()};
+    auto solved = solve_nonlinear_(equations, *implicit_storage_, statistics_);
+    statistics_.implicit_residual_evaluations += equations.counts.residual;
+    statistics_.jvp_setup_evaluations += equations.counts.jvp_setup;
+    statistics_.jvp_evaluations += equations.counts.jvp;
     return solved;
   }
 
@@ -1181,6 +1283,8 @@ private:
 
   TimeStepperSettings settings_; ///< The options.
   layout_type layout_;           ///< Size of the state.
+  detail::ImplicitScheme scheme_; ///< The implicit method. Unused by an explicit one.
+  linalg::BlockLayout<layout_type> slab_layout_; ///< Size of the unknowns of an implicit step.
   StepStatistics statistics_;    ///< What happened so far.
   /// What the time in the statistics lost to rounding: the exact sum of all steps is
   /// `statistics_.time + time_rest_`.
@@ -1200,15 +1304,19 @@ private:
   std::function<EvaluationResult(double, const V&, const V&, V&)> residual_scale_;
   /// Calls the nonlinear solver with the scales of the unknowns and the residual, and counts its
   /// iterations. Empty if none was added.
-  std::function<core::Result<void, StepError>(detail::PreconditionedStepEquation<V>&, V&, const V&,
-                                              const V&, StepStatistics&)>
+  std::function<core::Result<void, StepError>(detail::NodeEquations<V>&, ImplicitStorage&,
+                                              StepStatistics&)>
       solve_nonlinear_;
+  bool solves_slabs_ = false; ///< Whether that solver takes several nodes.
   /// Limits the size of a step. Empty if it was not added.
   std::function<EvaluationResult(double, const V&, double&)> time_step_limit_;
   StatePostprocessors stage_postprocessors_; ///< Run after every stage.
   StatePostprocessors step_postprocessors_;  ///< Run after every step, before it counts.
   std::vector<ScheduledPostprocessor> scheduled_postprocessors_; ///< Read the state when due.
-  std::vector<V> work_; ///< Vectors for the stages. Empty until it is connected.
+  /// Vectors of an explicit method. Empty until it is connected.
+  std::vector<V> work_;
+  /// Vectors of an implicit method. Null until it is connected.
+  std::unique_ptr<ImplicitStorage> implicit_storage_;
 };
 
 /// Finds the type of the vectors from the layout. Their numbers are of type `double`.
