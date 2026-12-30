@@ -31,6 +31,11 @@ template <core::Number Real> struct RateConditions {
 
 namespace detail {
 
+// What is inside a logarithm counts as at least this, so that derivatives are finite at 0.
+template <core::Number Real>
+inline constexpr double smallest_in_log =
+    std::same_as<decltype(core::reduce(Real(0))), float> ? 1e-18 : 1e-30;
+
 template <class Rate, class Real>
 concept HasLogRateConstant = requires(const Rate& rate, const RateConditions<Real>& at) {
   { rate.log_rate_constant(at) } -> std::same_as<Real>;
@@ -59,7 +64,7 @@ concept NeedsColliders =
 /// ANSATZ_FUNCTION Real log_rate_constant(const chem::RateConditions<Real>& at) const;
 /// ```
 ///
-/// If the constant depends on the concentration of `M`, as after `Lindemann`, the
+/// If the constant depends on the concentration of `M`, as after `Lindemann` and `Troe`, the
 /// function takes that too, in mol/m^3. It then returns the logarithm of the constant divided by
 /// this concentration, as the rates of a reaction with `M` are always multiplied by it:
 ///

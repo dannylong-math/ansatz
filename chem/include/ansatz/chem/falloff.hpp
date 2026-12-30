@@ -4,8 +4,15 @@
 
 #include <ansatz/chem/arrhenius.hpp>
 #include <ansatz/core/annotations.hpp>
+#include <ansatz/core/error.hpp>
 #include <ansatz/core/math.hpp>
 #include <ansatz/core/simd.hpp>
+#include <ansatz/eos/gas_constant.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
 
 namespace ansatz::chem {
 
@@ -93,6 +100,110 @@ public:
 
 private:
   detail::FalloffLimits limits_; ///< At low and at high pressure.
+};
+
+/// The numbers of `Troe`, in the order of most tables. All but `T2` have to be set.
+struct TroeData {
+  /// Limit of the rate constant at low pressure, divided by the concentration of `M`. The unit of
+  /// its `A` counts one molecule more than that of `high`, see `Lindemann`.
+  ArrheniusData low;
+  ArrheniusData high; ///< Limit of the rate constant at high pressure.
+  /// Weight of the term with `T1`; that with `T3` has the weight `1 - a` [-].
+  double a = std::numeric_limits<double>::quiet_NaN();
+  /// Temperature \f$T_3\f$, also written \f$T^{***}\f$. 0 leaves out its term [K].
+  double T3 = std::numeric_limits<double>::quiet_NaN();
+  /// Temperature \f$T_1\f$, also written \f$T^*\f$. 0 leaves out its term [K].
+  double T1 = std::numeric_limits<double>::quiet_NaN();
+  /// Temperature \f$T_2\f$, also written \f$T^{**}\f$. Without it, its term is left out. 0 is
+  /// not accepted, as programs disagree whether the term is then 1 or left out [K].
+  std::optional<double> T2 = std::nullopt;
+};
+
+/// Rate constant after Troe: that of `Lindemann`, multiplied by a factor that makes it smaller
+/// between both limits.
+///
+/// ```cpp
+/// const chem::Troe rate({.low = {.A = 2.3e6, .b = -0.9, .Ea = -7113},
+///                        .high = {.A = 7.4e7, .b = -0.37},
+///                        .a = 0.7346, .T3 = 94, .T1 = 1756, .T2 = 5182});
+/// chem::reaction<2 * OH (+M) <=> H2O2 (+M)>(rate, {{H2, 2}, {H2O, 6}})
+/// ```
+///
+/// With \f$k_0\f$, \f$k_\infty\f$ and \f$P_r\f$ of `Lindemann`, the rate constant is
+///
+/// \f[ k = \frac{k_0 [M]}{1 + P_r} F, \qquad
+///     \log_{10} F = \frac{\log_{10} F_c}{1 + \left(\frac{x}{n - 0.14\, x}\right)^2} \f]
+/// \f[ F_c = (1 - a) \exp(-T / T_3) + a \exp(-T / T_1) + \exp(-T_2 / T) \f]
+/// \f[ x = \log_{10} P_r - 0.4 - 0.67 \log_{10} F_c, \qquad n = 0.75 - 1.27 \log_{10} F_c \f]
+///
+/// By this formula, \f$F\f$ is not quite 1 far away from the middle, but \f$F_c^{0.02}\f$: about
+/// 0.98 for \f$F_c = 0.3\f$.
+///
+/// Inside the logarithms, \f$P_r\f$ and \f$F_c\f$ count as at least 1e-30, or 1e-18 in `float`. So
+/// the rate and its derivatives are finite without any `M`. The slope of \f$F\f$ by the
+/// concentration of `M` is infinite there, but the rate has the factor \f$[M]\f$, and so a finite
+/// slope.
+class Troe {
+public:
+  /// Prepares the constants.
+  /// @param data The numbers of the formula.
+  /// @throws core::FatalError If `Arrhenius` does not accept one of the limits, or another number
+  ///   is not finite, or `T2` is 0.
+  explicit Troe(const TroeData& data)
+      : limits_(data.low, data.high), a_(data.a), rate_3_(reciprocal(data.T3)),
+        rate_1_(reciprocal(data.T1)), has_T2_(data.T2.has_value() ? 1 : 0),
+        E2_(limited(data.T2.value_or(0)) * eos::gas_constant) {
+    if (!std::isfinite(data.a) || !std::isfinite(data.T3) || !std::isfinite(data.T1) ||
+        !std::isfinite(data.T2.value_or(0))) {
+      core::fatal("the numbers a, T3, T1 and T2 of a rate constant after Troe have to be finite");
+    }
+    if (data.T2 == 0) {
+      core::fatal("T2 = 0 is ambiguous in a rate constant after Troe: leave T2 out for no term "
+                  "with it, or write 1e-9 for a term of 1");
+    }
+  }
+
+  /// Natural logarithm of the rate constant divided by the concentration of `M`, by which
+  /// `Kinetics` multiplies. It is finite without any `M`.
+  /// @tparam Real Type of the numbers.
+  /// @param at Temperature.
+  /// @param colliders Concentration of `M`. A negative one counts as 0 here [mol/m^3].
+  /// @return Logarithm of the constant in m^3, mol and s [-].
+  template <core::Number Real>
+  [[nodiscard]] ANSATZ_FUNCTION Real log_rate_constant(const RateConditions<Real>& at,
+                                                       const Real& colliders) const {
+    const auto [log_low, reduced_pressure] = limits_.at(at, colliders);
+    const Real smallest = Real(detail::smallest_in_log<Real>);
+    const Real center = Real(1 - a_) * core::exp(-at.T * Real(rate_3_)) +
+                        Real(a_) * core::exp(-at.T * Real(rate_1_)) +
+                        Real(has_T2_) * core::exp(-Real(E2_) * at.inverse_RT);
+    const Real log_center = core::log(core::max(center, smallest));
+    // The formula has logarithms to the base 10.
+    const Real base_10 = Real(0.43429448190325182765);
+    const Real x = base_10 * core::log(core::max(reduced_pressure, smallest)) - Real(0.4) -
+                   Real(0.67) * base_10 * log_center;
+    const Real n = Real(0.75) - Real(1.27) * base_10 * log_center - Real(0.14) * x;
+    // Not divided by n alone, which is 0 at a high pressure.
+    const Real weight = n * n / (n * n + x * x);
+    return log_low + weight * log_center - core::log(1 + reduced_pressure);
+  }
+
+private:
+  // To what float can hold, as derivatives are not finite otherwise. Tables have numbers such as
+  // 1e-30 and 1e99 to turn a term off or to make it constant.
+  static double limited(double x) { return std::clamp(x, -1e30, 1e30); }
+
+  // Of a temperature. A term exp(-T / 0) has to vanish.
+  static double reciprocal(double temperature) {
+    return temperature == 0 ? 1e30 : limited(1 / temperature);
+  }
+
+  detail::FalloffLimits limits_; ///< At low and at high pressure.
+  double a_;                     ///< Weight of the term with `rate_1_` [-].
+  double rate_3_;                ///< Reciprocal of `T3` [1/K].
+  double rate_1_;                ///< Reciprocal of `T1` [1/K].
+  double has_T2_;                ///< Weight of the term with `E2_`, 1 or 0 [-].
+  double E2_;                    ///< Gas constant times `T2` [J/mol].
 };
 
 } // namespace ansatz::chem
