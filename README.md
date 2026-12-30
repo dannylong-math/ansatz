@@ -165,7 +165,12 @@ headers of MPI; on Ubuntu 26.04: `sudo apt install clang-22 libclang1-22 libopen
 npm run lint     # check the comments in the headers, as CI does
 npm run dev      # show the site, and update it whenever a file is saved
 npm run build    # write the site to dist/, and fail on links that lead nowhere
+npm run preview  # show what the build wrote
 ```
+
+`dev` and `preview` print the address to open, normally <http://localhost:4321/ansatz/>; Ctrl+C stops
+them. Opening `dist/index.html` as a file does not work: its styles and links start with `/ansatz/`,
+which only a server resolves.
 
 Guides are in `website/src/content/docs/guides/`, one per namespace. The code they show comes
 from `tests/guides/` or `examples/`, where it is compiled and run as a test.
