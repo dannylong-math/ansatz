@@ -3,7 +3,8 @@
 ///
 /// They are exact, not finite differences. Link to the CMake target `ansatz::derivatives` to use
 /// them, and build with `-O1` or higher. At `-O0` the compiler can crash, and at `-Os` second
-/// derivatives do not compile.
+/// derivatives do not compile. At `-O1`, too, it can crash if one function holds many Jacobians:
+/// use `-O2`, or put them into functions of their own that are not inlined.
 ///
 /// | Function | Result | Use it for |
 /// | --- | --- | --- |
