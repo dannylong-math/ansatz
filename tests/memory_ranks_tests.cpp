@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,6 +21,8 @@
 #include <source_location>
 #include <span>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -131,6 +134,48 @@ const suite<"memory of several ranks"> memory_ranks_suite = [] {
     registry.resize(layout, {.owned = grows ? 3 * in_page : 1},
                     []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
     expect(that % registry.report().clients[0].scratch == (grows ? 3 : 2) * page);
+  };
+
+  // One rank is late, and the others go on at once. On some of them, nothing waits for the readers
+  // before the size changes or the array ends.
+  tag("fn:ansatz::core::Array::values") / tag("fn:ansatz::core::MemoryRegistry::resize") /
+      "waits until other ranks have read the values"_test = [] {
+    const core::Context context{Serial(), Mpi()};
+    const int rank = context.communication().rank();
+    const int size = context.communication().size();
+    core::MemoryRegistry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 1}, shared);
+    auto array = std::optional(layout.create_array<double>(Lifetime::persistent));
+    registry.allocate();
+    for (int late = 0; late < size; ++late) {
+      array->values()[0] = rank + 1;
+      int checks = 0;
+      {
+        const auto all = core::detail::NodeAccess::values(*array);
+        auto read = all.node->start_read(all.memory);
+        read->wait();
+        if (rank == late) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+        for (int other = 0; other < size; ++other) {
+          expect(that % *all.of_rank(other) == other + 1.0);
+        }
+        read->end();
+        core::detail::NodeAccess::readers(*array).add(std::move(read), [&checks] { ++checks; });
+      }
+      expect(that % std::as_const(*array).values()[0] == rank + 1.0);
+      expect(that % checks == 0) << "reading does not wait";
+      if (rank % 2 == 0) {
+        array->values()[0] = -1;
+        expect(that % checks == 1);
+      }
+      if (late % 2 == 0) {
+        registry.resize(layout, {.owned = static_cast<LocalIndex>(page) * (late + 2)},
+                        []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
+      } else {
+        array.reset();
+        array = layout.create_array<double>(Lifetime::persistent);
+      }
+      expect(that % checks == 1);
+    }
   };
 
   tag("fn:ansatz::core::MemoryRegistry::allocate") /
