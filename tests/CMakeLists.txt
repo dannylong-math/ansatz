@@ -284,6 +284,7 @@ ansatz_test(node_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(node_ranks_tests.cpp NDEBUG RANKS 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(nonlin/kinsol_problems_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(nonlin/kinsol_reference_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(nonlin/newton_solver_kinsol_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin)
 ansatz_test(nonlin/newton_solver_ranks_tests.cpp RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::nonlin)
 ansatz_test(nonlin/newton_solver_tests.cpp LIBRARIES ansatz::linalg ansatz::nonlin)
