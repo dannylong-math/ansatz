@@ -1,6 +1,7 @@
 #include <boost/ut.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/linalg/gmres.hpp>
 #include <ansatz/nonlin/newton_solver.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
 
@@ -15,6 +16,7 @@
 namespace {
 using namespace boost::ut;
 namespace core = ansatz::core;
+namespace linalg = ansatz::linalg;
 namespace nonlin = ansatz::nonlin;
 using nonlin::SolveError;
 
@@ -36,6 +38,29 @@ struct Ones {
     out = v;
     return core::ok();
   }
+};
+
+// A linear solver of an application, with errors of its own. It notes what it is asked for.
+enum class OwnError : unsigned char { unsolved };
+struct OwnSolver {
+  using Vector = linalg::Vector<double>;
+  using Status = core::Result<void, OwnError>;
+
+  Status solve(auto& a, const Vector& b, Vector& x, double tolerance, const Vector* scale) {
+    tolerances.push_back(tolerance);
+    last_scale = scale;
+    return gmres.solve(a, b, x, tolerance, scale).transform_error([](auto /*error*/) {
+      return OwnError::unsolved;
+    });
+  }
+  Status solve(auto& a, auto& /*p*/, const Vector& b, Vector& x, double tolerance, const Vector* scale) {
+    return solve(a, b, x, tolerance, scale);
+  }
+  [[nodiscard]] const auto& last_statistics() const { return gmres.last_statistics(); }
+
+  linalg::Gmres<Vector>& gmres;
+  std::vector<double> tolerances{};
+  const Vector* last_scale = nullptr;
 };
 
 void expect_error(const core::Result<void, SolveError>& result, SolveError error,
@@ -83,6 +108,40 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(that % newton.u.values()[0] == 1.0);
   };
 
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "the unit of an equation does not matter"_test = [] {
+    CircleAndHyperbola plain;
+    Newton expected({5.0, 2.0});
+    expect(bool(expected.solver.solve(plain, expected.u))) << fatal;
+
+    CircleAndHyperbola in_small_unit{.unit = 1024 * 1024};
+    Newton newton({5.0, 2.0});
+    auto scale = newton.create();
+    newton.set(scale, {1.0 / in_small_unit.unit, 1.0});
+    expect(bool(newton.solver.solve(in_small_unit, newton.u, {.residual = &scale}))) << fatal;
+    const auto& statistics = newton.solver.last_statistics();
+    expect(that % statistics.step == expected.solver.last_statistics().step);
+    expect(that % statistics.linear_iterations == expected.solver.last_statistics().linear_iterations);
+    expect(approx(newton.u.values()[0], expected.u.values()[0], 1e-14));
+    expect(approx(newton.u.values()[1], expected.u.values()[1], 1e-14));
+    expect(approx(statistics.residual_max, largest_residual(newton.u), 1e-14));
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::forcing_constant") /
+      "is the accuracy of a linear solve, in the scaled 2-norm"_test = [] {
+    CircleAndHyperbola equation;
+    Newton newton({5.0, 2.0});
+    auto scale = newton.create();
+    newton.set(scale, {0.5, 3.0});
+    nonlin::NewtonSolver solver({.forcing_constant = 0.25}, newton.layout);
+    newton.registry.connect(solver);
+    OwnSolver own{.gmres = newton.gmres};
+    solver.add_linear_solver(own);
+    expect(bool(solver.solve(equation, newton.u, {.residual = &scale})));
+    expect(that % own.tolerances.size() == static_cast<std::size_t>(solver.last_statistics().step)) << fatal;
+    expect(approx(own.tolerances[0], 0.25 * std::hypot(0.5 * 4, 3 * 2), 1e-14));
+    expect(that % own.last_scale == &scale);
+  };
+
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a small step alone is a failure"_test = [] {
     // Rounding errors keep the residual above 1e-6 in this unit. Without a scale, the solver hardly
     // sees the second equation.
@@ -93,6 +152,23 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(that % statistics.step_norm < 1e-10);
     expect(that % statistics.residual_max > 1e-6);
     expect(approx(std::hypot(newton.u.values()[0], newton.u.values()[1]), 5.0, 1e-10));
+  };
+
+  tag("fn:ansatz::nonlin::Scales::unknowns") / "is how a step is measured"_test = [] {
+    CircleAndHyperbola equation;
+    const nonlin::NewtonSettings settings{.step_tolerance = 10, .max_iterations = 1};
+    Newton newton({5.0, 2.0}, settings);
+    expect_error(newton.solver.solve(equation, newton.u), SolveError::step_too_small);
+    const double dx = newton.u.values()[0] - 5;
+    const double dy = newton.u.values()[1] - 2;
+    expect(approx(newton.solver.last_statistics().step_norm, std::hypot(dx, dy), 1e-14));
+
+    Newton scaled({5.0, 2.0}, settings);
+    auto scale = scaled.create();
+    scaled.set(scale, {100, 200});
+    expect_error(scaled.solver.solve(equation, scaled.u, {.unknowns = &scale}),
+                 SolveError::max_iterations);
+    expect(approx(scaled.solver.last_statistics().step_norm, std::hypot(100 * dx, 200 * dy), 1e-11));
   };
 
   tag("fn:ansatz::nonlin::NewtonSettings::max_iterations") / "ends a solve"_test = [] {
