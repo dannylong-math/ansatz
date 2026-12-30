@@ -133,19 +133,20 @@ template <class Physics>
 /// On several ranks, all of them do the same, each with its own part of the mesh. Auxiliary fields
 /// get ghost values like the state, and ranks share their memory in the same way.
 ///
-/// If the mesh changes, its parts have to follow in this order:
+/// If the mesh changes, everything else has to follow in this order, on all ranks:
 ///
 /// ```cpp
 /// space = Space(finer); // the object that was given to the constructor
 /// residual.replace_physics(Physics(parameters, finer.cell_size()));
-/// registry.resize(layout, space.shape(), transfer); // also resizes the auxiliary fields
+/// registry.resize(layout, space.shape(), transfer);
+/// layout.replace_neighbors(space.ghost_neighbors());
 /// ```
 ///
-/// This works on one rank only, and with a layout that was created without neighbors. A layout cannot
-/// replace its neighbors yet.
+/// Auxiliary fields get their new sizes and neighbors during `resize`.
 ///
 /// A residual stops with a `core::FatalError` if the sizes do not fit each other. It cannot notice
-/// physics with an old size of the cells.
+/// physics with an old size of the cells, or physics of a mesh that was split between ranks in
+/// another way but has as many cells on each of them. The results are then wrong.
 ///
 /// If this object ends before the registry, call `registry.disconnect(residual)` first. Otherwise
 /// the next change of a size uses it after its end.
@@ -223,8 +224,8 @@ public:
     }(std::make_index_sequence<std::tuple_size_v<StoredFields>>());
   }
 
-  /// Gives auxiliary fields the size of their spaces, and lets the next residual prepare again.
-  /// `ansatz::core::MemoryRegistry::resize` calls it, on all ranks.
+  /// Gives auxiliary fields the size and the neighbors of their spaces, and lets the next residual
+  /// prepare again. `ansatz::core::MemoryRegistry::resize` calls it, on all ranks.
   ///
   /// @throws core::FatalError if there is not enough memory.
   void after_resize() {
@@ -300,21 +301,16 @@ private:
     if constexpr (std::same_as<FieldSpace, StateSpace>) {
       return layout_.template create_vector<value_type>(core::Lifetime::scratch);
     } else {
-      const auto sizes = registry.create_layout(field.space->shape(), layout_.options());
-      // TODO: also give the neighbors, of which there are none, on one rank. A layout that got them
-      // cannot exchange ghost values after a change of its size, until it can replace them.
-      const layout_type layout = layout_.context().communication().size() == 1
-                                     ? layout_type(sizes)
-                                     : layout_type(sizes, field.space->ghost_neighbors());
+      const layout_type layout(registry.create_layout(field.space->shape(), layout_.options()),
+                               field.space->ghost_neighbors());
       return layout.template create_vector<value_type>(core::Lifetime::scratch);
     }
   }
 
-  /// Gives an auxiliary field the size of its space. Those on the space of the state have it already.
+  /// Gives an auxiliary field the size and the neighbors of its space. Those on the space of the
+  /// state share its layout.
   ///
   /// @param stored The field.
-  // TODO: with several ranks, the layout also needs the new neighbors of the space, once layouts
-  // can replace them.
   template <class Name, class FieldSpace>
   void resize_vector(
       const detail::StoredField<AuxiliaryField<Name, FieldSpace>, vector_type>& stored) {
@@ -322,6 +318,7 @@ private:
       // Also if this rank has the right size, as another one may not. There is nothing to convert.
       registry_->resize(stored.vector.layout(), stored.field.space->shape(),
                         []<class T>(std::span<const T> /*from*/, std::span<T> /*to*/) {});
+      stored.vector.layout().replace_neighbors(stored.field.space->ghost_neighbors());
     }
   }
 
