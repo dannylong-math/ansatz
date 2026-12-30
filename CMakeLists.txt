@@ -39,6 +39,7 @@ add_subdirectory(core)
 add_subdirectory(linalg)
 add_subdirectory(eos)
 add_subdirectory(mesh)
+add_subdirectory(nonlin)
 add_subdirectory(ode)
 add_subdirectory(phys)
 add_subdirectory(sbp)
@@ -47,8 +48,8 @@ add_subdirectory(sbp)
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
 target_link_libraries(ansatz INTERFACE
-  ansatz::core ansatz::derivatives ansatz::eos ansatz::linalg ansatz::mesh ansatz::ode
-  ansatz::phys ansatz::sbp)
+  ansatz::core ansatz::derivatives ansatz::eos ansatz::linalg ansatz::mesh ansatz::nonlin
+  ansatz::ode ansatz::phys ansatz::sbp)
 
 if(PROJECT_IS_TOP_LEVEL)
   enable_testing()
