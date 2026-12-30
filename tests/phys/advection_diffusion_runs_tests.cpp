@@ -91,25 +91,24 @@ public:
     return sum;
   }
 
-  // The square root of the integral of the squared error, with 4 Gauss points in each direction.
+  // The square root of the integral of the squared error, with Gauss points.
   [[nodiscard]] double error(const auto& exact) {
-    constexpr std::array points{0.069431844202973712, 0.33000947820757187, 0.66999052179242813,
-                                0.93056815579702629};
-    constexpr std::array weights{0.17392742256872693, 0.32607257743127307, 0.32607257743127307,
-                                 0.17392742256872693};
+    constexpr std::size_t line_points = M::line_nodes + 1;
+    using Rule = tensor::LagrangeBasis<sbp::Lobatto, M::line_nodes, sbp::Gauss, line_points>;
+    const auto& shapes = Rule::interpolation();
     double sum = 0;
     for (core::LocalIndex cell = 0; cell < cells_.owned_cells().end; ++cell) {
-      for (std::size_t q = 0; q < 16; ++q) {
-        const Point in_cell{points[q % 4], points[q / 4]};
-        const auto along_x = shapes(in_cell[0]);
-        const auto along_y = shapes(in_cell[1]);
+      for (std::size_t q = 0; q < line_points * line_points; ++q) {
+        const std::size_t qx = q % line_points;
+        const std::size_t qy = q / line_points;
         double u = 0;
         for (std::size_t i = 0; i < M::line_nodes * M::line_nodes; ++i) {
-          u += along_x[i % M::line_nodes] * along_y[i / M::line_nodes] *
+          u += shapes[qx, i % M::line_nodes] * shapes[qy, i / M::line_nodes] *
                value(cell, static_cast<int>(i));
         }
-        const double difference = u - exact(position(cell, in_cell));
-        sum += weights[q % 4] * weights[q / 4] * cell_volume() * difference * difference;
+        const double difference =
+            u - exact(position(cell, {Rule::points()[qx], Rule::points()[qy]}));
+        sum += Rule::weights()[qx] * Rule::weights()[qy] * cell_volume() * difference * difference;
       }
     }
     return std::sqrt(sum);
@@ -126,15 +125,6 @@ public:
 private:
   using Space = mesh::FunctionSpace<2, mesh::ContinuousNodes<M::order>>;
   using Physics = phys::AdvectionDiffusion<typename M::Basis, 2>;
-
-  // The polynomials that are 1 at one of the equidistant nodes and 0 at the others.
-  static std::array<double, M::line_nodes> shapes(double x) {
-    if constexpr (M::order == 1) {
-      return {1 - x, x};
-    } else {
-      return {(1 - x) * (1 - 2 * x), 4 * x * (1 - x), x * (2 * x - 1)};
-    }
-  }
 
   [[nodiscard]] double cell_volume() const { return cells_.cell_size()[0] * cells_.cell_size()[1]; }
 
@@ -181,7 +171,8 @@ const suite<"advection-diffusion runs"> advection_diffusion_runs_suite = [] {
   // Between the nodes, the error is at least that of the best polynomial of degree p, which is of
   // order p + 1. At the nodes it is smaller for p = 2: elements with Lobatto nodes transport waves
   // with an error of order 2 p there. So the error of the whole state is a sum of orders 3 and 4 for
-  // p = 2, and shrinks a little faster than order 3 on grids as coarse as these.
+  // p = 2, and shrinks a little faster than order 3 on grids as coarse as these. For higher
+  // degrees, only the order of the whole state is checked.
   //
   // The time step falls with the square of the cells, so the error in time is of order 6.
   tag("fn:ansatz::phys::AdvectionDiffusion") / tag("slow") /
@@ -190,7 +181,9 @@ const suite<"advection-diffusion runs"> advection_diffusion_runs_suite = [] {
         const auto exact = wave(end_time);
         std::vector<double> errors;
         std::vector<double> at_nodes;
-        for (const int cells : {8, 16, 32}) {
+        // High degrees are accurate enough on coarser grids, which take far less time.
+        constexpr int coarsest = M::order <= 2 ? 8 : 4;
+        for (const int cells : {coarsest, 2 * coarsest, 4 * coarsest}) {
           Simulation<M> simulation(cells);
           simulation.set(wave(0));
           simulation.run(end_time, 0.25 / (cells * cells));
@@ -201,10 +194,13 @@ const suite<"advection-diffusion runs"> advection_diffusion_runs_suite = [] {
           const double order = order_between(errors[i], errors[i + 1]);
           const double order_at_nodes = order_between(at_nodes[i], at_nodes[i + 1]);
           expect(that % order > M::order + 0.9) << "grid" << i;
-          expect(approx(order_at_nodes, 2.0 * M::order, 0.2)) << "grid" << i;
+          if (M::order <= 2) {
+            expect(approx(order_at_nodes, 2.0 * M::order, 0.2)) << "grid" << i;
+          }
         }
         expect(approx(order_between(errors[1], errors[2]), M::order + 1.0, 0.4));
-      } | std::tuple<Method<1, sbp::Lobatto>, Method<2, sbp::Lobatto>, Method<2, sbp::Gauss>>{};
+      } | std::tuple<Method<1, sbp::Lobatto>, Method<2, sbp::Lobatto>, Method<2, sbp::Gauss>,
+                     Method<3, sbp::Lobatto>, Method<4, sbp::Lobatto>>{};
 
   // For order 1, waves on the grid are eigenvectors of central differences, so the exact solution
   // of the equations in time is known. The rest is the error of SSPRK3, which is of order 3.

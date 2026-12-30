@@ -73,14 +73,14 @@ const suite<"compressible flow runs"> compressible_flow_runs_suite = [] {
         for (int cells = coarsest[p - 1], i = 0; i < 3; cells *= 2, ++i) {
           const auto mesh = flow_on_box::box<2>(cells);
           Flow<typename M::Physics, 2, p> flow(mesh, M::create(mesh));
-          flow.set([](const Point<2>& x) { return manufactured_flow::exact(x, 0); });
+          flow.set([](const Point<2>& x) { return manufactured_flow::solution<2>.exact(x, 0); });
           // The largest stable steps, for sound and for friction. Their error is much smaller than
           // that in space.
           const double h = 1.0 / (cells * p * p);
           const double step = std::min(0.4 * p * h, 18 * h * h);
           flow.run(end_time, static_cast<int>(std::ceil(end_time / step)));
           errors.push_back(length<2>(flow.error(
-              [](const Point<2>& x) { return manufactured_flow::exact(x, end_time); })));
+              [](const Point<2>& x) { return manufactured_flow::solution<2>.exact(x, end_time); })));
         }
         const double expected = p % 2 == 0 ? p : p + 1;
         expect(that % order_between(errors[0], errors[1]) > expected - 0.4);
@@ -96,7 +96,7 @@ const suite<"compressible flow runs"> compressible_flow_runs_suite = [] {
         constexpr double end_time = 0.4;
         const auto run = [&](int steps) {
           Flow<M::Physics, 2, M::order> flow(mesh, M::create(mesh));
-          flow.set([](const Point<2>& x) { return manufactured_flow::exact(x, 0); });
+          flow.set([](const Point<2>& x) { return manufactured_flow::solution<2>.exact(x, 0); });
           flow.run(end_time, steps);
           return flow.values();
         };
