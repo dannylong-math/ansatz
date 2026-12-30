@@ -41,6 +41,12 @@ class Ring {
     return layout_.create_vector<T>(ansatz::core::Lifetime::persistent);
   }
 
+  // Lets a solver create its vectors.
+  template <class Client>
+  void connect(Client& client) {
+    registry_.connect(client);
+  }
+
   // The global numbers of the entries that a rank owns, and of its ghosts, in their local order.
   [[nodiscard]] std::vector<int> owned(int rank) const {
     std::vector<int> result;
