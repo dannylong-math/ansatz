@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -249,7 +248,7 @@ private:
       }
     }
     std::fill(at(pattern_->owned), at(pattern_->owned + pattern_->ghost),
-              add ? T(0) : -std::numeric_limits<T>::infinity());
+              core::neutral_value<T>(combine));
   }
 
   std::shared_ptr<const detail::GhostPattern> pattern_; ///< What is exchanged with whom.

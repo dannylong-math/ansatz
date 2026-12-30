@@ -104,6 +104,7 @@ struct DistributedFunctions : NamedFunctions<double> {
   };
   void refresh_ghosts() const {}
   [[nodiscard]] Done start_refresh_ghosts() const { return {}; }
+  void reset_ghosts(ansatz::core::Combine /*combine*/) {}
   void combine_ghosts(ansatz::core::Combine /*combine*/) {}
   [[nodiscard]] Done start_combine_ghosts(ansatz::core::Combine /*combine*/) { return {}; }
 
