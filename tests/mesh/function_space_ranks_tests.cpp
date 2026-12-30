@@ -117,6 +117,36 @@ void check_ranks(const mesh::CartesianBox<D>& box, int ranks) {
   }
 }
 
+// Whether each cell appears once, and those that touch no cell of another rank come first.
+template <int D>
+void check_order(const mesh::CartesianBox<D>& box, int ranks) {
+  for (const auto& cells : meshes_of_all_ranks<D>(box, ranks)) {
+    // Its cells share nothing, but another field in the same pass may.
+    const mesh::FunctionSpace<D, NodeCounts<0, 1>> space(cells);
+    const auto batches = space.template batches<1>();
+    const LocalIndex owned = cells.owned_cells().end;
+    expect(that % batches.size() == owned) << fatal;
+    std::vector<LocalIndex> order;
+    for (LocalIndex i = 0; i < owned; ++i) {
+      const LocalIndex cell = batches[i][0];
+      order.push_back(cell);
+      Position<D> three{};
+      three.fill(3);
+      const bool is_interior = std::ranges::all_of(all_positions<D>(three), [&](const auto& step) {
+        mesh::PerDirection<int, D> offset{};
+        for (std::size_t d = 0; d < D; ++d) { offset[d] = static_cast<int>(step[d]) - 1; }
+        return cells.neighbor(cell, offset) < owned;
+      });
+      expect(is_interior == (i < batches.interior_size())) << describe(box) << "cell" << cell;
+    }
+    // Within both kinds, the order is that of the mesh.
+    const auto border = order.begin() + batches.interior_size();
+    expect(std::ranges::is_sorted(order.begin(), border));
+    expect(std::ranges::is_sorted(border, order.end()));
+    expect_each_once(order, describe(box));
+  }
+}
+
 const suite<"function space on several ranks"> function_space_ranks_suite = [] {
   tag("fn:ansatz::mesh::FunctionSpace::index_map") /
       tag("fn:ansatz::mesh::FunctionSpace::ghost_neighbors") /
@@ -156,6 +186,24 @@ const suite<"function space on several ranks"> function_space_ranks_suite = [] {
     expect(neighbors[1].send.empty());
     expect(that % neighbors[1].receive.begin == 4);
     expect(that % neighbors[1].receive.end == 5);
+  };
+
+  tag("fn:ansatz::mesh::FunctionSpace::batches") /
+      "cells that touch no other rank come first"_test = [](int ranks) {
+    check_order<1>({.cells = {11}}, ranks);
+    check_order<2>({.cells = {9, 7}}, ranks);
+    check_order<3>({.cells = {7, 6, 5}}, ranks);
+    for (const auto& box : small_boxes<2>()) { check_order<2>(box, ranks); }
+  } | std::vector{1, 2, 3, 4};
+
+  tag("fn:ansatz::mesh::FunctionSpace::batches") /
+      "a batch with cells of both kinds is not interior"_test = [] {
+    // The second of two ranks has the cells 6 to 11, of which all but the first and last are inside.
+    const auto cells = meshes_of_all_ranks<1>({.cells = {12}}, 2);
+    const mesh::FunctionSpace<1, mesh::ContinuousNodes<1>> space(cells[1]);
+    expect(that % space.batches<4>().interior_size() == 1);
+    expect(that % space.batches<4>().size() == 2);
+    expect(that % space.batches<8>().interior_size() == 0);
   };
 
   tag("fn:ansatz::mesh::FunctionSpace") / "counts ghost values as well"_test = [] {

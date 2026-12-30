@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <ranges>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -131,7 +132,68 @@ void check_passes(const mesh::CartesianBox<D>& box) {
   }
 }
 
+// Nodes that no other cell uses.
+struct Inside {
+  static constexpr int end_nodes = 0;
+  static constexpr int inner_nodes = 1;
+};
+
+// Adds up the values at the corners of each cell. The batches come from the space of the result.
+std::vector<double> add_corners(const mesh::CartesianBox<2>& box,
+                                const core::LayoutOptions& options, auto communication) {
+  const core::Context context(core::backend::Serial(), std::move(communication));
+  const mesh::CartesianMesh<2> cells(context.communication(), box);
+  const mesh::FunctionSpace<2, mesh::ContinuousNodes<1>> corners(cells);
+  const mesh::FunctionSpace<2, Inside> per_cell(cells);
+  core::MemoryRegistry registry(context);
+  const linalg::Layout on_corners(registry.create_layout(corners.shape(), options),
+                                  corners.ghost_neighbors());
+  const linalg::Layout on_cells(registry.create_layout(per_cell.shape(), options),
+                                per_cell.ghost_neighbors());
+  auto u = on_corners.template create_vector<double>(core::Lifetime::persistent);
+  auto sums = on_cells.template create_vector<double>(core::Lifetime::scratch);
+  registry.allocate();
+  std::ranges::fill(u.values(), 1000.0);
+  for_each_owned_value(cells, corners, NodeGrid<2>(box.cells, 1),
+                       [&](std::size_t here, std::size_t global) {
+                         u.values()[here] = static_cast<double>(global);
+                       });
+  expect(static_cast<bool>(core::run_pass(
+      context, per_cell.batches<2>(),
+      [](const auto& /*batch*/, const auto& in, auto& out) {
+        const auto& [v] = in;
+        out[0] = v[0] + v[1] + v[2] + v[3];
+        return core::EvaluationError::none;
+      },
+      std::tuple{core::gather_from(u, corners.index_map())},
+      core::scatter_into<core::Combine::add>(sums, per_cell.index_map()))));
+  std::vector<double> all(static_cast<std::size_t>(box.cells[0] * box.cells[1]));
+  for_each_owned_value(cells, per_cell, NodeGrid<2>(box.cells, 1, 0),
+                       [&](std::size_t here, std::size_t global) {
+                         all.at(global) = std::as_const(sums).values()[here];
+                       });
+  context.communication().sum(all);
+  return all;
+}
+
 const suite<"function space with MPI"> function_space_mpi_suite = [] {
+  tag("fn:ansatz::mesh::FunctionSpace::batches") /
+      "a pass reads ghosts of another space than that of its cells"_test = [] {
+    const mesh::CartesianBox<2> box{.cells = {9, 8}};
+    const std::vector<double> got = run_with_every_sharing(
+        [&](const core::LayoutOptions& options, auto communication) {
+          return add_corners(box, options, std::move(communication));
+        },
+        "corners");
+    expect(that % got.size() == std::size_t{72}) << fatal;
+    for (const std::size_t cell : std::views::iota(std::size_t{0}, got.size())) {
+      const std::size_t right = cell % 9 == 8 ? cell - 8 : cell + 1;
+      const std::size_t up = (cell + 9) % 72;
+      const std::size_t both = (right + 9) % 72;
+      expect(that % got[cell] == static_cast<double>(cell + right + up + both)) << "cell" << cell;
+    }
+  };
+
   tag("fn:ansatz::mesh::FunctionSpace") / tag("fn:ansatz::mesh::FunctionSpace::ghost_neighbors") /
       tag("slow") / "a pass agrees with loops over a regular grid, however ranks share"_test =
       []<class Order>() {
