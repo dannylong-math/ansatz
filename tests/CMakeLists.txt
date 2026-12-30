@@ -144,6 +144,7 @@ ansatz_test(guides/core_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(guides/linalg_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(guides/linalg_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(guides/core_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
+ansatz_test(guides/linalg_small_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
 
 if(ANSATZ_ALPAKA)
   ansatz_test(alpaka_tests.cpp LIBRARIES ansatz::core_alpaka)
