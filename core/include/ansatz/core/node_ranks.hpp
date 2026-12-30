@@ -68,9 +68,22 @@ public:
   virtual void wait_for_readers() = 0;
 };
 
+// The ranks of a node that take part in one copy or read, by their numbers on the node. A rank may be
+// its own neighbor. If a rank is in one of the lists of another one, that one is in the other list
+// of the first.
+struct NodeNeighbors {
+  std::vector<int> sources; // those whose values this rank reads
+  std::vector<int> readers; // those that read values of this rank
+};
+
 // The ranks that use memory together. Their numbers on the node start at 0, and have the same order
-// as in the run. All of them call `gather`, `allocate`, `start_copy` and `start_read` together,
-// and in the same order.
+// as in the run. All of them call `gather`, `allocate`, `prepare_counters`, `start_copy` and
+// `start_read` together, and in the same order.
+//
+// The last two let ranks wait for each other in one of two ways. Without `neighbors`, all wait for
+// all. With them, a rank waits only for its neighbors, which has to be said in prepare_counters()
+// before the first time. All ranks choose the same way. Those without neighbors take part as well,
+// with empty lists. The neighbors can be others each time.
 class NodeRanks {
 public:
   NodeRanks() = default;
@@ -92,6 +105,9 @@ public:
   // available_shared_memory() before.
   [[nodiscard]] virtual std::shared_ptr<const SharedMemory> allocate(std::size_t bytes) const = 0;
 
+  // Creates what copies and reads with neighbors need. Does nothing when called again.
+  virtual void prepare_counters() const = 0;
+
   // Lets each rank copy from the memory of the others what they have written until now.
   //
   // `copy` runs at the latest in wait(). It may read what the others wrote
@@ -101,7 +117,8 @@ public:
   // in an order of its own. So all functions of this class and of the communication that wait for
   // other ranks call the functions `copy` of all copies that this rank has started.
   [[nodiscard]] virtual std::unique_ptr<SharedCopy>
-  start_copy(std::shared_ptr<const SharedMemory> memory, std::function<void()> copy) const = 0;
+  start_copy(std::shared_ptr<const SharedMemory> memory, std::function<void()> copy,
+             std::shared_ptr<const NodeNeighbors> neighbors = nullptr) const = 0;
 
   // Lets each rank read in the memory of the others what they have written until now.
   //
@@ -109,7 +126,8 @@ public:
   // for these, and reads. It ends all reads before it starts anything else, and before it waits for
   // anything else. Otherwise ranks could wait for each other forever.
   [[nodiscard]] virtual std::unique_ptr<SharedRead>
-  start_read(std::shared_ptr<const SharedMemory> memory) const = 0;
+  start_read(std::shared_ptr<const SharedMemory> memory,
+             std::shared_ptr<const NodeNeighbors> neighbors = nullptr) const = 0;
 };
 
 } // namespace detail

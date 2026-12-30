@@ -5,6 +5,7 @@
 
 #include <ansatz/core/available_memory.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/exchange_counters.hpp>
 #include <ansatz/core/node_ranks.hpp>
 
 #include <mpi.h>
@@ -18,6 +19,8 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -141,6 +144,85 @@ private:
   MPI_Request request_ = MPI_REQUEST_NULL; // the first barrier, and then the second
 };
 
+// The counters of the ranks of a node. All of them create it together, and end it together.
+//
+// ExchangeCounters explains why values are read and written in the right order. What this needs of
+// MPI is less than for barriers:
+//
+// - The memory comes from MPI_Win_allocate_shared. The order of accesses to it depends on the
+//   processor if the memory model is unified, and is not defined for the separate one (MPI 3.1, section
+//   11.2.3). The atomic operations give the right order on every processor, so there is no
+//   MPI_Win_sync. A barrier needs that one because it tells the ranks something without an atomic
+//   operation that this program can see.
+// - Only the first values of the counters need a barrier, as no counter can tell that it is set.
+// - A rank that waits has to call MPI again and again. MPI may only move the messages of a rank, and do
+//   its part of a sum, while that rank is in some function of MPI. Another rank may wait for this
+//   before it starts what this one waits for. In a barrier, it happens by itself. Calling a function
+//   such as MPI_Iprobe again and again is enough (MPI 4.1, section 2.9). A rank that tells
+//   the others something does not have to call MPI for it to arrive, unlike with a barrier.
+class MpiCounters {
+public:
+  MpiCounters(MPI_Comm ranks, int here)
+      : ranks_(ranks), memory_(ranks, sizeof(RankCounters)),
+        counters_(static_cast<RankCounters*>(memory_.data()), here) {
+    // Nobody looks at a counter before its rank has set it to 0.
+    static_cast<RankCounters*>(memory_.data())[here] = {};
+    memory_.sync();
+    MPI_Barrier(ranks);
+    memory_.sync();
+  }
+
+  [[nodiscard]] std::uint64_t start() noexcept { return counters_.start(); }
+  void tell(ExchangeStep step, std::uint64_t number) noexcept { counters_.tell(step, number); }
+
+  void wait(ExchangeStep step, std::span<const int> ranks, std::uint64_t number) const {
+    counters_.wait(step, ranks, number, [this] {
+      // It finds nothing, but lets MPI go on with messages and sums, see above.
+      int is_there = 0;
+      MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, ranks_, &is_there, MPI_STATUS_IGNORE);
+      std::this_thread::yield(); // as the other rank may need this core
+    });
+  }
+
+private:
+  MPI_Comm ranks_;
+  MpiSharedMemory memory_;
+  ExchangeCounters counters_;
+};
+
+// Lets a rank wait only for its neighbors, with counters.
+class MpiNeighborTurns final : public SharedTurns {
+public:
+  // `finished` is the step that comes after the reads.
+  MpiNeighborTurns(MpiCounters& counters, ExchangeStep finished,
+                   std::shared_ptr<const SharedMemory> memory,
+                   std::shared_ptr<const NodeNeighbors> neighbors)
+      : counters_(counters), finished_(finished), memory_(std::move(memory)),
+        neighbors_(std::move(neighbors)), number_(counters.start()) {}
+
+  void wait_for_writers() override {
+    counters_.wait(ExchangeStep::started, neighbors_->sources, number_);
+  }
+
+  void tell_writers() override {
+    counters_.tell(finished_, number_);
+    has_told_ = true;
+  }
+
+  void wait_for_readers() override {
+    // If a copy fails, the others may never make theirs, as this rank has not told them of its own.
+    if (has_told_) counters_.wait(finished_, neighbors_->readers, number_);
+  }
+
+private:
+  MpiCounters& counters_;
+  ExchangeStep finished_;
+  std::shared_ptr<const SharedMemory> memory_; // so that it stays while others read it
+  std::shared_ptr<const NodeNeighbors> neighbors_;
+  std::uint64_t number_;
+  bool has_told_ = false;
+};
+
 // Copies values between ranks. What it waits for is up to its SharedTurns.
 //
 // This rank only says that it has made a copy after that, so in a function that waits. Others take it
@@ -159,19 +241,35 @@ private:
 // TODO: report a sum that breaks the rule, which now lets ranks wait forever.
 //
 // Why ranks never wait in a circle: all start copies, reads, sums, messages and so on in one common
-// order. Suppose that all are stuck, and let R be a rank that is behind in that order, so that all
-// others have started what R has.
+// order. Suppose that some are stuck. The others go on until they are stuck as well, or have started
+// everything. Let R be a rank that is behind in the order, so that all others have started what R has.
 //
 // 1. All ranks have made all copies that R has started. Otherwise, take the first copy that some
 //    rank Q has not made. Q is not stuck in anything else that waits, as it would have made the copy
 //    before. Nor is it stuck while it makes this copy or an earlier one, as all have started those.
-//    Nor does it wait for the second barrier of an earlier copy, as all have made that one.
+//    Nor does it wait for the readers of an earlier copy, as all have made that one.
 // 2. So R can only wait for the end of a read, which another rank S has not ended. If R had started
 //    something after the group of this read, S would have as well, and by the rule would have ended
-//    the read. So R has started just the whole group, and S is still in it. S waits for first
-//    barriers, messages and copies of this group, which all ranks have started, and by 1 have made
-//    the copies. Or it waits for the end of a read of an earlier group. But all ranks have started
-//    this group, and so have ended the earlier ones. So S is not stuck.
+//    the read. So R has started just the whole group, and S is still in it. S waits for the writers,
+//    messages and copies of this group, which all ranks have started, and by 1 have made the copies. Or
+//    it waits for the end of a read of an earlier group. But all ranks have started this group, and
+//    so have ended the earlier ones. So S is not stuck.
+//
+// This holds for barriers and for counters. With counters, a rank waits at the same places for the
+// same events, but only for those of its neighbors, so for a part of what a barrier waits for:
+//
+// - What a rank waits for has a number that all ranks agree on, as all count each start, also without
+//   neighbors. A rank that waits for this number finds it or a larger one, however far others are
+//   ahead, and whether they are neighbors in later exchanges or not. An exchange keeps the neighbors
+//   that it was started with.
+// - A counter only grows. It says that a rank is done with all copies, or all reads, up to a number.
+//   This is right because copies are made, and reads end for the others, in the order of their start.
+// - What two ranks wait for is on the lists of both, as NodeNeighbors requires. A reader that is
+//   missing in the list of its source would not wait forever, but could read a value too late.
+// - Sums and messages that others wait for go on, as MpiCounters explains.
+//
+// A rank can still be late because of one that is not its neighbor: its neighbor may wait for that one
+// before it reads or writes. This is so for each copy, as it is made once all sources have written.
 //
 // The groups of ranks that share memory do not matter for this, as each process has one list of
 // copies for all of its groups.
@@ -329,6 +427,7 @@ public:
   ~MpiNodeRanks() override {
     if (std::uncaught_exceptions() > 0) return; // as in MpiSession
     make_started_copies();
+    counters_.reset();
     MPI_Comm_free(&ended_);
     MPI_Comm_free(&copied_);
     MPI_Comm_free(&ranks_);
@@ -357,24 +456,40 @@ public:
     return std::make_shared<const MpiSharedMemory>(ranks_, bytes);
   }
 
+  void prepare_counters() const override {
+    if (counters_ != nullptr) return;
+    make_started_copies();
+    counters_ = std::make_unique<MpiCounters>(ranks_, rank_);
+  }
+
   [[nodiscard]] std::unique_ptr<SharedCopy>
-  start_copy(std::shared_ptr<const SharedMemory> memory,
-             std::function<void()> copy) const override {
-    return std::make_unique<MpiSharedCopy>(start_turns(copied_, std::move(memory)),
-                                           std::move(copy));
+  start_copy(std::shared_ptr<const SharedMemory> memory, std::function<void()> copy,
+             std::shared_ptr<const NodeNeighbors> neighbors) const override {
+    return std::make_unique<MpiSharedCopy>(
+        start_turns(copied_, ExchangeStep::copied, std::move(memory), std::move(neighbors)),
+        std::move(copy));
   }
 
   [[nodiscard]] std::unique_ptr<SharedRead>
-  start_read(std::shared_ptr<const SharedMemory> memory) const override {
-    return std::make_unique<MpiSharedRead>(start_turns(ended_, std::move(memory)));
+  start_read(std::shared_ptr<const SharedMemory> memory,
+             std::shared_ptr<const NodeNeighbors> neighbors) const override {
+    return std::make_unique<MpiSharedRead>(
+        start_turns(ended_, ExchangeStep::read, std::move(memory), std::move(neighbors)));
   }
 
 private:
-  // `finished` is the communicator for what comes after the reads.
+  // `communicator` and `finished` say what comes after the reads, for each of the two ways.
   [[nodiscard]] std::unique_ptr<SharedTurns>
-  start_turns(MPI_Comm finished, std::shared_ptr<const SharedMemory> memory) const {
-    return std::make_unique<MpiBarriers>(
-        ranks_, finished, std::static_pointer_cast<const MpiSharedMemory>(std::move(memory)));
+  start_turns(MPI_Comm communicator, ExchangeStep finished,
+              std::shared_ptr<const SharedMemory> memory,
+              std::shared_ptr<const NodeNeighbors> neighbors) const {
+    if (neighbors == nullptr) {
+      return std::make_unique<MpiBarriers>(
+          ranks_, communicator, std::static_pointer_cast<const MpiSharedMemory>(std::move(memory)));
+    }
+    assert(counters_ != nullptr && "prepare_counters() was not called");
+    return std::make_unique<MpiNeighborTurns>(*counters_, finished, std::move(memory),
+                                              std::move(neighbors));
   }
 
   std::shared_ptr<const void> keep_alive_;
@@ -382,6 +497,7 @@ private:
   MPI_Comm copied_ = MPI_COMM_NULL;  // these that a copy was made
   MPI_Comm ended_ = MPI_COMM_NULL;   // and these that a read has ended
   int rank_ = 0;
+  mutable std::unique_ptr<MpiCounters> counters_; // null until somebody needs them
   std::vector<int> ranks_of_run_; // the number in the run of each rank, in increasing order
 };
 
