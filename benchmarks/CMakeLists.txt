@@ -4,6 +4,8 @@
 #   ctest --preset benchmarks                  checks that all variants give equal results
 #   taskset -c 2 build/benchmarks/benchmarks/simd_O3_native
 #
+# With ANSATZ_MPI there are also programs for several ranks, see run.sh.
+#
 # taskset keeps a program on one core. Take the best of several runs, at different moments.
 
 if(NOT ANSATZ_ALPAKA)
@@ -75,4 +77,37 @@ if(ANSATZ_LIBMVEC AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
   foreach(options IN ITEMS O2 O3 O2_native O3_native)
     target_compile_options(reaction_libmvec_${options} PRIVATE -fveclib=libmvec)
   endforeach()
+endif()
+
+# Programs for several ranks. They need MPI, but none of the comparison libraries.
+if(ANSATZ_MPI)
+  add_custom_target(sharing_and_loops) # all of them
+  add_custom_target(benchmark_commit
+    COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/commit/commit.hpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/commit.cmake"
+    BYPRODUCTS commit/commit.hpp)
+
+  get_directory_property(mpi_environment DIRECTORY "${PROJECT_SOURCE_DIR}/tests" DEFINITION mpi_environment)
+
+  function(ansatz_ranks_benchmark name)
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "RANKS;LIBRARIES")
+    add_executable(${name} ${name}.cpp)
+    add_dependencies(${name} benchmark_commit)
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/commit")
+    target_link_libraries(${name} PRIVATE ansatz::core_mpi ${arg_LIBRARIES})
+    target_compile_options(${name} PRIVATE -O3 -march=native)
+    target_compile_definitions(${name} PRIVATE "BENCHMARK_OPTIONS=\"-O3 -march=native\"")
+    add_dependencies(sharing_and_loops ${name})
+    add_dependencies(benchmarks ${name})
+    foreach(ranks IN LISTS arg_RANKS)
+      add_test(NAME benchmark_${name}_${ranks}_ranks
+        COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
+          $<TARGET_FILE:${name}> --check --ranks=${ranks} ${MPIEXEC_POSTFLAGS})
+      set_mpi_properties(benchmark_${name}_${ranks}_ranks ${ranks})
+      set_property(TEST benchmark_${name}_${ranks}_ranks APPEND PROPERTY LABELS benchmark)
+    endforeach()
+  endfunction()
+
+  ansatz_ranks_benchmark(sharing RANKS 1 2 4
+                         LIBRARIES ansatz::linalg ansatz::mesh ansatz::sbp ansatz::tensor)
 endif()
