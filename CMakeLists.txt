@@ -37,6 +37,7 @@ endif()
 # One directory and target per namespace, see core/CMakeLists.txt.
 add_subdirectory(core)
 add_subdirectory(linalg)
+add_subdirectory(eos)
 add_subdirectory(mesh)
 add_subdirectory(ode)
 add_subdirectory(phys)
@@ -46,7 +47,7 @@ add_subdirectory(sbp)
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
 target_link_libraries(ansatz INTERFACE
-  ansatz::core ansatz::derivatives ansatz::linalg ansatz::mesh ansatz::ode
+  ansatz::core ansatz::derivatives ansatz::eos ansatz::linalg ansatz::mesh ansatz::ode
   ansatz::phys ansatz::sbp)
 
 if(PROJECT_IS_TOP_LEVEL)
