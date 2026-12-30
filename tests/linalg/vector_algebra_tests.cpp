@@ -149,6 +149,22 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     expect(that % values(v.y) == std::vector<T>{3, -2, 0, ghost});
   } | std::tuple<float, double>{};
 
+  tag("fn:ansatz::linalg::Vector::set_error_weights") /
+      "a weight is 1 / (relative tolerance of the size + absolute tolerance)"_test = []<class T>() {
+    Vectors<T> v({.owned = 3, .ghost = 1});
+    constexpr T ghost = 1000;
+    std::ranges::copy(std::array<T, 4>{6, -14, 0, 2}, v.x.values().begin());
+    std::ranges::fill(v.y.values(), ghost);
+    v.y.set_error_weights(v.x, 0.25, 0.5);
+    const auto values = [](const auto& vector) {
+      return std::vector<T>(vector.values().begin(), vector.values().end());
+    };
+    expect(that % values(v.y) == std::vector<T>{0.5, 0.25, 2, ghost});
+
+    v.x.set_error_weights(v.x, 0.25, 0.5);  // in place
+    expect(that % values(v.x) == std::vector<T>{0.5, 0.25, 2, 2});
+  } | std::tuple<float, double>{};
+
   tag("fn:ansatz::linalg::Vector::dot") /
       "small numbers next to large ones count in float"_test = [] {
     Vectors<float> v({.owned = 3});
@@ -244,6 +260,7 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     expect_layout_check([](auto& y, const auto& x) { y.set_product(x, y); });
     expect_layout_check([](auto& y, const auto& x) { y.set_quotient(y, x); });
     expect_layout_check([](auto& y, const auto& x) { y.set_quotient(x, y); });
+    expect_layout_check([](auto& y, const auto& x) { y.set_error_weights(x, 1e-3, 1e-6); });
     expect_layout_check([](auto& y, const auto& x) { std::ignore = y.dot(x); });
     expect_layout_check([](auto& y, const auto& x) { std::ignore = y.wrms_norm(x); });
     expect_layout_check([](auto& y, const auto& x) { std::ignore = y.weighted_max_norm(x); });

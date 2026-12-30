@@ -110,6 +110,11 @@ struct DistributedFunctions : NamedFunctions<double> {
   void set_quotient(const DistributedFunctions& x, const DistributedFunctions& w) {
     for (std::size_t i = 0; i < 4; ++i) { numbers[i] = x.numbers[i] / w.numbers[i]; }
   }
+  void set_error_weights(const DistributedFunctions& x, double relative, double absolute) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      numbers[i] = 1 / (relative * std::abs(x.numbers[i]) + absolute);
+    }
+  }
   [[nodiscard]] double max_norm() const {
     double largest = 0;
     for (const double number : numbers) { largest = std::max(largest, std::abs(number)); }

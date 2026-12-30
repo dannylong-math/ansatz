@@ -458,6 +458,26 @@ public:
                        core::LocalIndex i) { y[i] = x[i] / w[i]; });
   }
 
+  /// Computes how much an error in each entry matters:
+  /// \f$y_i = 1 / (r \lvert x_i \rvert + a)\f$.
+  ///
+  /// An error multiplied by this vector is 1 if it is as large as its tolerance. Solvers and the
+  /// weighted norms take such weights.
+  ///
+  /// @param x The values that have errors. It may be this one.
+  /// @param relative Tolerance \f$r\f$ as a fraction of the value.
+  /// @param absolute Tolerance \f$a\f$ in addition, which matters for values close to 0.
+  /// @pre Both vectors have the same layout. The tolerances are not negative, and the absolute
+  ///   one is not 0 if an entry can be 0.
+  void set_error_weights(const Vector& x, double relative, double absolute) {
+    T* const y = owned_values().data();
+    check_layout(x);
+    for_each_owned([y, x = x.owned_values().data(), r = static_cast<T>(relative),
+                    a = static_cast<T>(absolute)](core::LocalIndex i) {
+      y[i] = 1 / (r * std::abs(x[i]) + a);
+    });
+  }
+
   /// Adds a multiple of each of the first vectors of a basis: \f$y = y + \sum_j c_j v_j\f$.
   ///
   /// It is a single loop, which reads and writes this vector in main memory once, however many

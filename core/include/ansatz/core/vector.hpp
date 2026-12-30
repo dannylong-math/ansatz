@@ -94,6 +94,10 @@ concept Vector =
 /// \f$y_i = x_i / w_i\f$. An algorithm uses them to give each unknown a scale of its own. Every
 /// vector on the right may be the one on the left.
 ///
+/// `y.set_error_weights(x, relative, absolute)` sets
+/// \f$y_i = 1 / (\mathrm{relative} \lvert x_i \rvert + \mathrm{absolute})\f$. The tolerances
+/// are of type `double`. An error multiplied by these weights is 1 if it is as large as its tolerance.
+///
 /// `x.max_norm()` is \f$\max_i \lvert x_i \rvert\f$.
 ///
 /// `dot` and the norms are those of the whole vector: every rank calls them, and gets the same
@@ -101,7 +105,6 @@ concept Vector =
 /// them, `x.local_dot(y)`, `x.local_norm()` and `x.local_wrms_norm(w)`, to
 /// `ansatz::core::sum_over_ranks` or `ansatz::core::start_sum_over_ranks`, together with
 /// `layout.context()`.
-// TODO: error weights depend on the absolute value of each entry, for which a function is missing.
 template <class V>
 concept DistributedVector =
     Vector<V> && std::movable<V> && !std::copy_constructible<V> &&
@@ -115,6 +118,7 @@ concept DistributedVector =
     requires(V& y, const V& x, const typename V::layout_type& layout, Combine combine) {
       y.set_product(x, x);
       y.set_quotient(x, x);
+      y.set_error_weights(x, 1e-3, 1e-6);
       { x.max_norm() } -> std::same_as<typename V::value_type>;
       x.refresh_ghosts();
       x.start_refresh_ghosts().wait();
