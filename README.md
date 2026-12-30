@@ -52,10 +52,11 @@ it is installed.
 | `checked` | `-O2`, assertions on | yes | yes | yes |
 | `asan`, `analyze` | `-O0` or `-O1` with one kind of check | no | yes | yes |
 | `coverage` | `-O0`, but `-O2` for derivative tests | yes | yes | yes |
-| `tsan` | `-O1` with ThreadSanitizer | no | no | yes |
+| `tsan` | `-O1` with ThreadSanitizer | one | no | yes |
 
 Enzyme relies on the optimizer and can crash the compiler without it. Tests that use it are
-therefore not even built in the other presets.
+therefore not even built in the other presets, except for one with threads in `tsan`, which is
+compiled with `-O2`.
 
 The presets with MPI need it installed, on Ubuntu with `sudo apt install openmpi-bin
 libopenmpi-dev`, and run some tests on up to 4 ranks. ThreadSanitizer looks for races between

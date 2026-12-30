@@ -108,6 +108,18 @@ density, energy and density go into one array, which is then the argument.
 Second derivatives differentiate `derivative`. Write its formula out for them, as here: if it calls
 `jvp` or `gradient` itself, only first derivatives compile.
 
+In a loop, take the derivatives inside the body, at one point at a time. This works on every backend
+and in passes over cells:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="loop" />
+
+Two rules avoid trouble:
+
+- Do not differentiate a function that runs a loop itself. The compiler stops with "take derivatives
+  inside a loop, not of a loop".
+- Let the body capture the model that it uses, such as an equation of state. If the model is a global
+  variable that is not `constexpr`, the compiler can crash.
+
 The same code works with `ansatz::core::Simd` as `Real`, where each lane is a point of its own.
 Programs that take derivatives link to the CMake target <code>ansatz::derivatives</code> or
 <code>ansatz::ansatz</code>, and need a build with `-O1` or higher, but not `-Os`.
