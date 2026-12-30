@@ -68,6 +68,39 @@
 /// A function that should not be differentiated by looking inside it, such as an iterative solve,
 /// can state its derivative: see `WithDerivative`.
 ///
+/// In `f`, choose between numbers with `select` of `ansatz::core` or `ansatz::linalg`, not with
+/// `?:` or `if`:
+///
+/// | Instead of | Write |
+/// | --- | --- |
+/// | `velocity > 0 ? inflow[i] : u[i]` | `core::select(velocity > 0, inflow[i], u[i])` |
+///
+/// If `inflow` is captured and `u` is the argument, `jvp` and `jacobian` of the left side can be
+/// wrong with any options of the compiler: they take the numbers of `inflow` for its derivative,
+/// which is 0. The same goes for a reference or pointer that leads to either of them. `gradient`
+/// gets these right.
+///
+/// `gradient` can be wrong for a loop that writes to the same numbers in each step, such as an
+/// elimination or an iteration. Nothing warns of it. State the derivative instead, as
+/// `ansatz::linalg::SmallLU` does.
+///
+/// The compiler prints warnings about derivatives:
+///
+/// | Warning | Meaning |
+/// | --- | --- |
+/// | "Mismatched activity" | Wrong choices as above give it, but so do functions whose derivatives are right. Test the derivative. |
+/// | "Cannot deduce type of", as a warning | Enzyme names the type that it assumes, and is right if `f` calculates in it. As an error, the derivative does not compile. |
+/// | "caching call" | Harmless. |
+///
+/// Test every derivative with the options that the program is built with, in a direction `dx` of
+/// different numbers. These three have to agree, the last one up to the error of a difference:
+///
+/// ```cpp
+/// core::gradient(f, x).dot(dx);
+/// core::jvp(f, x, dx).derivative;
+/// (f(x + h * dx) - f(x - h * dx)) / (2 * h);
+/// ```
+///
 /// The compiler has to see the body of every function that `f` calls. It also inlines them all,
 /// so do not mark one as `noinline`: with registers wider than 16 bytes, its local arrays of
 /// `Simd` can then crash the program in `gradient`.
@@ -182,6 +215,7 @@ template <PointValue Y> struct ValueAndDerivative {
 /// It costs a small multiple of evaluating `f`, however many numbers `x` and the result have.
 ///
 /// @param f Function of one argument. What it captures is held constant.
+///   Choose between numbers with `select` in it, not with `?:`, which can give wrong derivatives.
 /// @param x Point where to take the derivative.
 /// @param dx Direction. For a plain number, 1 gives the ordinary derivative.
 /// @return Value \f$f(x)\f$ and derivative \f$f'(x)\,dx\f$.
@@ -209,6 +243,7 @@ template <Number Y, PointValue X> struct ValueAndGradient {
 /// It costs the same as `gradient`, which has to calculate the value in any case.
 ///
 /// @param f Function that returns one number. What it captures is held constant.
+///   Choose between numbers with `select` in it, not with `?:`, which can give wrong derivatives.
 /// @param x Point where to take the derivatives.
 /// @return Value \f$f(x)\f$, and the derivative by each number in `x`.
 template <class X, PointFunction<X> F>
@@ -226,6 +261,7 @@ ANSATZ_FUNCTION ValueAndGradient<detail::ValueAt<F, X>, X> value_and_gradient(co
 /// It costs a small multiple of evaluating `f`, however many inputs there are.
 ///
 /// @param f Function that returns one number. What it captures is held constant.
+///   Choose between numbers with `select` in it, not with `?:`, which can give wrong derivatives.
 /// @param x Point where to take the derivatives.
 /// @return Derivative by each number in `x`, in the same type as `x`.
 template <class X, PointFunction<X> F>
@@ -239,6 +275,7 @@ ANSATZ_FUNCTION X gradient(const F& f, const X& x) {
 /// It evaluates the derivative of `f` once for each input.
 ///
 /// @param f Function that takes and returns a small array. What it captures is held constant.
+///   Choose between numbers with `select` in it, not with `?:`, which can give wrong derivatives.
 /// @param x Point where to take the derivatives.
 /// @return Matrix, one row for each result: `J[i][j]` is \f$\partial f_i / \partial x_j\f$.
 // TODO(benchmarks): let Enzyme calculate all columns at once, or use reverse mode if there are

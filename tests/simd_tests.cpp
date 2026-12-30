@@ -7,6 +7,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 
 #include "simd_support.hpp"
@@ -204,6 +205,23 @@ const suite<"simd"> simd_suite = [] {
     expect(that % core::select(x > 0, x, 0) == 2.5);
     expect(that % core::select(x < 0, x, 0) == 0.0);
   };
+
+  tag("fn:ansatz::core::select") / "gives each number back as it is"_test =
+      []<std::floating_point T>() {
+        constexpr T infinity = std::numeric_limits<T>::infinity();
+        for (const T x : {T(0), -T(0), infinity, -infinity, std::numeric_limits<T>::denorm_min()}) {
+          for (const bool first : {true, false}) {
+            const T chosen = first ? core::select(first, x, T(7)) : core::select(first, T(7), x);
+            expect(that % chosen == x);
+            expect(that % std::signbit(chosen) == std::signbit(x));
+          }
+        }
+        const T nan = std::numeric_limits<T>::quiet_NaN();
+        expect(std::isnan(core::select(true, nan, T(7))));
+        expect(std::isnan(core::select(false, T(7), nan)));
+        static_assert(core::select(true, T(1), 2) == 1);
+        static_assert(core::select(false, 1, T(2)) == 2);
+      } | std::tuple<float, double>{};
 
   // With Simd they would become floating-point numbers, so dividing the result would differ.
   tag("fn:ansatz::core::select") / "rejects two integers for plain numbers"_test = [] {

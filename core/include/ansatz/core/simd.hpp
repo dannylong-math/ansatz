@@ -337,6 +337,9 @@ Simd<T, N> select(SimdMask<T, N> mask, std::type_identity_t<Simd<T, N>> if_true,
 /// `select(x > 1, Real(1), 0)`, where `Real` is their number type: two integers would give an
 /// integer here, and dividing that would round, unlike with `Simd`.
 ///
+/// In a function that is differentiated, use it instead of `?:` for plain numbers too, see
+/// derivatives.hpp.
+///
 /// @param condition Which value to take.
 /// @param if_true Value to take if `condition` is true.
 /// @param if_false Value to take otherwise.
@@ -345,7 +348,14 @@ template <std::same_as<bool> Bool, class A, class B>
   requires std::floating_point<std::common_type_t<A, B>>
 ANSATZ_FUNCTION constexpr std::common_type_t<A, B> select(Bool condition, const A& if_true,
                                                           const B& if_false) {
-  return condition ? if_true : if_false;
+  using T = std::common_type_t<A, B>;
+  if (std::is_constant_evaluated()) return condition ? T(if_true) : T(if_false);
+  // Like a `Simd` with one lane. `?:` on numbers can become a choice between two places in memory,
+  // and `jvp` is then wrong if one of them holds a constant.
+  using Lane = T __attribute__((ext_vector_type(1)));
+  using Mask = decltype(Lane() == Lane());
+  const Lane chosen = Mask(condition ? -1 : 0) ? Lane(T(if_true)) : Lane(T(if_false));
+  return chosen[0];
 }
 
 /// Whether a comparison holds in at least one lane.

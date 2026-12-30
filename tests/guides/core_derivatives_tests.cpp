@@ -61,6 +61,19 @@ struct SolveTemperature {
 constexpr core::WithDerivative temperature{SolveTemperature{}};
 //! [own-derivative]
 
+//! [choice]
+// Derivative of the flux of u by u. Where the velocity is positive, the flux takes the inflow
+// instead of u, so it does not depend on u.
+template <class Real>
+Real flux_slope(Real velocity, Real inflow, Real u) {
+  const auto flux = [&](Real x) {
+    const Real upwind = core::select(velocity > 0, inflow, x);
+    return velocity * upwind * upwind;
+  };
+  return core::jvp(flux, u, Real(1)).derivative;
+}
+//! [choice]
+
 //! [loop]
 #include <ansatz/core/for_each.hpp>
 
@@ -85,6 +98,12 @@ namespace {
 using namespace boost::ut;
 
 const suite<"core guide derivatives"> core_guide_derivatives_suite = [] {
+  tag("fn:ansatz::core::jvp") / tag("fn:ansatz::core::select") /
+      "an upwind flux does not depend on u where it takes the inflow"_test = [] {
+    expect(that % flux_slope(2.0, 5.0, 3.0) == 0.0);
+    expect(that % flux_slope(-2.0, 5.0, 3.0) == -12.0);
+  };
+
   tag("fn:ansatz::core::gradient") / "the pressure is that of an ideal gas"_test = [] {
     expect(approx(pressure(40.0, 300.0), 40.0 * R * 300.0, 1e-8));
   };

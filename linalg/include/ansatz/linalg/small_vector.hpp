@@ -159,12 +159,22 @@ public:
   set_linear_combination(std::span<const T, Terms> coefficients,
                          std::span<const SmallVector* const, Terms> vectors) {
     assert(coefficients.size() == vectors.size() && "each vector needs one coefficient");
-    for (std::size_t i = 0; i < N; ++i) {
-      T sum = 0;
-      for (std::size_t k = 0; k < vectors.size(); ++k) {
-        sum += coefficients[k] * vectors[k]->values_[i];
+    if constexpr (Terms == std::dynamic_extent) {
+      for (std::size_t i = 0; i < N; ++i) {
+        T sum = 0;
+        for (std::size_t k = 0; k < vectors.size(); ++k) {
+          sum += coefficients[k] * vectors[k]->values_[i];
+        }
+        values_[i] = sum;
       }
-      values_[i] = sum;
+    } else {
+      // Without a loop over the terms, so that the compiler always removes the array of pointers.
+      // If Enzyme finds pointers to constant vectors and to others in one array, `jvp` is wrong.
+      [&]<std::size_t... Term>(std::index_sequence<Term...>) {
+        for (std::size_t i = 0; i < N; ++i) {
+          values_[i] = (T(0) + ... + (coefficients[Term] * vectors[Term]->values_[i]));
+        }
+      }(std::make_index_sequence<Terms>());
     }
   }
 

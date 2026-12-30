@@ -224,7 +224,14 @@ and in passes over cells:
 
 <CppSnippet file="guides/core_derivatives_tests.cpp" tag="loop" />
 
-Three rules avoid trouble:
+Choose between numbers with `ansatz::core::select`, as in this upwind flux:
+
+<CppSnippet file="guides/core_derivatives_tests.cpp" tag="choice" />
+
+With `velocity > 0 ? inflow : u`, `jvp` and `jacobian` can be wrong, as they can take the captured `inflow`
+for its own derivative.
+
+Four more rules avoid trouble:
 
 - Do not differentiate a function that runs a loop itself. The compiler stops with "take derivatives
   inside a loop, not of a loop".
@@ -233,6 +240,10 @@ Three rules avoid trouble:
 - To check whether a derivative is infinite or NaN, call `ansatz::core::is_finite` or
   `ansatz::core::is_nan`. The compiler takes for granted that derivatives are finite, so
   `std::isfinite` and `std::isnan` can give the wrong answer.
+- Test each derivative with the options of the compiler that the program uses: compare `gradient`, `jvp`
+  and a difference of two values. `gradient` can be wrong where a loop writes to the same numbers in each
+  step, as an iteration does. The warning "Mismatched activity" can point to a wrong `jvp`, but often is
+  harmless.
 
 The same code works with `ansatz::core::Simd` as `Real`, where each lane is a point of its own.
 Programs that take derivatives link to the CMake target <code>ansatz::derivatives</code> or
