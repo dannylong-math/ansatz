@@ -6,6 +6,7 @@
 #include <ansatz/linalg/block_vector.hpp>
 #include <ansatz/linalg/composed_operators.hpp>
 #include <ansatz/linalg/gmres.hpp>
+#include <ansatz/linalg/idr.hpp>
 #include <ansatz/linalg/inner_solve.hpp>
 #include <ansatz/linalg/linear_solver.hpp>
 #include <ansatz/linalg/neumann_series.hpp>
@@ -126,6 +127,48 @@ const suite<"solvers with blocks"> block_solvers_suite = [] {
       return Outcome{is_solved, statistics.step, statistics.restarts, numbers_of(x)};
     }));
   } | std::array{false, true};
+
+  // The random vectors are others than for one long vector, so the steps differ.
+  tag("fn:ansatz::linalg::Idr::solve") / tag("fn:ansatz::linalg::BlockVector") / "solves with blocks"_test =
+      [](int s) {
+    const auto [one, blocks] = with_and_without_blocks([&](auto& registry, const auto& layout) {
+      auto b = layout.template create_vector<double>(Lifetime::persistent);
+      auto x = layout.template create_vector<double>(Lifetime::persistent);
+      auto scale = layout.template create_vector<double>(Lifetime::persistent);
+      set_numbers(scale, std::vector<double>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+      linalg::Idr solver({.s = s}, layout);
+      registry.connect(solver);
+      set_numbers(b, product(transport(12), solution));
+      BlockMatrix preconditioner{diagonal({1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2})};
+      const bool is_solved(solver.solve(BlockMatrix{transport(12)}, preconditioner, b, x, 1e-10, &scale));
+      const auto& statistics = solver.last_statistics();
+      return Outcome{is_solved, statistics.step, statistics.restarts, numbers_of(x)};
+    });
+    for (const Outcome& outcome : {one, blocks}) {
+      expect(outcome.is_solved);
+      expect(that % outcome.steps <= 12 + (12 / s) + 1) << "the most without rounding errors, and one";
+      expect_near(outcome.x, solution, 1e-9);
+    }
+  } | std::array{1, 2, 4, 8};
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / tag("fn:ansatz::linalg::Idr::solve") /
+      "Newton's method works with IDR(s)"_test = [] {
+    const auto [one, blocks] = with_and_without_blocks([](auto& registry, const auto& layout) {
+      auto u = layout.template create_vector<double>(Lifetime::persistent);
+      set_numbers(u, std::vector(12, 1.0));
+      linalg::Idr idr({.start_from_zero = true}, layout);
+      nonlin::NewtonSolver solver({.residual_tolerance = 1e-9}, layout);
+      solver.add_linear_solver(idr);
+      registry.connect(idr);
+      registry.connect(solver);
+      const bool is_solved(solver.solve(Reaction{}, u));
+      return Outcome{is_solved, solver.last_statistics().step, 0, numbers_of(u)};
+    });
+    for (const Outcome& outcome : {one, blocks}) {
+      expect(outcome.is_solved);
+      expect_near(outcome.x, solution, 1e-9);
+    }
+  };
 
   tag("fn:ansatz::linalg::PrecisionCast::apply") / tag("fn:ansatz::linalg::InnerSolve::apply") /
       tag("fn:ansatz::linalg::BlockVector") / "an inner solve in float is a preconditioner"_test = [] {

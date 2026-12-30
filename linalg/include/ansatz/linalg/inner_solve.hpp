@@ -38,8 +38,9 @@ struct InnerSolveSettings {
 /// ```
 ///
 /// Such an operator is a slightly different one in each application, so an outer solver has to allow
-/// that, as `Gmres` does with `GmresSettings::flexible`, and `ConjugateGradient` by default. The
-/// inner solver is another object than the outer one.
+/// that, as `Gmres` does with `GmresSettings::flexible`, `ConjugateGradient` by default, and `Idr`
+/// always. The inner solver is another object than the outer one. If both are of type `Idr`, they
+/// need different values of `IdrSettings::seed`.
 ///
 /// Each application sends one message for a norm, in addition to those of the solver.
 ///
