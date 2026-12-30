@@ -55,6 +55,8 @@ public:
   static constexpr auto equation = equation_;
   /// Number of species.
   static constexpr std::size_t species_count = equation.species_count;
+  /// Whether its rate constant depends on the pressure.
+  static constexpr bool needs_pressure = detail::NeedsPressure<Rate>;
 
   /// Combines the parts.
   /// @param rate The rate constant of the reaction from left to right.
@@ -162,6 +164,8 @@ public:
   static constexpr std::size_t species_count = First::species_count;
   /// Number of reactions.
   static constexpr std::size_t reaction_count = 1 + sizeof...(Others);
+  /// Whether a rate constant depends on the pressure.
+  static constexpr bool needs_pressure = (First::needs_pressure || ... || Others::needs_pressure);
 
   /// Takes over the reactions.
   /// @param first The first one.

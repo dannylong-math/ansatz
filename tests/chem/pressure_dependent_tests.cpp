@@ -2,9 +2,11 @@
 
 #include <ansatz/chem/kinetics.hpp>
 #include <ansatz/core/simd.hpp>
+#include <ansatz/eos/properties.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 #include <array>
 #include <boost/ut.hpp>
+#include <concepts>
 #include <cstddef>
 #include <tuple>
 
@@ -17,6 +19,7 @@ namespace {
 using namespace boost::ut;
 namespace chem = ansatz::chem;
 namespace core = ansatz::core;
+namespace eos = ansatz::eos;
 namespace reference = pressure_dependent_reference;
 using ansatz::linalg::SmallVector;
 using property_checks::is_single;
@@ -60,6 +63,24 @@ void expect_reference(const Gas& gas, const std::array<reference::State, States>
   }
 }
 
+// A gas that cannot calculate its pressure.
+struct WithoutPressure {
+  static constexpr std::size_t component_count = 7;
+
+  template <class Wanted, class Real>
+    requires(std::same_as<const Wanted, decltype(eos::prop::chemical_potential_without_log)> or
+             std::same_as<const Wanted, decltype(eos::prop::residual_chemical_potential)>)
+  auto evaluate(Wanted wanted, const SmallVector<Real, 7>& rho, const Real& T) const {
+    return hydrogen::ideal_gas().evaluate(wanted, rho, T);
+  }
+};
+template <class Mechanism>
+constexpr bool can_calculate =
+    requires(chem::Kinetics<Mechanism> kinetics, WithoutPressure gas, SmallVector<double, 7> rho) {
+      kinetics.production_rates(gas, rho, 1000.0);
+      kinetics.reaction_rates(gas, rho, 1000.0);
+    };
+
 const suite<"pressure-dependent rates"> pressure_dependent_suite = [] {
   tag("fn:ansatz::chem::Kinetics::reaction_rates") /
       "rates of an ideal gas match Cantera, also without any colliders"_test = []<class Real>() {
@@ -70,5 +91,16 @@ const suite<"pressure-dependent rates"> pressure_dependent_suite = [] {
       "rates of a dense gas match their formulas"_test = []<class Real>() {
     expect_reference<Real>(hydrogen::real_gas(), std::array{reference::dense});
   } | number_types{};
+
+  tag("fn:ansatz::chem::Kinetics::production_rates") /
+      "only rate constants with a pressure need one from the gas"_test = [] {
+    static_assert(can_calculate<decltype(hydrogen::mechanism())>);
+    static_assert(not can_calculate<decltype(pressure_dependent::mechanism())>);
+    const chem::Kinetics kinetics{hydrogen::mechanism()};
+    const SmallVector<double, 7> rho{5, 3, 2, 0.1, 0.05, 0.02, 20};
+    const auto got = kinetics.production_rates(WithoutPressure(), rho, 1500);
+    const auto want = kinetics.production_rates(hydrogen::ideal_gas(), rho, 1500);
+    for (std::size_t i = 0; i < 7; ++i) { expect(that % got[i] == want[i]) << i; }
+  };
 };
 }  // namespace
