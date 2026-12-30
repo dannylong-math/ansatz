@@ -175,6 +175,14 @@ set_source_files_properties(derivatives_native_tests.cpp ideal_gas_derivatives_n
                             stated_derivatives_enzyme_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
 ansatz_test(eos/constant_heat_capacity_tests.cpp LIBRARIES ansatz::eos)
+ansatz_test(eos/ideal_gas_properties_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::eos misaligned_malloc)
+set_source_files_properties(eos/ideal_gas_properties_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+# With the least optimization that is supported, see linalg/small_derivatives_tests.cpp.
+ansatz_test(eos/ideal_gas_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
+set_source_files_properties(eos/ideal_gas_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
+ansatz_test(eos/ideal_gas_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/properties_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)

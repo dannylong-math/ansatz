@@ -35,7 +35,7 @@ struct ConstantHeatCapacitySpecies {
   double reference_entropy = 0;          ///< Molar entropy at the reference state [J/(mol K)].
 };
 
-/// Ideal gas with constant heat capacities, an `IdealModel`.
+/// Ideal gas with constant heat capacities, the ideal part of an `EquationOfState`.
 ///
 /// The molar enthalpy and entropy of each species are
 ///
@@ -45,8 +45,8 @@ struct ConstantHeatCapacitySpecies {
 /// and the Helmholtz energy per volume is \f$\sum_i \rho_i (h_i - T s_i - R T)\f$.
 ///
 /// ```cpp
-/// const eos::ConstantHeatCapacity air{std::array{
-///     eos::ConstantHeatCapacitySpecies{.molar_mass = 0.02897, .heat_capacity = 29.1}}};
+/// const eos::EquationOfState air{eos::ConstantHeatCapacity{std::array{
+///     eos::ConstantHeatCapacitySpecies{.molar_mass = 0.02897, .heat_capacity = 29.1}}}};
 /// ```
 ///
 /// @tparam N Number of species.
