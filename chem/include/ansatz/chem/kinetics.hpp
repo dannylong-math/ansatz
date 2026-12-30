@@ -174,7 +174,7 @@ public:
   ///
   /// @tparam Gas Type of the equation of state.
   /// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
-  /// @param gas The equation of state, with the species in the same order.
+  /// @param gas The equation of state, with the species in the same order, see `check_masses`.
   /// @param rho Molar concentration of each species. Some may be 0 [mol/m^3].
   /// @param T Temperature [K].
   /// @return Production of each species, negative if it is consumed [mol/(m^3 s)].
@@ -205,7 +205,7 @@ public:
   ///
   /// @tparam Gas Type of the equation of state.
   /// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
-  /// @param gas The equation of state, with the species in the same order.
+  /// @param gas The equation of state, with the species in the same order, see `check_masses`.
   /// @param rho Molar concentration of each species. Some may be 0 [mol/m^3].
   /// @param T Temperature [K].
   /// @return Rates of the reactions, in the order of the mechanism.
