@@ -102,6 +102,12 @@ struct DistributedFunctions : NamedFunctions<double> {
   struct Done {
     void wait() const {}
   };
+  void set_product(const DistributedFunctions& w, const DistributedFunctions& x) {
+    for (std::size_t i = 0; i < 4; ++i) { numbers[i] = w.numbers[i] * x.numbers[i]; }
+  }
+  void set_quotient(const DistributedFunctions& x, const DistributedFunctions& w) {
+    for (std::size_t i = 0; i < 4; ++i) { numbers[i] = x.numbers[i] / w.numbers[i]; }
+  }
   void refresh_ghosts() const {}
   [[nodiscard]] Done start_refresh_ghosts() const { return {}; }
   void reset_ghosts(ansatz::core::Combine /*combine*/) {}

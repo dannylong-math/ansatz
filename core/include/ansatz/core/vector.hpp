@@ -90,13 +90,16 @@ concept Vector =
 /// They return an object whose `wait()` returns once it is done, as does its destructor.
 /// Each vector can only be in one such exchange at a time.
 ///
+/// `y.set_product(w, x)` and `y.set_quotient(x, w)` work entry by entry: \f$y_i = w_i x_i\f$ and
+/// \f$y_i = x_i / w_i\f$. An algorithm uses them to give each unknown a scale of its own. Every
+/// vector on the right may be the one on the left.
+///
 /// `dot` and the norms are those of the whole vector: every rank calls them, and gets the same
 /// result. Each needs one message. To get several results with one, give what this rank adds to
 /// them, `x.local_dot(y)`, `x.local_norm()` and `x.local_wrms_norm(w)`, to
 /// `ansatz::core::sum_over_ranks` or `ansatz::core::start_sum_over_ranks`, together with
 /// `layout.context()`.
-// TODO: add products of each entry, or a dot product with weights. Krylov solvers with a scaled
-// residual need one of them, and so do error weights, which depend on the size of each entry.
+// TODO: error weights depend on the absolute value of each entry, for which a function is missing.
 template <class V>
 concept DistributedVector =
     Vector<V> && std::movable<V> && !std::copy_constructible<V> &&
@@ -108,6 +111,8 @@ concept DistributedVector =
       } -> std::same_as<V>;
     } &&
     requires(V& y, const V& x, const typename V::layout_type& layout, Combine combine) {
+      y.set_product(x, x);
+      y.set_quotient(x, x);
       x.refresh_ghosts();
       x.start_refresh_ghosts().wait();
       y.reset_ghosts(combine);

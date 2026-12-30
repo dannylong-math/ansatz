@@ -124,6 +124,31 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
     expect(that % v.y.values()[2] == 9.0);
   };
 
+  tag("fn:ansatz::linalg::Vector::set_product") / tag("fn:ansatz::linalg::Vector::set_quotient") /
+      "entries are multiplied and divided one by one"_test = []<class T>() {
+    Vectors<T> v({.owned = 3, .ghost = 1});
+    constexpr T ghost = 1000;
+    const auto set = [](auto& vector, std::array<T, 4> numbers) {
+      std::ranges::copy(numbers, vector.values().begin());
+    };
+    const auto values = [](const auto& vector) {
+      return std::vector<T>(vector.values().begin(), vector.values().end());
+    };
+    set(v.x, {6, -8, 0, 2});
+    set(v.z, {2, 4, 5, 2});
+    set(v.y, {1, 1, 1, ghost});
+    v.y.set_product(v.x, v.z);
+    expect(that % values(v.y) == std::vector<T>{12, -32, 0, ghost});
+    v.y.set_quotient(v.x, v.z);
+    expect(that % values(v.y) == std::vector<T>{3, -2, 0, ghost});
+
+    // The vector on the left is also on the right.
+    v.y.set_product(v.y, v.z);
+    expect(that % values(v.y) == std::vector<T>{6, -8, 0, ghost});
+    v.y.set_quotient(v.y, v.z);
+    expect(that % values(v.y) == std::vector<T>{3, -2, 0, ghost});
+  } | std::tuple<float, double>{};
+
   tag("fn:ansatz::linalg::Vector::dot") /
       "small numbers next to large ones count in float"_test = [] {
     Vectors<float> v({.owned = 3});
@@ -207,6 +232,10 @@ const suite<"vector algebra"> vector_algebra_suite = [] {
   tag("fn:ansatz::linalg::Vector") / "another layout is caught"_test = [] {
     expect_layout_check([](auto& y, const auto& x) { y = 2 * y + 3 * x; });
     expect_layout_check([](auto& y, const auto& x) { y += 2 * x; });
+    expect_layout_check([](auto& y, const auto& x) { y.set_product(y, x); });
+    expect_layout_check([](auto& y, const auto& x) { y.set_product(x, y); });
+    expect_layout_check([](auto& y, const auto& x) { y.set_quotient(y, x); });
+    expect_layout_check([](auto& y, const auto& x) { y.set_quotient(x, y); });
     expect_layout_check([](auto& y, const auto& x) { std::ignore = y.dot(x); });
     expect_layout_check([](auto& y, const auto& x) { std::ignore = y.wrms_norm(x); });
     expect_layout_check([](auto& y, const auto& x) { std::ignore = y.weighted_max_norm(x); });
