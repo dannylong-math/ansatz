@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -97,6 +98,26 @@ struct Run {
   Stepper stepper;
 };
 
+// Steps of size 1 with a solver that only claims to need the pair of nonlinear and linear
+// iterations that `iterations(statistics)` returns, and with functions that `add(stepper)` adds.
+struct ScriptedRun {
+  ScriptedRun(auto iterations, double steps, auto add)
+      : stepper({.end_time = steps, .time_step = 1, .method = backward_euler}, s.layout) {
+    solver.succeeds = [this, iterations] {
+      std::tie(solver.statistics.step, solver.statistics.linear_iterations) =
+          iterations(stepper.statistics());
+      return true;
+    };
+    stepper.add_implicit_residual(residual).add_jvp(jvp).add_nonlinear_solver(solver);
+    add(stepper);
+    s.start_from(stepper, 1, 1);
+    expect(static_cast<bool>(stepper.solve(s.u)));
+  }
+  ImplicitSetup<double> s;
+  ScriptedSolver solver;
+  Stepper stepper;
+};
+
 constexpr ode::TimeStepperSettings one_step{
     .end_time = 0.25, .time_step = 0.25, .method = backward_euler};
 
@@ -131,13 +152,88 @@ const suite<"preconditioner"> preconditioner_suite = [] {
   tag("fn:ansatz::ode::UpdateStateIfOutdated") /
       "updates the state every 51 steps by default"_test = [] {
     Inverse inverse;
-    const Run run(long_run, [&](Stepper& stepper) { stepper.add_preconditioner(inverse); });
+    const Run run(long_run, [&](Stepper& stepper) {
+      stepper.add_preconditioner(inverse, ode::UpdateStateIfOutdated{.max_extra_iterations = 1e9});
+    });
     expect(that % run.stepper.statistics().step == 120U);
     expect(that % inverse.times == std::vector{0x1p-7, 52 * 0x1p-7, 103 * 0x1p-7});
     expect(that % inverse.shifts == std::vector{128.0, 128.0, 128.0}) << "only with the state";
     expect(that % run.stepper.statistics().state_updates == 3U);
     expect(that % run.stepper.statistics().shift_updates == 3U);
     expect(that % run.stepper.statistics().steps_since_state_update == 120U - 102U);
+  };
+
+  // The first solve after an update needs 2 linear iterations for each nonlinear one, then 4
+  // after the next update, and so on. Each later solve needs 10 more than the one before.
+  tag("fn:ansatz::ode::UpdateStateIfOutdated") /
+      "updates the state early if the solves get slower"_test = [] {
+    const auto slower = [](const ode::StepStatistics& now) {
+      return std::pair(2, static_cast<int>(4 * now.state_updates +
+                                           10 * now.steps_since_state_update));
+    };
+    Inverse inverse;
+    std::vector<double> extra;
+    const ScriptedRun run(slower, 9, [&](Stepper& stepper) {
+      stepper.add_preconditioner(inverse).add_postprocessor(
+          [&](double, const Vector&) -> ode::EvaluationResult {
+            extra.push_back(stepper.statistics().extra_linear_iterations);
+            return core::ok();
+          });
+    });
+    expect(that % inverse.times == std::vector{1.0, 5.0, 9.0}) << "after 10 + 20 + 30 more than 50";
+    expect(that % extra == std::vector{0.0, 0.0, 10.0, 30.0, 60.0, 0.0, 10.0, 30.0, 60.0, 0.0});
+
+    Inverse patient;
+    const ScriptedRun long_wait(slower, 9, [&](Stepper& stepper) {
+      stepper.add_preconditioner(patient, ode::UpdateStateIfOutdated{.max_extra_iterations = 100});
+    });
+    expect(that % patient.times == std::vector{1.0, 6.0}) << "after 10 + 20 + 30 + 40";
+
+    // With the exact inverse and a real solver
+    const auto linear_iterations = [](double max_extra_iterations) {
+      Inverse exact;
+      const Run whole(long_run, [&](Stepper& stepper) {
+        stepper.add_preconditioner(
+            exact, ode::UpdateStateIfOutdated{.max_extra_iterations = max_extra_iterations});
+      });
+      return whole.stepper.statistics().linear_iterations;
+    };
+    expect(that % linear_iterations(50) < linear_iterations(1e9));
+  };
+
+  // A weak preconditioner needs many iterations from the start, and some steps are harder than
+  // others.
+  tag("fn:ansatz::ode::UpdateStateIfOutdated") /
+      "keeps the state if a new one would not help"_test = [] {
+    Inverse inverse;
+    const ScriptedRun run([](const ode::StepStatistics& now) {
+      const int nonlinear = static_cast<int>(now.step % 3);
+      return std::pair(nonlinear, 80 * nonlinear);
+    }, 51, [&](Stepper& stepper) { stepper.add_preconditioner(inverse); });
+    expect(that % inverse.times == std::vector{1.0})
+        << "a first solve without iterations tells nothing";
+    expect(that % run.stepper.statistics().extra_linear_iterations == 0.0);
+  };
+
+  // The solve after the update fails, and does not count.
+  tag("fn:ansatz::ode::StepStatistics") /
+      "compares the iterations with a solve that succeeded"_test = [] {
+    Inverse inverse;
+    ImplicitSetup<double> s;
+    Stepper stepper({.end_time = 2, .time_step = 1, .method = backward_euler}, s.layout);
+    ScriptedSolver solver;
+    solver.succeeds = [&] {
+      const bool is_good = stepper.statistics().dt < 1;
+      solver.statistics.step = 1;
+      solver.statistics.linear_iterations = is_good ? 5 : 1000;
+      return is_good;
+    };
+    stepper.add_implicit_residual(residual).add_jvp(jvp).add_nonlinear_solver(solver)
+        .add_preconditioner(inverse, Never(), Never());
+    s.start_from(stepper, 1, 1);
+    expect(static_cast<bool>(stepper.solve(s.u)));
+    expect(that % stepper.statistics().rejected_steps == 1U);
+    expect(that % stepper.statistics().extra_linear_iterations == 0.0);
   };
 
   tag("fn:ansatz::ode::UpdateShiftIfOutdated") /
@@ -214,6 +310,25 @@ const suite<"preconditioner"> preconditioner_suite = [] {
            statistics.nonlinear_iterations);
     expect(that % sum(linear, statistics.linear_iterations_last_step) ==
            statistics.linear_iterations);
+  };
+
+  tag("fn:ansatz::ode::StepStatistics") / "has the iterations of the last solve only"_test = [] {
+    struct Notes {
+      std::vector<std::size_t>* linear;
+      [[nodiscard]] bool is_due(const ode::StepStatistics& statistics) const {
+        linear->push_back(statistics.linear_iterations_last_step);
+        return false;
+      }
+    };
+    std::vector<std::size_t> linear;
+    Inverse inverse;
+    const ScriptedRun run(
+        [](const ode::StepStatistics& now) {
+          return std::pair(1, 10 + static_cast<int>(now.step));
+        },
+        4, [&](Stepper& stepper) { stepper.add_preconditioner(inverse, Notes{&linear}); });
+    expect(that % linear == std::vector<std::size_t>{0, 10, 11, 12});
+    expect(that % run.stepper.statistics().linear_iterations == 10U + 11U + 12U + 13U);
   };
 
   tag("fn:ansatz::ode::StepStatistics") /
