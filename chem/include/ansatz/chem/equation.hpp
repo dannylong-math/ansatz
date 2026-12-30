@@ -8,6 +8,7 @@
 /// 2 * H2 + O2 <=> 2 * H2O   // a reaction in both directions
 /// 2 * H + M <=> H2 + M      // one that needs a collision with any molecule
 /// H + OH (+M) <=> H2O (+M)  // the same, but less so at high pressure
+/// H + O2 >= OH + O          // one that only runs from left to right
 /// ```
 #pragma once
 
@@ -81,7 +82,7 @@ inline constexpr AnyMolecule M;
 /// @return What the last species of a side takes in parentheses.
 constexpr FalloffMolecule operator+(AnyMolecule /*unused*/) { return {}; }
 
-/// The equation of a reaction that runs in both directions.
+/// The equation of a reaction.
 /// @tparam N Number of species.
 /// @tparam third_body Whether it needs a collision with any molecule, `M`.
 template <std::size_t N, ThirdBody third_body> struct Equation {
@@ -94,6 +95,8 @@ template <std::size_t N, ThirdBody third_body> struct Equation {
 
   Side<N> reactants; ///< Left side, without `M`.
   Side<N> products;  ///< Right side, without `M`.
+  /// Whether it only runs from left to right, written with `>=` instead of `<=>`.
+  bool is_one_way = false;
 };
 
 namespace detail {
@@ -232,6 +235,35 @@ template <std::size_t N, ThirdBody third_body>
 constexpr Equation<N, third_body> operator<=>(const Side<N, third_body>& reactants,
                                               const Side<N, third_body>& products) {
   return {{reactants.counts}, {products.counts}};
+}
+
+/// A reaction that only runs from left to right: `H + O2 >= OH + O`. Books and tables write `=>`,
+/// which is no operator in C++.
+///
+/// Mechanisms with fewer reactions than in nature contain some of these. They have no rate back,
+/// so what `Kinetics` promises about equilibrium and entropy is not true for them.
+/// @param reactants Left side.
+/// @param products Right side.
+/// @return The equation.
+template <class A, class B>
+  requires detail::SameMechanism<A, B>
+constexpr auto operator>=(const A& reactants, const B& products) {
+  auto equation = reactants <=> products;
+  equation.is_one_way = true;
+  return equation;
+}
+
+/// A reaction that needs a collision with any molecule, and only runs from left to right.
+/// @param reactants Left side.
+/// @param products Right side.
+/// @return The equation.
+template <std::size_t N, ThirdBody third_body>
+  requires(third_body != ThirdBody::none)
+constexpr Equation<N, third_body> operator>=(const Side<N, third_body>& reactants,
+                                             const Side<N, third_body>& products) {
+  auto equation = reactants <=> products;
+  equation.is_one_way = true;
+  return equation;
 }
 
 /// @}

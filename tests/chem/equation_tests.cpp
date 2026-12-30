@@ -35,6 +35,22 @@ static_assert(catalyzed.reactants.counts == Counts{1, 0, 1, 0});
 static_assert(catalyzed.products.counts == Counts{0, 0, 1, 2});
 static_assert((H2 <=> 2 * H).reactants.counts == Counts{1, 0, 0, 0});
 
+// Only from left to right, which files write as =>.
+constexpr auto one_way = 2 * H + O2 >= H2 + O2;
+static_assert(one_way.reactants.counts == Counts{0, 1, 0, 2});
+static_assert(one_way.products.counts == Counts{1, 1, 0, 0});
+static_assert(one_way.is_one_way and not burning.is_one_way);
+static_assert((H + H + M >= H2 + M).is_one_way and (H + H + M >= H2 + M).has_third_body);
+static_assert((H + H (+M) >= H2 (+M)).is_one_way and (H + H (+M) >= H2 (+M)).is_falloff);
+static_assert((H2 >= 2 * H).products.counts == Counts{0, 0, 0, 2});
+
+template <class A, class B>
+constexpr bool can_run_one_way = requires(A a, B b) { a >= b; };
+static_assert(can_run_one_way<decltype(H + H + M), decltype(H2 + M)>);
+static_assert(not can_run_one_way<decltype(H + H + M), decltype(H2)>, "M on one side only");
+static_assert(not can_run_one_way<decltype(H + H (+M)), decltype(H2 + M)>, "two ways to write M");
+static_assert(not can_run_one_way<decltype(H2), int>);
+
 template <class A, class B>
 constexpr bool can_react = requires(A a, B b) { a <=> b; };
 static_assert(can_react<decltype(H + H + M), decltype(H2 + M)>);

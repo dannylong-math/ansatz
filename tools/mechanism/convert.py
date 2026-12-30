@@ -71,6 +71,10 @@ def main() -> int:
           file=sys.stderr)
     if len(mechanism.reactions) > 500:
         print("Compiling so many reactions can need more than 5 GB of memory", file=sys.stderr)
+    one_way = sum(not reaction.reversible for reaction in mechanism.reactions)
+    if one_way:
+        print(f"{one_way} of them run in only one direction. They do not stop in chemical "
+              "equilibrium, and can consume entropy", file=sys.stderr)
     return 0
 
 

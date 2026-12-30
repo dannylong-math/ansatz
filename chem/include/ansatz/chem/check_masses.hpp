@@ -66,7 +66,8 @@ void check_masses([[maybe_unused]] const Mechanism<First, Others...>& mechanism,
     }
     if (std::abs(left - right) <= 1e-4 * left) return;
     core::fatal("reaction " + std::to_string(place) + ", " +
-                detail::describe(equation, equation.reactants.counts) + " <=> " +
+                detail::describe(equation, equation.reactants.counts) +
+                (equation.is_one_way ? " >= " : " <=> ") +
                 detail::describe(equation, equation.products.counts) + ", turns " +
                 std::to_string(left) + " kg/mol into " + std::to_string(right) +
                 " kg/mol. Either its atoms are not balanced, or the gas does not have its species "

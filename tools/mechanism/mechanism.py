@@ -180,8 +180,6 @@ def _check_reaction(reaction: Reaction, compositions: dict, where: str) -> None:
         if abs(left - right) > 1e-4:
             raise MechanismError(f"{where}: there are {left:g} atoms of {element} on the left and "
                                  f"{right:g} on the right")
-    if not reaction.reversible:
-        raise MechanismError(f"{where}: reactions in only one direction are not supported")
     rate = reaction.rate.falloff if isinstance(reaction.rate, ChemicallyActivated) else reaction.rate
     last = [rate.a, rate.T3, rate.T1, rate.T2 or 0] if isinstance(rate, Troe) else []
     pressures = [p for p, _ in rate.rows] if isinstance(rate, Plog) else []
