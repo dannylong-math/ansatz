@@ -7,9 +7,11 @@
 #include <ansatz/chem/equation.hpp>
 #include <ansatz/chem/mechanism.hpp>
 #include <ansatz/core/annotations.hpp>
+#include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/math.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/eos/properties.hpp>
+#include <ansatz/linalg/small_matrix.hpp>
 #include <ansatz/linalg/small_vector.hpp>
 
 #include <array>
@@ -229,6 +231,105 @@ public:
                         rates.reverse[r] = reverse;
                       });
     return rates;
+  }
+
+  /// Derivatives of `production_rates` by the concentrations and the temperature.
+  ///
+  /// For an implicit step in which the temperature stays constant or is an unknown of its own. If
+  /// it follows from the energy, use `jacobian_by_energy`.
+  ///
+  /// The state is not checked, as in `production_rates`. The derivatives are finite too where
+  /// species are absent.
+  ///
+  /// With many species, it needs a large stack: more than 128 kB, but less than 256 kB, for 50
+  /// species and 300 reactions in `double`, which matters for threads with small stacks and GPUs.
+  ///
+  /// @tparam Gas Type of the equation of state.
+  /// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
+  /// @param gas The equation of state, with the species in the same order, see `check_masses`.
+  /// @param rho Molar concentration of each species. Some may be 0 [mol/m^3].
+  /// @param T Temperature [K].
+  /// @return One row for each species that is produced. Column `j` holds the derivatives by the
+  ///   concentration of species `j` at constant temperature, in 1/s. The last column holds those by
+  ///   the temperature at constant concentrations, in mol/(m^3 s K).
+  /// @pre `T` is positive.
+  // TODO(benchmarks): every column repeats all rates with their exponentials. A version written by
+  // hand, with the product rule for the concentrations, was about 10 times as fast for 50 species.
+  template <ThermoModel Gas, core::Number Real>
+    requires(Gas::component_count == species_count) &&
+            (!ReactionList::needs_pressure || detail::HasPressure<Gas, Real>)
+  [[nodiscard]] ANSATZ_FUNCTION linalg::SmallMatrix<Real, species_count, species_count + 1>
+  jacobian(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
+           const std::type_identity_t<Real>& T) const {
+    linalg::SmallVector<Real, species_count + 1> state;
+    for (std::size_t i = 0; i < species_count; ++i) state[i] = rho[i];
+    state[species_count] = T;
+    const auto rates = [&](const linalg::SmallVector<Real, species_count + 1>& x) {
+      linalg::SmallVector<Real, species_count> amounts;
+      for (std::size_t i = 0; i < species_count; ++i) amounts[i] = x[i];
+      return production_rates(gas, amounts, x[species_count]);
+    };
+    const auto rows = core::jacobian(rates, state);
+    // Number by number, as the constructor from an array does not compile for 45 species or more.
+    linalg::SmallMatrix<Real, species_count, species_count + 1> matrix;
+    for (std::size_t i = 0; i < species_count; ++i) {
+      for (std::size_t j = 0; j <= species_count; ++j) matrix[i, j] = rows[i][j];
+    }
+    return matrix;
+  }
+
+  /// Derivatives of `production_rates` by the concentrations and the internal energy, from which
+  /// the temperature follows.
+  ///
+  /// For an implicit step in which energy and volume stay constant, or with the energy as an
+  /// unknown. The energy includes that of the formation of the species, so reactions do not change
+  /// it, and the heat that they release is in these derivatives. It does not include the kinetic
+  /// energy of a flow.
+  ///
+  /// This is `jacobian` with
+  /// \f$dT = \left(de - \sum_j (\partial U / \partial \rho_j)_T \, d\rho_j\right) / c_v\f$, where
+  /// \f$e\f$ is the energy, \f$U\f$ that of the gas as a function of concentrations and
+  /// temperature, and \f$c_v\f$ its heat capacity per volume.
+  ///
+  /// The state is not checked, as in `production_rates`. The derivatives are finite too where
+  /// species are absent. It needs as much stack as `jacobian`.
+  ///
+  /// @tparam Gas Type of the equation of state. It also has the property
+  ///   `ansatz::eos::prop::heat_capacity_v`.
+  /// @tparam Real Type of the numbers. With `Simd`, each lane is a point of its own.
+  /// @param gas The equation of state, with the species in the same order, see `check_masses`.
+  /// @param rho Molar concentration of each species. Some may be 0, but not all [mol/m^3].
+  /// @param T Temperature, which `ansatz::eos::temperature_from_energy` finds [K].
+  /// @return One row for each species that is produced. Column `j` holds the derivatives by the
+  ///   concentration of species `j` at constant internal energy, in 1/s. The last column holds
+  ///   those by the internal energy per volume at constant concentrations, in mol/(J s).
+  /// @pre `T` is positive.
+  template <ThermoModel Gas, core::Number Real>
+    requires(Gas::component_count == species_count) &&
+            (!ReactionList::needs_pressure || detail::HasPressure<Gas, Real>)
+  [[nodiscard]] ANSATZ_FUNCTION linalg::SmallMatrix<Real, species_count, species_count + 1>
+  jacobian_by_energy(const Gas& gas, const linalg::SmallVector<Real, species_count>& rho,
+                     const std::type_identity_t<Real>& T) const {
+    // The derivative of the energy by a concentration is mu - T dmu/dT. The logarithm in mu, which
+    // is infinite for an absent species, adds nothing to it.
+    const auto potentials = [&](const Real& at) {
+      return linalg::SmallVector<Real, species_count>(
+          gas.evaluate(eos::prop::chemical_potential_without_log, rho, at)
+              .chemical_potential_without_log());
+    };
+    const auto [mu, mu_by_T] = core::jvp(potentials, T, Real(1));
+    const Real T_by_energy =
+        Real(1) / gas.evaluate(eos::prop::heat_capacity_v, rho, T).heat_capacity_v();
+
+    auto matrix = jacobian(gas, rho, T);
+    for (std::size_t i = 0; i < species_count; ++i) {
+      const Real by_energy = matrix[i, species_count] * T_by_energy;
+      for (std::size_t j = 0; j < species_count; ++j) {
+        matrix[i, j] -= by_energy * (mu[j] - T * mu_by_T[j]);
+      }
+      matrix[i, species_count] = by_energy;
+    }
+    return matrix;
   }
 
 private:
