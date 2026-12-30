@@ -120,6 +120,12 @@ struct LinearModel {
 /// `NewtonSettings::strategy` says how far to go along \f$-d\f$. By default it is always the full step,
 /// so the guess has to be close enough to the solution. A line search works from more guesses.
 ///
+/// If the equation is a `PreconditionerSetup`, its preconditioner is not set up for each step. By
+/// default, `RefreshIfOutdated` decides. In addition, if there is no good step with an old
+/// preconditioner, or only a tiny one, the solver sets it up and tries again before it gives up.
+/// It does not if the last state that it tried has no residual, after too many steps, or after five
+/// of the longest ones. Then `refresh_preconditioner` and another solve may help.
+///
 /// Success means that the residual is small: the largest entry decides, and not an average. A small
 /// step alone is a failure, as the iteration may have stalled.
 ///
@@ -185,6 +191,35 @@ public:
     return *this;
   }
 
+  /// Sets when the preconditioner of a `PreconditionerSetup` is set up, instead of
+  /// `RefreshIfOutdated` with its defaults.
+  ///
+  /// The solver asks before each step, on all ranks, which have to get the same answer. Whatever the
+  /// answer, it sets up a preconditioner that it never did before, or after a failure that an old
+  /// one may have caused.
+  ///
+  /// @param schedule The schedule, of which the solver keeps a copy.
+  /// @return This solver, to add more.
+  template <core::Schedule<NonlinearSolveStatistics> S>
+  NewtonSolver& set_refresh_schedule(S schedule) {
+    is_refresh_due_ = [schedule = std::move(schedule)](
+                          const NonlinearSolveStatistics& statistics) mutable {
+      return schedule.is_due(statistics);
+    };
+    return *this;
+  }
+
+  /// Asks for a setup of the preconditioner before the next step, whatever the schedule says. All
+  /// ranks call it.
+  ///
+  /// Call it between solves if the equation has changed, and the schedule does not start each solve
+  /// with a setup.
+  void refresh_preconditioner() noexcept { must_refresh_ = true; }
+
+  /// Asks for a new preconditioner, as the old one has another size. The registry calls this after a
+  /// resize.
+  void after_resize() noexcept { refresh_preconditioner(); }
+
   /// Creates the vectors that the method needs. Programs call `registry.connect(solver)` instead,
   /// which calls this.
   ///
@@ -220,7 +255,9 @@ public:
     if (!storage_) {
       core::fatal("Newton's method has no memory: connect it to the registry before solve");
     }
+    const int age = statistics_.preconditioner_age;
     statistics_ = {};
+    statistics_.preconditioner_age = age;
     const auto guess_norm = evaluate(equation, u, scales.residual);
     if (!guess_norm) return core::Failure(guess_norm.error());
     accept(guess_norm.value(), scales.residual);
@@ -232,13 +269,15 @@ public:
     const double max_length = largest_length(u, scales);
     int longest_steps = 0; // in a row
     int short_steps = 0;
+    bool is_current = true; // whether a new preconditioner would be no different
     while (!(statistics_.residual_max <= tolerance)) {
       tolerance = settings_.residual_tolerance;
       if (short_steps > settings_.max_short_steps) {
         return failure(SolveError::line_search_failed, "took too many steps that are too short");
       }
       if (statistics_.step > 0 && statistics_.relative_step <= settings_.step_tolerance) {
-        return failure(SolveError::step_too_small, "makes no progress");
+        if (is_current) return failure(SolveError::step_too_small, "makes no progress");
+        must_refresh_ = true;
       }
       if (statistics_.step == settings_.max_iterations) {
         return failure(SolveError::max_iterations, "used all iterations");
@@ -246,10 +285,25 @@ public:
       if (longest_steps == 5) {
         return failure(SolveError::line_search_failed, "took five of the longest steps in a row");
       }
-      auto computed = compute_step(equation, u, scales, forcing_term);
-      if (!computed) return core::Failure(computed.error());
-      detail::LinearModel& model = computed.value();
-      const auto taken = take_step(equation, u, scales, model, max_length);
+      if (auto prepared = agree(equation.jvp_setup(u)); !prepared) return prepared;
+      is_current = !PreconditionerSetup<E, V>;
+      if constexpr (PreconditionerSetup<E, V>) {
+        if (is_refresh_due_(statistics_) || must_refresh_) {
+          if (auto prepared = refresh(equation, u); !prepared) return prepared;
+          is_current = true;
+        }
+      }
+      detail::LinearModel model;
+      auto taken = find_step(equation, u, scales, forcing_term, max_length, model);
+      if constexpr (PreconditionerSetup<E, V>) {
+        if (!taken && !is_current && has_residual_) {
+          // As in KINSOL, the right-hand side is now the residual of the last state that was tried,
+          // which is almost the same as that of u.
+          if (auto prepared = refresh(equation, u); !prepared) return prepared;
+          is_current = true;
+          taken = find_step(equation, u, scales, forcing_term, max_length, model);
+        }
+      }
       if (!taken) return core::Failure(taken.error());
       const auto [part, norm, is_short] = taken.value();
 
@@ -259,6 +313,7 @@ public:
       forcing_term = detail::next_forcing_term(settings_, forcing_term, norm / model.residual_norm,
                                                model.ratio_after(part));
       ++statistics_.step;
+      ++statistics_.preconditioner_age;
       statistics_.step_norm = part * model.length;
       accept(norm, scales.residual);
       statistics_.relative_step = relative_size(storage_->step, u, scales.unknowns);
@@ -293,6 +348,20 @@ private:
     bool is_short; ///< Whether a longer step should have been better, but none was found.
   };
 
+  /// Sets up the preconditioner.
+  ///
+  /// @param equation The equation.
+  /// @param u The state.
+  /// @return Whether it succeeded, the same on all ranks.
+  core::Result<void, SolveError> refresh(auto& equation, const V& u) {
+    must_refresh_ = true; // until it succeeds
+    if (auto prepared = agree(equation.precondition_setup(u)); !prepared) return prepared;
+    must_refresh_ = false;
+    ++statistics_.preconditioner_setups;
+    statistics_.preconditioner_age = 0;
+    return core::ok();
+  }
+
   /// Computes the residual at a state, in `storage_->residual`.
   ///
   /// @param equation The equation.
@@ -301,6 +370,7 @@ private:
   /// @return The norm of the residual, or why there is none. The same on all ranks.
   core::Result<double, SolveError> evaluate(auto& equation, const V& u, const V* scale) {
     ++statistics_.residual_evaluations;
+    has_residual_ = false;
     Evaluation evaluated = equation.residual(u, storage_->residual);
     const auto [norm, failures] =
         core::sum_over_ranks(layout_.context(), local_norm(storage_->residual, scale),
@@ -310,6 +380,7 @@ private:
       return core::recoverable(SolveError::evaluation_failed,
                                "the residual has a norm that is not finite");
     }
+    has_residual_ = true;
     return double{norm};
   }
 
@@ -343,6 +414,24 @@ private:
   void shorten_step(detail::LinearModel& model, double part) {
     storage_->step.scale(static_cast<typename V::value_type>(part));
     model.shorten(part);
+  }
+
+  /// Solves the linear system for a step, and finds out how far to go.
+  ///
+  /// @param equation The equation, after `jvp_setup`.
+  /// @param u The state.
+  /// @param scales Scales for the norms.
+  /// @param forcing_term Largest norm of the linear residual, relative to that of the residual.
+  /// @param max_length Largest 2-norm of a scaled step.
+  /// @param[out] model What the step promises.
+  /// @return How far it went, or why there is no step. The same on all ranks.
+  core::Result<TakenStep, SolveError> find_step(auto& equation, const V& u, const Scales<V>& scales,
+                                                double forcing_term, double max_length,
+                                                detail::LinearModel& model) {
+    const auto computed = compute_step(equation, u, scales, forcing_term);
+    if (!computed) return core::Failure(computed.error());
+    model = computed.value();
+    return take_step(equation, u, scales, model, max_length);
   }
 
   /// Finds the next state, in `storage_->trial`, and computes its residual.
@@ -412,7 +501,7 @@ private:
 
   /// Solves the linear system for the next step, in `storage_->step`.
   ///
-  /// @param equation The equation.
+  /// @param equation The equation, after `jvp_setup`.
   /// @param u The state, whose residual is in `storage_->residual`.
   /// @param scales Scales for the norms.
   /// @param forcing_term Largest norm of the linear residual, relative to that of the residual.
@@ -420,9 +509,6 @@ private:
   template <class E>
   core::Result<detail::LinearModel, SolveError>
   compute_step(E& equation, const V& u, const Scales<V>& scales, double forcing_term) {
-    if (auto prepared = agree(equation.jvp_setup(u)); !prepared) {
-      return core::Failure(prepared.error());
-    }
     using Operator = detail::EquationOperator<V>;
     Operator jacobian{.function = [&equation, &u](const V& v, V& out) {
       return equation.jvp(u, v, out);
@@ -558,6 +644,13 @@ private:
   core::Monitors<NonlinearSolveStatistics> monitors_; ///< Told about each step.
   /// Calls the linear solver. Empty if none was added.
   std::function<core::Result<void, SolveError>(detail::LinearSystem<V>&)> solve_linear_;
+  /// Asks the schedule for the preconditioner.
+  std::function<bool(const NonlinearSolveStatistics&)> is_refresh_due_ =
+      [](const NonlinearSolveStatistics& statistics) {
+        return RefreshIfOutdated{}.is_due(statistics);
+      };
+  bool must_refresh_ = true;  ///< Whether to set up the preconditioner whatever the schedule says.
+  bool has_residual_ = false; ///< Whether there is a residual in `storage_->residual`.
   std::unique_ptr<Storage> storage_; ///< The vectors. Null until it is connected.
 };
 

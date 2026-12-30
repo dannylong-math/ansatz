@@ -101,6 +101,32 @@ struct Chain {
   std::vector<double> slope;
 };
 
+// The same with a preconditioner that has a setup of its own.
+struct LaggedChain {
+  template <class V>
+  Evaluation residual(const V& u, V& out) {
+    return chain.residual(u, out);
+  }
+  template <class V>
+  Evaluation jvp_setup(const V& u) {
+    return chain.jvp_setup(u);
+  }
+  template <class V>
+  Evaluation jvp(const V& u, const V& v, V& out) {
+    return chain.jvp(u, v, out);
+  }
+  template <class V>
+  Evaluation precondition_setup(const V& u) {
+    return old_chain.jvp_setup(u);
+  }
+  template <class V>
+  Evaluation precondition(const V& r, V& z) {
+    return old_chain.precondition(r, z);
+  }
+  Chain chain;
+  Chain old_chain;  // at the state of the last setup
+};
+
 // The chain on the ranks of a communication, with the guess 1.
 template <core::Communication C>
 struct Problem {
@@ -214,6 +240,28 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
       if (equation.calls < call) { break; }
     }
   } | std::vector{nonlin::Strategy::full_step, nonlin::Strategy::line_search};
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") /
+      "all ranks try again with a new preconditioner if one of them fails"_test = [](Function function) {
+    int solved = 0;
+    int failed = 0;
+    for (int call = 1;; call += call < 4 ? 1 : 5) {
+      Problem<Recording> problem;
+      const bool is_last = problem.chain.rank + 1 == problem.chain.size;
+      FailsAt<LaggedChain> equation{
+          .equation = {problem.chain, problem.chain}, .function = function, .failing_call = call, .is_failing = is_last};
+      const auto result = problem.solver.solve(equation, problem.u);
+      const auto& statistics = problem.solver.last_statistics();
+      expect(is_same(result ? 0 : 1 + static_cast<int>(result.error().error_code)));
+      expect(is_same(statistics.step));
+      expect(is_same(statistics.preconditioner_setups));
+      if (equation.calls < call) { break; }
+      ++(result ? solved : failed);
+      expect(that % (result ? 2 : 1) == statistics.preconditioner_setups) << "call=" << call;
+    }
+    expect(that % failed > 0) << "with a new one, there is nothing else to try";
+    expect(that % solved > 0);
+  } | std::vector{Function::precondition, Function::jvp};
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a failure at the guess on one rank ends the solve"_test = [] {
     Problem<Recording> problem;

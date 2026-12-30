@@ -48,6 +48,16 @@ static_assert(not nonlin::PreconditionedEquation<Equation<Part::none>, Vector>);
 static_assert(not nonlin::NonlinearEquation<Preconditioned<Part::precondition>, Vector>,
               "a preconditioner that cannot be used is a mistake, and must not be left out silently");
 
+template <class Returned, class Base>
+struct WithSetup : Base {
+  Returned precondition_setup(const Vector& u);
+};
+static_assert(nonlin::PreconditionerSetup<WithSetup<Evaluation, Preconditioned<Part::none>>, Vector>);
+static_assert(nonlin::NonlinearEquation<WithSetup<Evaluation, Preconditioned<Part::none>>, Vector>);
+static_assert(not nonlin::NonlinearEquation<WithSetup<bool, Preconditioned<Part::none>>, Vector>);
+static_assert(not nonlin::NonlinearEquation<WithSetup<Evaluation, Equation<Part::none>>, Vector>,
+              "a setup without a preconditioner is a mistake");
+
 // An operator, and a solver with errors of its own.
 struct Operator {
   Evaluation apply(const Vector& x, Vector& y);

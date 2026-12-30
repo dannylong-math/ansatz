@@ -100,6 +100,28 @@ struct PreconditionedCubes : Cubes {
   int preconditioned = 0;  // how often it was called
 };
 
+// The same with a preconditioner that has a setup of its own.
+struct LaggedCubes : Cubes {
+  template <class V>
+  Evaluation precondition_setup(const V& u) {
+    if (is_broken) { return ansatz::core::recoverable(ansatz::core::EvaluationError::invalid_state, "no setup"); }
+    ++setups;
+    old_slope = slope;  // from jvp_setup at the same state
+    prepared_at = u.owned_values()[0];
+    return ansatz::core::ok();
+  }
+  template <class V>
+  Evaluation precondition(const V& r, V& z) {
+    for (std::size_t i = 0; i < b.size(); ++i) { z.owned_values()[i] = r.owned_values()[i] / old_slope[i]; }
+    return ansatz::core::ok();
+  }
+
+  bool is_broken = false;
+  int setups = 0;
+  double prepared_at = 0;  // the first unknown at the last setup
+  std::vector<double> old_slope{};
+};
+
 // g(u) = 0 for one unknown. The Jacobian counts as 1, so that a full step from u leads to u - g(u).
 template <class G>
 struct UnitSlope {
@@ -121,7 +143,7 @@ struct UnitSlope {
   G g;
 };
 
-enum class Function { residual, jvp_setup, jvp, precondition };
+enum class Function { residual, jvp_setup, jvp, precondition_setup, precondition };
 
 // Reports a failure of another equation at one call of one of its functions, which does all its
 // work first. With `is_failing` false, as on other ranks, it changes nothing.
@@ -143,6 +165,11 @@ struct FailsAt {
     requires ansatz::nonlin::PreconditionedEquation<E, V>
   Evaluation precondition(const V& r, V& z) {
     return check(Function::precondition, equation.precondition(r, z));
+  }
+  template <class V>
+    requires ansatz::nonlin::PreconditionerSetup<E, V>
+  Evaluation precondition_setup(const V& u) {
+    return check(Function::precondition_setup, equation.precondition_setup(u));
   }
   Evaluation check(Function called, Evaluation result) {
     if (called != function or ++calls != failing_call or not is_failing) { return result; }

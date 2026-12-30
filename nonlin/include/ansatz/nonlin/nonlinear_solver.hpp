@@ -19,7 +19,8 @@ namespace ansatz::nonlin {
 /// A system of equations \f$G(u) = 0\f$ that also offers a preconditioner for its Jacobian.
 ///
 /// For vectors `r` and `z`, `equation.precondition(r, z)` sets `z` to a rough solution of
-/// \f$G'(u) z = r\f$, where `u` is the state of the last `jvp_setup`. It follows the rules of
+/// \f$G'(u) z = r\f$, where `u` is the state of the last `jvp_setup`, or that of the last
+/// `precondition_setup` if it is a `PreconditionerSetup`. It follows the rules of
 /// `NonlinearEquation`.
 ///
 /// @tparam E Type of the equation.
@@ -28,6 +29,23 @@ template <class E, class V>
 concept PreconditionedEquation = requires(E& equation, const V& r, V& z) {
   { equation.precondition(r, z) } -> std::same_as<core::Result<void, core::EvaluationError>>;
 };
+
+/// A `PreconditionedEquation` whose preconditioner is expensive to set up, so that this should not
+/// happen in every step.
+///
+/// `equation.precondition_setup(u)` prepares `precondition` for the state `u`. The solver calls it
+/// only from time to time, as an old preconditioner often still works. It comes after `jvp_setup` at
+/// the same state, and can use its results. It follows the rules of `NonlinearEquation`.
+///
+/// Without this function, a preconditioner counts as set up by each `jvp_setup`.
+///
+/// @tparam E Type of the equation.
+/// @tparam V Type of the vectors.
+template <class E, class V>
+concept PreconditionerSetup =
+    PreconditionedEquation<E, V> && requires(E& equation, const V& u) {
+      { equation.precondition_setup(u) } -> std::same_as<core::Result<void, core::EvaluationError>>;
+    };
 
 /// A system of equations \f$G(u) = 0\f$ with as many unknowns.
 ///
@@ -39,6 +57,7 @@ concept PreconditionedEquation = requires(E& equation, const V& r, V& z) {
 /// - `equation.jvp(u, v, out)` sets `out` to \f$G'(u) v\f$, the derivative of the residual in the
 ///   direction `v`. It is called with the state of the last `jvp_setup`.
 /// - `equation.precondition(r, z)` can be left out, see `PreconditionedEquation`.
+/// - `equation.precondition_setup(u)` can be left out as well, see `PreconditionerSetup`.
 ///
 /// Each sets every entry of its output that this rank owns, whatever it held before. It returns
 /// `ansatz::core::ok()`, or `ansatz::core::recoverable(...)` if it could not compute the result, for
@@ -88,7 +107,9 @@ concept NonlinearEquation =
     } &&
     // One with a wrong type is a mistake, and not the same as none.
     (PreconditionedEquation<E, V> ||
-     !requires(E& equation, const V& r, V& z) { equation.precondition(r, z); });
+     !requires(E& equation, const V& r, V& z) { equation.precondition(r, z); }) &&
+    (PreconditionerSetup<E, V> ||
+     !requires(E& equation, const V& u) { equation.precondition_setup(u); });
 
 /// A solver for the linear systems \f$A x = b\f$ in Newton's method, such as
 /// `ansatz::linalg::Gmres`.
@@ -159,6 +180,11 @@ struct NonlinearSolveStatistics {
   int linear_iterations = 0;    ///< Number of iterations of the linear solver, over all steps.
   int residual_evaluations = 0; ///< How often the residual was computed.
   int jvp_evaluations = 0;      ///< How often the Jacobian was applied to a vector.
+  /// How often the preconditioner was set up. Stays 0 for one without a setup of its own.
+  int preconditioner_setups = 0;
+  /// Number of steps since the last setup of the preconditioner, which may have been in an earlier
+  /// solve.
+  int preconditioner_age = 0;
   /// Largest entry of the residual, which decides about success.
   double residual_max = std::numeric_limits<double>::quiet_NaN();
   double residual_norm = std::numeric_limits<double>::quiet_NaN(); ///< 2-norm of the residual.
