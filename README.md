@@ -7,8 +7,8 @@ differentiation, so it needs Clang and the Enzyme plugin.
 
 ## Quickstart
 
-You need CMake 3.28 or newer, Ninja, Clang, and an Enzyme built for the same major
-version of LLVM. [Homebrew](https://brew.sh) has a matching pair:
+You need CMake 3.28 or newer, Ninja, Clang, and Enzyme 0.0.320 or newer, built for the same
+major version of LLVM. [Homebrew](https://brew.sh) has a matching pair:
 
 ```bash
 brew install cmake ninja llvm enzyme

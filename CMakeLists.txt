@@ -34,6 +34,26 @@ if(NOT Enzyme_LLVM_VERSION_MAJOR EQUAL ansatz_clang_major)
     "Set Enzyme_DIR or CMAKE_CXX_COMPILER so that they match.")
 endif()
 
+# With older versions, such as 0.0.263, derivatives can be wrong without any error. All versions
+# call themselves 0.0.79, so this looks for the newest option of the plugin, which came with
+# 0.0.313. It cannot tell 0.0.313 to 0.0.319 from 0.0.320.
+# NO_CACHE, as Enzyme_DIR can change in the same build directory.
+try_compile(ansatz_enzyme_is_new
+  SOURCE_FROM_CONTENT enzyme_version.cpp "int main() {}\n"
+  COMPILE_DEFINITIONS -mllvm -enzyme-max-tape-fields=-1
+  LINK_LIBRARIES ClangEnzymeFlags
+  OUTPUT_VARIABLE ansatz_enzyme_output
+  NO_CACHE)
+if(NOT ansatz_enzyme_is_new)
+  if(ansatz_enzyme_output MATCHES "Unknown command line argument")
+    message(FATAL_ERROR
+      "Enzyme in ${Enzyme_DIR} is too old: ansatz needs Enzyme 0.0.320 or newer, as derivatives "
+      "can be wrong with older versions. Set Enzyme_DIR to a newer one.")
+  endif()
+  message(FATAL_ERROR
+    "The compiler does not work with the Enzyme plugin in ${Enzyme_DIR}:\n${ansatz_enzyme_output}")
+endif()
+
 # One directory and target per namespace, see core/CMakeLists.txt.
 add_subdirectory(core)
 add_subdirectory(linalg)
