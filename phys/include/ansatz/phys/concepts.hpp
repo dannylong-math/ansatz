@@ -71,6 +71,16 @@ concept HasSetup = requires(const P& physics) {
   { physics.setup_steps() } -> StepList;
 };
 
+template <class P>
+concept HasStepsInTime = requires(const P& physics, double t) {
+  { physics.explicit_residual_steps(t) } -> StepList;
+};
+
+template <class P>
+concept HasSteps = requires(const P& physics) {
+  { physics.explicit_residual_steps() } -> StepList;
+};
+
 } // namespace detail
 
 /// Governing equations together with the numerical method that solves them, as
@@ -84,7 +94,8 @@ concept HasSetup = requires(const P& physics) {
 /// - `auxiliary_fields()` declares the fields that it needs for intermediate results. The
 ///   `std::tuple` can be empty.
 /// - `explicit_residual_steps()` returns the steps that compute the time derivative of the state.
-///   They are created anew for each residual.
+///   They are created anew for each residual. If they depend on the time, such as a source, the
+///   function takes it: `explicit_residual_steps(t)`, with a `double`.
 /// - `setup_steps()` is optional. It returns steps that run once before the first residual, and
 ///   again after a change of the size. They compute auxiliary fields that do not depend on the
 ///   state, such as a mass matrix, and can use no other fields.
@@ -96,7 +107,7 @@ template <class P>
 concept CellPhysics = core::RealNumber<typename P::value_type> && requires(const P& physics) {
   typename std::bool_constant<(P::component_count >= 1 && P::lanes >= 1)>;
   { physics.auxiliary_fields() } -> AuxiliaryFieldList;
-  { physics.explicit_residual_steps() } -> StepList;
-} && (detail::HasSetup<P> || !requires(P& physics) { physics.setup_steps(); });
+} && (detail::HasStepsInTime<P> || detail::HasSteps<P>) &&
+                      (detail::HasSetup<P> || !requires(P& physics) { physics.setup_steps(); });
 
 } // namespace ansatz::phys
