@@ -877,7 +877,14 @@ public:
   /// `after_resize()` is also called before `allocate()`, when arrays have no memory yet. If one
   /// throws, the clients after it are not told.
   ///
-  /// All ranks call this together.
+  /// All ranks call this together, each with its own size. If ranks share memory and one of them
+  /// has too little room, all that share it get new memory, each at least as much as before. Other
+  /// ranks keep theirs.
+  ///
+  /// The transfer runs on all ranks for the same arrays in the same order, even if only some of
+  /// them get new memory. So it may send values to other ranks, or add up numbers over them, with
+  /// the communication of the context. What others send is all it can use of their values. It does
+  /// not read them in shared memory, as each rank converts an array at another time.
   ///
   /// @param layout The layout. All its copies get the new size.
   /// @param shape The new size. The transfer is applied even if it is the old one, as the entries

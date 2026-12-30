@@ -380,6 +380,8 @@ set_source_files_properties(nonlin/point_newton_derivatives_native_tests.cpp
 set_source_files_properties(nonlin/point_newton_derivatives_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(nonlin/point_newton_tests.cpp LIBRARIES ansatz::nonlin)
+ansatz_test(resize_ranks_tests.cpp RANKS 1 2 3 4 LIBRARIES ansatz::core_mpi)
+ansatz_test(resize_ranks_tests.cpp NDEBUG RANKS 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(resize_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(result_elision_tests.cpp LIBRARIES ansatz::core)
 set_source_files_properties(result_elision_tests.cpp PROPERTIES COMPILE_OPTIONS -felide-constructors)
