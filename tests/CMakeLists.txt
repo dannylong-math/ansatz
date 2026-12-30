@@ -313,6 +313,12 @@ set_source_files_properties(eos/temperature_from_energy_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
 ansatz_test(eos/temperature_from_energy_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 set_source_files_properties(eos/temperature_from_energy_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
+ansatz_test(eos/valid_states_derivatives_native_tests.cpp DERIVATIVES
+            LIBRARIES ansatz::eos misaligned_malloc)
+set_source_files_properties(eos/valid_states_derivatives_native_tests.cpp
+                            PROPERTIES COMPILE_OPTIONS -march=native)
+ansatz_test(eos/valid_states_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
+set_source_files_properties(eos/valid_states_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
 ansatz_test(eos/valid_states_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/van_der_waals_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
