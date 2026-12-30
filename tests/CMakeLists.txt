@@ -287,6 +287,10 @@ ansatz_test(linalg/pass_ranks_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
 ansatz_test(linalg/pass_ranks_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh)
+ansatz_test(linalg/random_programs_tests.cpp RANKS 1 2 3 4
+            LIBRARIES ansatz::linalg ansatz::core_mpi)
+ansatz_test(linalg/random_programs_tests.cpp NDEBUG RANKS 2 4
+            LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/ranks_in_step_tests.cpp RANKS 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
 ansatz_test(linalg/vector_algebra_tests.cpp LIBRARIES ansatz::linalg)
 ansatz_test(linalg/vector_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)

@@ -71,6 +71,24 @@ class RingCells {
     }
   }
 
+  // Adds each value of `in`, times `a` to the value before it in `out`, and times `b` to the one
+  // behind it, after setting `out` to 0. This writes to ghosts.
+  template <class In, class Out>
+  ansatz::core::Result<void, ansatz::core::EvaluationError> add_to_neighbors(
+      double a, double b, const In& in, Out& out, const std::function<void()>& when_reading) const {
+    out.zero();
+    return ansatz::core::run_pass(
+        in.layout().context(), batches(),
+        [a, b, call = &when_reading](const auto& /*batch*/, const auto& reads, auto& ends) {
+          (*call)();
+          ends[0] = a * std::get<0>(reads)[0];
+          ends[1] = b * std::get<0>(reads)[0];
+          return ansatz::core::EvaluationError::none;
+        },
+        std::tuple{ansatz::core::gather_from(in, Itself())},
+        ansatz::core::scatter_into<ansatz::core::Combine::add>(out, Ends{ends_.data()}));
+  }
+
   // Sets each value of `out` to `a` times the value before it and `b` times the one behind it.
   // Calls `when_reading` at each batch.
   template <class In, class Out>
@@ -91,6 +109,24 @@ class RingCells {
           return ansatz::core::EvaluationError::none;
         },
         std::tuple{ansatz::core::gather_from(in, Ends{ends_.data()})},
+        ansatz::core::scatter_into<ansatz::core::Combine::add>(out, Itself()));
+  }
+
+  // Sets each value of `out` to the one before it in `first` plus 100 times the one behind it in
+  // `second`.
+  template <class First, class Second, class Out>
+  ansatz::core::Result<void, ansatz::core::EvaluationError> combine_two(
+      const First& first, const Second& second, Out& out) const {
+    out.zero();
+    const Ends ends{ends_.data()};
+    return ansatz::core::run_pass(
+        first.layout().context(), batches(),
+        [](const auto& /*batch*/, const auto& reads, auto& local) {
+          const auto& [before, behind] = reads;
+          local[0] = before[0] + 100.0 * behind[1];
+          return ansatz::core::EvaluationError::none;
+        },
+        std::tuple{ansatz::core::gather_from(first, ends), ansatz::core::gather_from(second, ends)},
         ansatz::core::scatter_into<ansatz::core::Combine::add>(out, Itself()));
   }
 

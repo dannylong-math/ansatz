@@ -157,6 +157,62 @@ const suite<"values in place"> in_place_suite = [] {
     check([&] { expect(static_cast<bool>(cells.combine_neighbors(1, 100, u, out))); u.zero(); }, __LINE__);
   } | std::array{1, 2};
 
+  // The ranks outgrow their memory by different amounts, so their values move away from each other.
+  tag("fn:ansatz::linalg::Vector::ghost_places") / tag("fn:ansatz::core::MemoryRegistry::resize") /
+      "ghost values are found again after the memory changed"_test = [](const Setup& setup) {
+    Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    const RingCells cells(ring);
+    auto u = ring.create_vector<double>();
+    auto v = ring.create_vector<float>();
+    auto out = ring.create_vector<double>();
+    for (const int size : {5000, 20000, 1}) {
+      fill_owned(ring, u);
+      fill_owned(ring, v);
+      expect(static_cast<bool>(cells.combine_neighbors(1, 100, u, out)));
+      expect_neighbors(ring, out, 1, "double before " + std::to_string(size));
+      expect(static_cast<bool>(cells.combine_neighbors(1, 100, v, out)));
+      expect_neighbors(ring, out, 1, "float before " + std::to_string(size));
+      if (ring.rank() == 0) { u.zero(); }  // the others have not waited for the readers yet
+      ring.resize_and_back(size * (ring.rank() + 1));
+    }
+    fill_owned(ring, u);
+    expect(static_cast<bool>(cells.combine_neighbors(1, 100, u, out)));
+    expect_neighbors(ring, out, 1, "at the end");
+  } | setups;
+
+  tag("fn:ansatz::linalg::Vector::ghost_places") / "depend on the number of components"_test = [](const Setup& setup) {
+    Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    auto u = ring.create_vector<double>();
+    (void)u.start_reading();
+    expect(that % u.ghost_places().size() == Ring::components * ring.ghosts(ring.rank()).size());
+    ring.set_components(1);  // the values stay where they are
+    std::size_t i = 0;
+    for (const int entry : ring.owned(ring.rank())) { u.owned_values()[i++] = entry; }
+    auto reading = u.start_reading();
+    reading.wait();
+    const std::vector<int> ghosts = ring.ghosts(ring.rank());
+    const std::span<const core::LocalIndex> places = u.ghost_places();
+    expect(that % places.size() == ghosts.size()) << fatal;
+    for (std::size_t ghost = 0; ghost < ghosts.size(); ++ghost) {
+      expect(that % std::as_const(u).values().data()[places[ghost]] == ghosts[ghost]);
+    }
+  } | setups;
+
+  tag("fn:ansatz::linalg::Vector::start_reading") / "a pass can read several vectors"_test = [](const Setup& setup) {
+    const Ring ring(setup.some_ranks_empty, Sharing::in_place, setup.nodes);
+    const RingCells cells(ring);
+    auto u = ring.create_vector<double>();
+    auto v = ring.create_vector<double>();
+    auto out = ring.create_vector<double>();
+    fill_owned(ring, u);
+    for (const double factor : {1.0, 2.0}) {  // the second pass waits for the readers of the first
+      v = u;
+      expect(static_cast<bool>(cells.combine_two(u, v, out)));
+      expect_neighbors(ring, out, factor, "pass " + std::to_string(factor));
+      u *= 2.0;
+    }
+  } | setups;
+
   tag("fn:ansatz::linalg::Vector::values") / "a change that others may still read is found"_test = [](const Setup& setup) {
     if (not has_assertions) {
       expect(true);
@@ -182,6 +238,11 @@ const suite<"values in place"> in_place_suite = [] {
     if (has_cells) { kept[0] = -1; }
     error = error_of([&] { u.zero(); });
     expect(error.starts_with(has_cells ? changed : "no error")) << error;
+    expect(static_cast<bool>(cells.combine_neighbors(1, 100, u, out)));
+    if (has_cells) { kept[0] = -2; }
+    error = error_of([&] { (void)u.start_reading(); });
+    expect(error.starts_with(has_cells ? changed : "no error")) << error;
+    if (has_cells) { (void)u.start_reading(); }  // which it did not get to
     expect(that % error_of([&] { u.zero(); }) == std::string("no error"));
   } | setups;
 };
