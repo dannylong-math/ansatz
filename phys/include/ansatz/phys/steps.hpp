@@ -40,11 +40,14 @@ inline constexpr Output output;
 /// it.
 ///
 /// @tparam Name Type of its name.
-/// @tparam Space Type of its function space.
+/// @tparam Space Type of its function space, or `StateSpace`.
 template <class Name, class Space> struct AuxiliaryField {
   using name = Name;  ///< Type of its name.
-  const Space* space; ///< Which of its values belong to each cell.
+  const Space* space; ///< Which of its values belong to each cell. Null for `StateSpace`.
 };
+
+/// Stands for the function space of the state.
+struct StateSpace {};
 
 /// Declares a field that a method needs for intermediate results.
 ///
@@ -68,6 +71,18 @@ template <class Name, class Space>
   return {.space = &space};
 }
 
+/// Declares a field on the function space of the state, with as many components.
+///
+/// It has the same layout as the state, so algebra can combine both.
+///
+/// @param name Name of the field, an object of an empty type that the method defines for it.
+/// @return The declaration.
+template <class Name>
+[[nodiscard]] constexpr AuxiliaryField<Name, StateSpace>
+auxiliary_field([[maybe_unused]] Name name) noexcept {
+  return {.space = nullptr};
+}
+
 /// Not possible, as the space would end at once.
 template <class Name, class Space>
 AuxiliaryField<Name, Space> auxiliary_field(Name name, const Space&& space) = delete;
@@ -85,7 +100,7 @@ template <class... Names> struct Reads {
 /// Lists the fields that a step reads.
 ///
 /// @param names The names, such as `field::state`. There may be none.
-/// @return The list, for `cell_pass`.
+/// @return The list, for `cell_pass` and `field_operation`.
 template <class... Names>
 [[nodiscard]] constexpr Reads<Names...> reads([[maybe_unused]] Names... names) noexcept {
   return {};
@@ -123,6 +138,44 @@ cell_pass(Kernel kernel, [[maybe_unused]] Reads<Names...> inputs, [[maybe_unused
   return {.kernel = std::move(kernel)};
 }
 
+/// A step that runs once for whole vectors. `field_operation` creates it.
+///
+/// @tparam Function Type of the function.
+/// @tparam Inputs Names of the fields that it reads, as `Reads`.
+/// @tparam Result Name of the field that it changes.
+template <class Function, class Inputs, class Result> struct FieldOperation {
+  using result = Result; ///< Name of the field that it changes.
+
+  Function function; ///< Does the work.
+};
+
+/// States that a function runs once for whole vectors, such as a solve with a mass matrix.
+///
+/// ```cpp
+/// phys::field_operation(
+///     [](const auto& mass, auto& out) -> core::Result<void, core::EvaluationError> {
+///       out.set_quotient(out, mass);
+///       return core::ok();
+///     },
+///     phys::reads(Mass()), phys::field::output);
+/// ```
+///
+/// @param function Called as `function(inputs..., result)` with the vectors, of which only the last
+///   can be changed. That one holds what earlier steps left there. If there are none in the same
+///   list, the output is 0, while an auxiliary field still has the values of the last residual, or
+///   undefined ones after a change of the size. The function returns a
+///   `core::Result<void, core::EvaluationError>`. All ranks call it together. If it communicates,
+///   it does so also after a failure. Ghost values are not up to date.
+/// @param inputs The fields that it reads, from `reads`.
+/// @param result Name of the field that it changes.
+/// @return The step.
+template <class Function, class... Names, class Result>
+[[nodiscard]] constexpr FieldOperation<Function, Reads<Names...>, Result>
+field_operation(Function function, [[maybe_unused]] Reads<Names...> inputs,
+                [[maybe_unused]] Result result) {
+  return {.function = std::move(function)};
+}
+
 namespace detail {
 
 template <class T> inline constexpr bool is_step_list = false;
@@ -138,7 +191,8 @@ inline constexpr bool is_field_list<std::tuple<AuxiliaryField<Names, Spaces>...>
 template <class T>
 concept AuxiliaryFieldList = detail::is_field_list<std::remove_cvref_t<T>>;
 
-/// Steps to run one after the other: a `std::tuple` of what `cell_pass` returns.
+/// Steps to run one after the other: a `std::tuple` of what `cell_pass` and `field_operation`
+/// return.
 template <class T>
 concept StepList = detail::is_step_list<std::remove_cvref_t<T>>;
 

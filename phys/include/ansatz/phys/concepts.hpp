@@ -62,6 +62,15 @@ concept FunctionSpace = requires(const S& space) {
   { space.template batches<4>() } -> core::CellBatchList;
 };
 
+namespace detail {
+
+template <class P>
+concept HasSetup = requires(const P& physics) {
+  { physics.setup_steps() } -> StepList;
+};
+
+} // namespace detail
+
 /// Governing equations together with the numerical method that solves them, as
 /// `ansatz::phys::CellResidual` needs them.
 ///
@@ -74,6 +83,11 @@ concept FunctionSpace = requires(const S& space) {
 ///   `std::tuple` can be empty.
 /// - `explicit_residual_steps()` returns the steps that compute the time derivative of the state.
 ///   They are created anew for each residual.
+/// - `setup_steps()` is optional. It returns steps that run once before the first residual, and
+///   again after a change of the size. They compute auxiliary fields that do not depend on the
+///   state, such as a mass matrix, and can use no other fields.
+///
+/// These functions are `const`.
 ///
 /// @tparam P Type of the physics.
 template <class P>
@@ -81,6 +95,6 @@ concept CellPhysics = core::RealNumber<typename P::value_type> && requires(const
   typename std::bool_constant<(P::component_count >= 1 && P::lanes >= 1)>;
   { physics.auxiliary_fields() } -> AuxiliaryFieldList;
   { physics.explicit_residual_steps() } -> StepList;
-};
+} && (detail::HasSetup<P> || !requires(P& physics) { physics.setup_steps(); });
 
 } // namespace ansatz::phys
