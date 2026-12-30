@@ -28,15 +28,15 @@ struct Matrix {
   std::vector<std::vector<double>> rows;
   int applications = 0;
 
-  template <class V>
-  Evaluation apply(const V& x, V& y) {
+  template <class In, class Out>
+  Evaluation apply(const In& x, Out& y) {
     ++applications;
     const std::span from = x.owned_values();
     const std::span to = y.owned_values();
     for (std::size_t i = 0; i < rows.size(); ++i) {
       double sum = 0;
       for (std::size_t j = 0; j < from.size(); ++j) { sum += rows[i][j] * double{from[j]}; }
-      to[i] = static_cast<typename V::value_type>(sum);
+      to[i] = static_cast<typename Out::value_type>(sum);
     }
     return ansatz::core::ok();
   }
