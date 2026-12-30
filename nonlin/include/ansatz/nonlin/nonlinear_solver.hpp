@@ -16,17 +16,6 @@
 
 namespace ansatz::nonlin {
 
-namespace detail {
-
-template <class R> inline constexpr bool is_status = false;
-template <core::ErrorCode EC> inline constexpr bool is_status<core::Result<void, EC>> = true;
-
-// A Result without a value, with any error code.
-template <class R>
-concept Status = is_status<R>;
-
-} // namespace detail
-
 /// A system of equations \f$G(u) = 0\f$ that also offers a preconditioner for its Jacobian.
 ///
 /// For vectors `r` and `z`, `equation.precondition(r, z)` sets `z` to a rough solution of
@@ -122,8 +111,8 @@ concept NonlinearEquation =
 template <class S, class A, class P, class V>
 concept LinearSolver =
     requires(S& solver, A& a, P& p, const V& b, V& x, double tolerance, const V* scale) {
-      { solver.solve(a, b, x, tolerance, scale) } -> detail::Status;
-      { solver.solve(a, p, b, x, tolerance, scale) } -> detail::Status;
+      { solver.solve(a, b, x, tolerance, scale) } -> core::detail::Status;
+      { solver.solve(a, p, b, x, tolerance, scale) } -> core::detail::Status;
       { solver.last_statistics() } -> core::CountsSteps;
       { solver.last_statistics().initial_residual_norm } -> std::convertible_to<double>;
       { solver.last_statistics().residual_norm } -> std::convertible_to<double>;

@@ -31,6 +31,46 @@ static_assert(not ode::ExplicitResidual<ChangesState, Vector>);
 static_assert(not ode::ExplicitResidual<WithoutTime, Vector>);
 static_assert(not ode::ExplicitResidual<Residual, archetype::Vector<>>);
 
+struct ImplicitResidual {
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot, Vector& out);
+};
+struct ChangesDerivative {
+  ode::EvaluationResult operator()(double t, const Vector& u, Vector& u_dot, Vector& out) const;
+};
+struct ImplicitWithoutResult {
+  void operator()(double t, const Vector& u, const Vector& u_dot, Vector& out) const;
+};
+static_assert(ode::ImplicitResidual<ImplicitResidual, Vector>);
+static_assert(ode::ImplicitResidual<std::reference_wrapper<ImplicitResidual>, Vector>);
+static_assert(not ode::ImplicitResidual<ChangesDerivative, Vector>);
+static_assert(not ode::ImplicitResidual<ImplicitWithoutResult, Vector>);
+static_assert(not ode::ImplicitResidual<Residual, Vector>);
+static_assert(not ode::ExplicitResidual<ImplicitResidual, Vector>);
+static_assert(not ode::ImplicitResidual<ImplicitResidual, archetype::Vector<>>);
+
+struct Setup {
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot);
+};
+struct SetupWithoutResult {
+  void operator()(double t, const Vector& u, const Vector& u_dot) const;
+};
+static_assert(ode::JacobianVectorProductSetup<Setup, Vector>);
+static_assert(not ode::JacobianVectorProductSetup<SetupWithoutResult, Vector>);
+static_assert(not ode::JacobianVectorProductSetup<Residual, Vector>, "it must not change u_dot");
+
+struct Jvp {
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot, const Vector& v,
+                                   const Vector& v_dot, Vector& out);
+};
+struct JvpWithShift {
+  ode::EvaluationResult operator()(double t, const Vector& u, const Vector& u_dot, const Vector& v,
+                                   double shift, Vector& out) const;
+};
+static_assert(ode::JacobianVectorProduct<Jvp, Vector>);
+static_assert(ode::JacobianVectorProduct<std::reference_wrapper<Jvp>, Vector>);
+static_assert(not ode::JacobianVectorProduct<JvpWithShift, Vector>);
+static_assert(not ode::JacobianVectorProduct<ImplicitResidual, Vector>);
+
 struct Limiter {
   ode::EvaluationResult operator()(double t, Vector& u);
 };
@@ -66,6 +106,11 @@ static_assert(not ode::OutputMode<Residual>);
 
 const suite<"callbacks"> callbacks_suite = [] {
   tag("fn:ansatz::ode::ExplicitResidual") / "tells which functions a stepper takes"_test = [] {
+    expect(true) << "or this does not compile";
+  };
+  tag("fn:ansatz::ode::ImplicitResidual") / tag("fn:ansatz::ode::JacobianVectorProduct") /
+      tag("fn:ansatz::ode::JacobianVectorProductSetup") /
+      "tell which functions an implicit method takes"_test = [] {
     expect(true) << "or this does not compile";
   };
   tag("fn:ansatz::ode::TimeStepLimit") / "tells which functions can limit a step"_test = [] {

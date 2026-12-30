@@ -50,6 +50,86 @@ concept ExplicitResidual =
       { residual(t, u, u_dot) } -> std::same_as<EvaluationResult>;
     };
 
+/// Computes the residual of an equation in the general form \f$F(t, u, \dot u) = 0\f$.
+///
+/// For a time `t` and vectors `u`, `u_dot` and `out`, `residual(t, u, u_dot, out)` reads the state
+/// `u` and its time derivative `u_dot`, and writes \f$F\f$ to `out`. All terms are computed in one
+/// function, so those that need the same intermediate results can share them.
+///
+/// The time stepper decides what `u_dot` is. The function does not depend on the method.
+///
+/// Ghost values of `u` and `u_dot` are not up to date. The function refreshes those that it needs.
+///
+/// ```cpp
+/// // u' = -k u^2, one number per entry
+/// const auto residual = [k](double, const Vector& u, const Vector& u_dot,
+///                           Vector& out) -> ode::EvaluationResult {
+///   for (std::size_t i = 0; i < u.owned_values().size(); ++i) {
+///     const double x = u.owned_values()[i];
+///     out.owned_values()[i] += u_dot.owned_values()[i] + k * x * x;
+///   }
+///   return core::ok();
+/// };
+/// ```
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept ImplicitResidual =
+    core::DistributedVector<V> &&
+    requires(F& residual, Time t, const V& u, const V& u_dot, V& out) {
+      { residual(t, u, u_dot, out) } -> std::same_as<EvaluationResult>;
+    };
+
+/// Prepares for several products with the Jacobian of an `ImplicitResidual` at one state.
+///
+/// `setup(t, u, u_dot)` can compute and keep what all products for this state need. The function
+/// for the products is called with the same `t`, `u` and `u_dot` until the next setup.
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept JacobianVectorProductSetup =
+    core::DistributedVector<V> && requires(F& setup, Time t, const V& u, const V& u_dot) {
+      { setup(t, u, u_dot) } -> std::same_as<EvaluationResult>;
+    };
+
+/// Computes how an `ImplicitResidual` changes with the state and its time derivative.
+///
+/// `jvp(t, u, u_dot, v, v_dot, out)` writes
+///
+/// \f[ \frac{\partial F}{\partial u} v + \frac{\partial F}{\partial \dot u} \dot v \f]
+///
+/// to `out`, for the state `u` and time derivative `u_dot` of the last
+/// `JacobianVectorProductSetup`. The time stepper knows how `v_dot` follows from `v`. So there is no factor that depends on the
+/// size of the step, and the function does not depend on the method.
+///
+/// Ghost values of the four inputs are not up to date.
+///
+/// ```cpp
+/// // For the example at ImplicitResidual: F = u_dot + k u^2
+/// const auto jvp = [k](double, const Vector& u, const Vector&, const Vector& v,
+///                      const Vector& v_dot, Vector& out) -> ode::EvaluationResult {
+///   for (std::size_t i = 0; i < u.owned_values().size(); ++i) {
+///     out.owned_values()[i] +=
+///         v_dot.owned_values()[i] + 2 * k * u.owned_values()[i] * v.owned_values()[i];
+///   }
+///   return core::ok();
+/// };
+/// ```
+///
+/// @tparam F Type of the function.
+/// @tparam V Type of the vectors.
+/// @tparam Time Type of the time.
+template <class F, class V, class Time = double>
+concept JacobianVectorProduct =
+    core::DistributedVector<V> &&
+    requires(F& jvp, Time t, const V& u, const V& u_dot, const V& v, const V& v_dot, V& out) {
+      { jvp(t, u, u_dot, v, v_dot, out) } -> std::same_as<EvaluationResult>;
+    };
+
 /// Says that a function adds to its output, which is therefore set to 0 before each call.
 ///
 /// This holds for the entries that a rank owns. Ghost entries are left as they are.
