@@ -39,10 +39,15 @@ struct CompressibleFlowParameters {
 ///
 /// The method is a continuous Galerkin method with a diagonal mass matrix, for periodic domains. It
 /// has no stabilization, so the flow has to be smooth and well resolved. It keeps the total
-/// \f$\sum_i m_i u_i\f$ of each component constant, where \f$m\f$ is the `LumpedMass`.
+/// \f$\sum_i m_i u_i\f$ of each component constant, where \f$m\f$ is the `LumpedMass`. Explicit
+/// steps do so up to rounding, implicit ones up to the tolerance of the solver.
 ///
 /// As the density has no diffusion, polynomials of an odd degree \f$p\f$ give errors of order
 /// \f$p + 1\f$ on uniform meshes, but those of an even degree only of order \f$p\f$.
+///
+/// The same object serves explicit and implicit time stepping. The explicit residual divides by the
+/// diagonal `LumpedMass`. The implicit one is \f$M \dot u - r(u)\f$ with the full mass matrix
+/// \f$M\f$ of the quadrature. If the points of the basis are its nodes, both matrices are equal.
 ///
 /// ```cpp
 /// using Basis = sbp::PolynomialOperator<sbp::Lobatto, 4>; // order 3
@@ -88,10 +93,10 @@ public:
   /// @pre All lengths are positive.
   CompressibleFlow(const F& fluid, const CompressibleFlowParameters& parameters,
                    const std::array<double, static_cast<std::size_t>(Dimension)>& cell_size)
-      : flux_{.evaluator = Evaluator(cell_size),
-              .flux = {.fluid = fluid,
-                       .viscosity = checked(parameters.viscosity, "viscosity"),
-                       .conductivity = checked(parameters.conductivity, "conductivity")}} {}
+      : evaluator_(cell_size),
+        flux_{.fluid = fluid,
+              .viscosity = checked(parameters.viscosity, "viscosity"),
+              .conductivity = checked(parameters.conductivity, "conductivity")} {}
 
   /// The fields that the method needs.
   ///
@@ -101,15 +106,38 @@ public:
   /// The steps before the first residual.
   ///
   /// @return A pass that computes the mass matrix.
-  [[nodiscard]] auto setup_steps() const { return std::tuple(compute_lumped_mass(flux_.evaluator)); }
+  [[nodiscard]] auto setup_steps() const { return std::tuple(compute_lumped_mass(evaluator_)); }
 
   /// The steps that compute the time derivative of the state.
   ///
   /// @return One pass, and the division by the mass matrix.
   [[nodiscard]] auto explicit_residual_steps() const {
-    return std::tuple(cell_pass<core::Combine::add>(flux_, reads(field::state), field::output),
+    return std::tuple(cell_pass<core::Combine::add>(FluxKernel<Evaluator, Flux>{evaluator_, flux_},
+                                                    reads(field::state), field::output),
                       divide_by_lumped_mass());
   }
+
+  /// The steps that compute the residual \f$M \dot u - r(u)\f$.
+  ///
+  /// @return One pass.
+  [[nodiscard]] auto implicit_residual_steps() const {
+    return std::tuple(
+        cell_pass<core::Combine::add>(ImplicitFluxKernel<Evaluator, Flux>{evaluator_, flux_},
+                                      reads(field::state, field::time_derivative), field::output));
+  }
+
+  /// The steps that divide by the diagonal mass matrix.
+  ///
+  /// @return One operation.
+  [[nodiscard]] static auto mass_inverse_steps() { return std::tuple(apply_inverse_lumped_mass()); }
+
+  /// The steps that multiply with the Jacobian of the implicit residual. A program that uses them
+  /// links to the CMake target `ansatz::derivatives`.
+  ///
+  /// @return One pass.
+  // TODO(benchmarks): each product solves for the temperature again. A setup could keep it, but the
+  // fields have no place for values at quadrature points yet.
+  [[nodiscard]] auto jvp_steps() const { return std::tuple(flux_jvp_pass(evaluator_, flux_)); }
 
 private:
   /// Converts a parameter.
@@ -124,7 +152,8 @@ private:
                 " has to be finite, also as a number of the type of the state, and not negative");
   }
 
-  FluxKernel<Evaluator, Flux> flux_; ///< The kernel of the pass.
+  Evaluator evaluator_; ///< For the state.
+  Flux flux_;           ///< The flux at a point.
 };
 
 } // namespace ansatz::phys
