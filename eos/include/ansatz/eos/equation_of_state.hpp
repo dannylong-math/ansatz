@@ -16,7 +16,23 @@
 
 namespace ansatz::eos {
 
-/// The thermodynamic properties of an ideal gas.
+/// The residual part of an ideal gas, which is nothing.
+/// @tparam N Number of species.
+template <std::size_t N> struct NoResidual {
+  /// Number of species.
+  static constexpr std::size_t component_count = N;
+
+  /// Helmholtz energy per volume.
+  /// @tparam Real Type of the numbers.
+  /// @return 0 [J/m^3].
+  template <core::Number Real>
+  ANSATZ_FUNCTION Real helmholtz_density(const linalg::SmallVector<Real, N>& /*rho*/,
+                                         Real /*T*/) const {
+    return 0;
+  }
+};
+
+/// The thermodynamic properties of a fluid.
 ///
 /// ```cpp
 /// const eos::EquationOfState gas{eos::ConstantHeatCapacity{species}};
@@ -24,18 +40,29 @@ namespace ansatz::eos {
 /// Real p = fluid.pressure();
 /// ```
 ///
-/// Everything except the pressure is a derivative of the Helmholtz energy, exact and not a finite
-/// difference. Link to the CMake target `ansatz::eos`, and build with `-O1` or higher.
+/// The Helmholtz energy of the fluid is the sum of an ideal part and a residual part, which
+/// describes how molecules interact. Without a second argument, the fluid is an ideal gas. Any type
+/// that satisfies `HelmholtzModel` can be the residual part.
 ///
-/// @tparam Ideal Type of the model, such as `ConstantHeatCapacity`.
-template <IdealModel Ideal> class EquationOfState {
+/// Properties are derivatives of this energy, exact and not finite differences. Only the pressure
+/// of the ideal part, \f$R T \sum_i \rho_i\f$, comes from its formula: as a derivative, it would be
+/// a small difference of large numbers. Link to the CMake target `ansatz::eos`, and build with
+/// `-O1` or higher.
+///
+/// @tparam Ideal Type of the ideal part, such as `ConstantHeatCapacity`.
+/// @tparam Residual Type of the residual part.
+template <IdealModel Ideal, HelmholtzModel Residual = NoResidual<Ideal::component_count>>
+  requires(Ideal::component_count == Residual::component_count)
+class EquationOfState {
 public:
   /// Number of species.
   static constexpr std::size_t component_count = Ideal::component_count;
 
-  /// Makes an ideal gas.
-  /// @param ideal Model of its Helmholtz energy.
-  explicit EquationOfState(const Ideal& ideal) : ideal_(ideal) {}
+  /// Puts a fluid together.
+  /// @param ideal Ideal part of its Helmholtz energy.
+  /// @param residual Residual part.
+  explicit EquationOfState(const Ideal& ideal, const Residual& residual = Residual())
+      : ideal_(ideal), residual_(residual) {}
 
   /// Mass of one mole of each species.
   ///
@@ -53,12 +80,19 @@ public:
   ///
   /// | Property | Derivatives |
   /// | --- | --- |
-  /// | Pressure, Helmholtz energy | None |
+  /// | Helmholtz energy | None |
+  /// | Pressure | None of the ideal part, first of the residual part |
   /// | Entropy, internal energy, enthalpy, chemical potentials | First |
   /// | Heat capacities, speed of sound | Second |
   ///
-  /// With `Simd`, each lane is a point of its own. The state is not checked: an impossible one, such
-  /// as a negative temperature, can give NaN or meaningless numbers.
+  /// With `Simd`, each lane is a point of its own.
+  ///
+  /// The state is not checked: an impossible one, such as a negative temperature, can give NaN or
+  /// meaningless numbers. So can the heat capacity at constant pressure and the speed of sound
+  /// where a real fluid would split into liquid and gas.
+  ///
+  /// `ansatz::core::jvp` and `ansatz::core::gradient` can differentiate the properties once more, as
+  /// an implicit solver needs.
   ///
   /// @tparam Mask Which properties, deduced.
   /// @tparam Real Type of the numbers.
@@ -68,30 +102,33 @@ public:
   /// @return The wanted properties.
   /// @pre `T` is positive.
   template <unsigned Mask, core::Number Real>
-  [[nodiscard]] ANSATZ_FUNCTION PropertyValues<Properties<Mask>, Real, component_count>
+  [[nodiscard, clang::always_inline]] ANSATZ_FUNCTION
+  PropertyValues<Properties<Mask>, Real, component_count>
   evaluate([[maybe_unused]] Properties<Mask> wanted,
            const linalg::SmallVector<Real, component_count>& rho,
            const std::type_identity_t<Real>& T) const {
     using Wanted = Properties<Mask>;
-    const auto energy = detail::energy_derivatives<ideal_needs<Wanted>()>(ideal_, rho, T);
+    const auto ideal = detail::energy_derivatives<ideal_needs<Wanted>()>(ideal_, rho, T);
+    const auto residual = detail::energy_derivatives<residual_needs<Wanted>()>(residual_, rho, T);
     const Real R = Real(gas_constant);
     Real concentration = 0;
     for (std::size_t i = 0; i < component_count; ++i) concentration += rho[i];
 
     // What is not wanted is wrong here, and PropertyValues leaves it out.
     AllProperties<Real, component_count> all;
-    all.pressure = concentration * R * T;
-    all.helmholtz_energy = energy.value;
-    all.entropy = -energy.by_temperature;
-    all.internal_energy = energy.value + T * all.entropy;
+    all.pressure = concentration * R * T + (residual.by_scale - residual.value);
+    all.helmholtz_energy = ideal.value + residual.value;
+    all.entropy = -(ideal.by_temperature + residual.by_temperature);
+    all.internal_energy = all.helmholtz_energy + T * all.entropy;
     all.enthalpy = all.internal_energy + all.pressure;
-    all.chemical_potential = energy.by_concentration;
-    all.heat_capacity_v = -T * energy.by_temperature_twice;
+    all.chemical_potential = ideal.by_concentration + residual.by_concentration;
+    all.heat_capacity_v = -T * (ideal.by_temperature_twice + residual.by_temperature_twice);
 
     if constexpr (needs_compression<Wanted>) {
-      const Real pressure_by_T = concentration * R;
-      // How much the pressure rises with a relative change of volume, at constant temperature.
-      const Real stiffness = concentration * R * T;
+      const Real pressure_by_T =
+          concentration * R + (residual.by_temperature_and_scale - residual.by_temperature);
+      // Derivative of the pressure by the scale of all concentrations, at constant temperature.
+      const Real stiffness = concentration * R * T + residual.by_scale_twice;
       const Real by_heating = T * pressure_by_T * pressure_by_T;
       all.heat_capacity_p = all.heat_capacity_v + by_heating / stiffness;
       Real density = 0;
@@ -118,7 +155,23 @@ private:
                 needs_compression<Wanted> || Wanted::contains(prop::heat_capacity_v)};
   }
 
-  Ideal ideal_; ///< Model of the Helmholtz energy.
+  template <class Wanted> static consteval detail::Needs residual_needs() {
+    if (std::is_same_v<Residual, NoResidual<component_count>>) return {};
+    detail::Needs needs = ideal_needs<Wanted>();
+    if (Wanted::contains(prop::pressure) || Wanted::contains(prop::enthalpy)) {
+      needs.value = true;
+      needs.by_scale = true;
+    }
+    if (needs_compression<Wanted>) {
+      needs.by_temperature = true;
+      needs.by_temperature_and_scale = true;
+      needs.by_scale_twice = true;
+    }
+    return needs;
+  }
+
+  Ideal ideal_;       ///< Ideal part of the Helmholtz energy.
+  Residual residual_; ///< Residual part.
 };
 
 } // namespace ansatz::eos
