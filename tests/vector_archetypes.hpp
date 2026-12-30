@@ -9,6 +9,7 @@
 #include <ansatz/core/combine.hpp>
 #include <ansatz/core/context.hpp>
 #include <ansatz/core/math.hpp>
+#include <ansatz/core/max_over_ranks.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/simd.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
@@ -134,6 +135,13 @@ struct DistributedFunctions : NamedFunctions<double> {
       const DistributedFunctions& weights) const {
     const double mean = wrms_norm(weights);
     return {{4 * mean * mean, 4}};
+  }
+  [[nodiscard]] ansatz::core::LocalMaxNorm<double> local_max_norm() const {
+    return ansatz::core::LocalMaxNorm<double>::of(max_norm());
+  }
+  [[nodiscard]] ansatz::core::LocalMaxNorm<double> local_weighted_max_norm(
+      const DistributedFunctions& weights) const {
+    return ansatz::core::LocalMaxNorm<double>::of(weighted_max_norm(weights));
   }
 };
 

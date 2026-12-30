@@ -7,6 +7,7 @@
 #pragma once
 
 #include <ansatz/core/combine.hpp>
+#include <ansatz/core/max_over_ranks.hpp>
 #include <ansatz/core/memory.hpp>
 #include <ansatz/core/static_size.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
@@ -104,7 +105,8 @@ concept Vector =
 /// result. Each needs one message. To get several results with one, give what this rank adds to
 /// them, `x.local_dot(y)`, `x.local_norm()` and `x.local_wrms_norm(w)`, to
 /// `ansatz::core::sum_over_ranks` or `ansatz::core::start_sum_over_ranks`, together with
-/// `layout.context()`.
+/// `layout.context()`. In the same way, `x.local_max_norm()` and `x.local_weighted_max_norm(w)` go
+/// to `ansatz::core::max_over_ranks`.
 template <class V>
 concept DistributedVector =
     Vector<V> && std::movable<V> && !std::copy_constructible<V> &&
@@ -130,6 +132,12 @@ concept DistributedVector =
       } -> std::same_as<std::tuple<typename V::value_type, typename V::value_type,
                                    typename V::value_type>>;
       start_sum_over_ranks(layout.context(), x.local_dot(y)).wait();
+      {
+        max_over_ranks(layout.context(), x.local_max_norm())
+      } -> std::same_as<typename V::value_type>;
+      {
+        max_over_ranks(layout.context(), x.local_weighted_max_norm(y))
+      } -> std::same_as<typename V::value_type>;
     };
 
 /// A vector for use inside a kernel, with a size known at compile time.

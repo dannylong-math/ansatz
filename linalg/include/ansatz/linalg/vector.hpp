@@ -7,8 +7,8 @@
 #include <ansatz/core/communication.hpp>
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/index.hpp>
+#include <ansatz/core/max_over_ranks.hpp>
 #include <ansatz/core/memory.hpp>
-#include <ansatz/core/ranks_in_step.hpp>
 #include <ansatz/core/sum_over_ranks.hpp>
 #include <ansatz/core/vector_operators.hpp>
 #include <ansatz/linalg/block_kernels.hpp>
@@ -21,7 +21,6 @@
 #include <concepts>
 #include <cstddef>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -580,28 +579,24 @@ public:
   /// @param weights What each value is multiplied by.
   /// @return The norm, or 0 for a vector without values. NaN if one of the products is.
   /// @pre Both vectors have the same layout.
-  // TODO: in a form that shares a message with other maxima, once a solver needs several.
   [[nodiscard]] T weighted_max_norm(const Vector& weights) const {
-    check_layout(weights);
-    const T* const x = owned_values().data();
-    const T* const w = weights.owned_values().data();
-    return largest_over_ranks([x, w](core::LocalIndex i) { return x[i] * w[i]; });
+    return core::max_over_ranks(layout_.context(), local_weighted_max_norm(weights));
   }
 
   /// The largest absolute value on any rank.
   ///
   /// @return The norm, or 0 for a vector without values. NaN if one of the values is.
   [[nodiscard]] T max_norm() const {
-    const T* const x = owned_values().data();
-    return largest_over_ranks([x](core::LocalIndex i) { return x[i]; });
+    return core::max_over_ranks(layout_.context(), local_max_norm());
   }
 
   /// @}
 
-  /// @name Parts of shared sums
+  /// @name Parts of shared reductions
   /// What this rank adds to a dot product or norm. Give several to `ansatz::core::sum_over_ranks`
   /// to get all results with one message, or to `ansatz::core::start_sum_over_ranks` to work on
-  /// something else while it travels.
+  /// something else while it travels. Those of the maximum norms go to
+  /// `ansatz::core::max_over_ranks`.
   /// @{
 
   /// The part of this rank in `dot`.
@@ -634,6 +629,26 @@ public:
       return scaled * scaled;
     });
     return {{sum, static_cast<double>(owned_size())}};
+  }
+
+  /// The part of this rank in `max_norm`.
+  ///
+  /// @return The largest absolute value on this rank.
+  [[nodiscard]] core::LocalMaxNorm<T> local_max_norm() const {
+    const T* const x = owned_values().data();
+    return largest([x](core::LocalIndex i) { return x[i]; });
+  }
+
+  /// The part of this rank in `weighted_max_norm`.
+  ///
+  /// @param weights What each value is multiplied by.
+  /// @return The largest absolute value on this rank after the multiplication.
+  /// @pre Both vectors have the same layout.
+  [[nodiscard]] core::LocalMaxNorm<T> local_weighted_max_norm(const Vector& weights) const {
+    check_layout(weights);
+    const T* const x = owned_values().data();
+    const T* const w = weights.owned_values().data();
+    return largest([x, w](core::LocalIndex i) { return x[i] * w[i]; });
   }
 
   /// @}
@@ -696,24 +711,17 @@ private:
     return std::get<0>(core::sum_over_ranks(layout_.context(), part));
   }
 
-  /// Finds the largest absolute value of numbers on all ranks.
+  /// Finds the largest absolute value of numbers on this rank.
   ///
   /// @param number Called with each local index. Returns the number for it.
-  /// @return The largest absolute value, or 0 without any. NaN if one of the numbers is.
+  /// @return The part of this rank in a maximum norm.
   template <class Number>
-  [[nodiscard]] T largest_over_ranks(const Number& number) const {
+  [[nodiscard]] core::LocalMaxNorm<T> largest(const Number& number) const {
     // A comparison with NaN is false, so std::max would lose one.
     const auto larger = [](double a, double b) { return b > a || std::isnan(b) ? b : a; };
-    const double largest = reduce_owned(larger, [number](core::LocalIndex i) {
+    return core::LocalMaxNorm<T>::of(reduce_owned(larger, [number](core::LocalIndex i) {
       return static_cast<double>(std::abs(number(i)));
-    });
-    // The maximum over the ranks may lose a NaN as well, so whether there is one travels along.
-    const bool is_nan = std::isnan(largest);
-    std::array<double, 2> numbers{is_nan ? 0.0 : largest, is_nan ? 1.0 : 0.0};
-    const C& communication = layout_.context().communication();
-    core::detail::check_in_step(communication, core::detail::Step::maximum);
-    communication.max(numbers);
-    return numbers[1] > 0 ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(numbers[0]);
+    }));
   }
 
   /// Runs a loop over the values that this rank owns, and waits for it.
