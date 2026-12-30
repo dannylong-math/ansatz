@@ -70,6 +70,23 @@ template <class F>
 concept RefreshableField =
     CellField<const F> && requires(const F& field) { field.start_refresh_ghosts().wait(); };
 
+/// A field with ghost values that a pass may read where their owners have them, without a copy.
+///
+/// - `field.start_reading()` starts to get ghost values, like `start_refresh_ghosts()`. The object
+///   that it returns has the same `wait()`. Its end says that this rank reads them no more, so that
+///   their owners can change them.
+/// - `field.ghost_places()` says where to read each ghost value: how many numbers behind the first
+///   one in `field.values()`, or in front of it if negative. It is empty if all are at their usual
+///   places.
+///
+/// `ansatz::core::run_pass` prefers these functions. Maps stay the same, as it looks up the places
+/// itself. Between the start and the end, a rank starts only what belongs to the same pass.
+template <class F>
+concept InPlaceField = RefreshableField<F> && requires(const F& field) {
+  field.start_reading().wait();
+  { field.ghost_places() } -> std::same_as<std::span<const LocalIndex>>;
+};
+
 /// A field in which `ansatz::core::run_pass` can write results for entries of other ranks.
 ///
 /// - `field.reset_ghosts(combine)` gives the ghost entries values that change nothing.
@@ -97,18 +114,40 @@ using LocalValues = std::array<Simd<T, Lanes>, static_cast<std::size_t>(Map::siz
 template <class T, CellMap Map>
 struct GatherLoop {
   std::span<const T> values;
+  // Where the last of these values are instead, see InPlaceField. Empty if they are at their places.
+  std::span<const LocalIndex> ghost_places;
   Map map;
+
+  // The value that a map finds at a place.
+  // TODO(benchmarks): compare with a table for each map that already has the final places.
+  [[nodiscard]] ANSATZ_FUNCTION T at(std::size_t place) const {
+    assert(place < values.size() && "a map leads outside of a field that a pass reads");
+    const std::size_t first_ghost = values.size() - ghost_places.size();
+    if (place < first_ghost) return values[place];
+    return values.data()[ghost_places[place - first_ghost]];
+  }
 
   template <CellBatch Batch>
   [[nodiscard]] ANSATZ_FUNCTION LocalValues<T, Batch::lanes, Map>
   operator()(const Batch& batch) const {
+    // Decided once for the batch, as the comparison in at() keeps the lookups from being vectorized.
+    if (ghost_places.empty()) {
+      return gather(batch, [this] ANSATZ_FUNCTION(std::size_t place) {
+        assert(place < values.size() && "a map leads outside of a field that a pass reads");
+        return values[place];
+      });
+    }
+    return gather(batch, [this] ANSATZ_FUNCTION(std::size_t place) { return at(place); });
+  }
+
+  template <CellBatch Batch, class At>
+  [[nodiscard]] ANSATZ_FUNCTION LocalValues<T, Batch::lanes, Map> gather(const Batch& batch,
+                                                                         const At& find) const {
     LocalValues<T, Batch::lanes, Map> local;
     // TODO(benchmarks): look up the places for all lanes at once, with a table ordered that way.
     for (int i = 0; i < Map::size; ++i) {
       local[static_cast<std::size_t>(i)] = Simd<T, Batch::lanes>([&](int lane) {
-        const auto place = static_cast<std::size_t>(map(batch[lane], i));
-        assert(place < values.size() && "a map leads outside of a field that a pass reads");
-        return values[place];
+        return find(static_cast<std::size_t>(map(batch[lane], i)));
       });
     }
     return local;
@@ -194,7 +233,11 @@ struct NoRefresh {
 // Starts to refresh the ghost values of a field, unless one of those before it is the same field.
 template <class Field, class... Before>
 [[nodiscard]] auto start_refresh(const Field& field, const Before&... before) {
-  if constexpr (RefreshableField<Field>) {
+  if constexpr (InPlaceField<Field>) {
+    std::optional<decltype(field.start_reading())> reading;
+    if (!(is_same_object(field, before) || ...)) reading.emplace(field.start_reading());
+    return reading;
+  } else if constexpr (RefreshableField<Field>) {
     std::optional<decltype(field.start_refresh_ghosts())> refresh;
     if (!(is_same_object(field, before) || ...)) refresh.emplace(field.start_refresh_ghosts());
     return refresh;
@@ -245,7 +288,9 @@ public:
   ///
   /// @return A function that takes a batch and returns its values.
   [[nodiscard]] detail::GatherLoop<value_type, Map> loop() const {
-    return {.values = std::span(field_->values()), .map = map_};
+    std::span<const LocalIndex> ghost_places;
+    if constexpr (InPlaceField<Field>) ghost_places = field_->ghost_places();
+    return {.values = std::span(field_->values()), .ghost_places = ghost_places, .map = map_};
   }
 
 private:
@@ -355,6 +400,8 @@ template <Combine combine, WritableCellField Field, CellMap Map>
 /// takes care of ghost values:
 ///
 /// - Those of a `RefreshableField` get the values of their owners before the kernel reads them.
+///   Those of an `InPlaceField` may instead be read where their owners have them. Then the field
+///   does not get them, so a loop of your own has to refresh them itself.
 /// - Results for the ghost entries of a `CombinableField` are combined into the values of their
 ///   owners, in the order of the ranks, so each run gives the same result. What they held
 ///   before does not count.

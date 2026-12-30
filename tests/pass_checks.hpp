@@ -17,6 +17,7 @@
 #include <span>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 // Cells in a row: cell i lies between the nodes i and i + 1.
@@ -62,6 +63,34 @@ struct Numbers {
   std::span<const T> values() const { return numbers; }
 };
 
+// Three values of its own and two of others, which a pass finds outside of values(). It logs what a
+// pass does with it.
+struct FieldInPlace {
+  std::vector<double> memory{10, 20, 1, 2, 3, -1000, -1000, 30};
+  std::vector<ansatz::core::LocalIndex> places{-2, 5};
+  mutable std::vector<std::string_view> log;
+
+  class Reading {
+   public:
+    explicit Reading(std::vector<std::string_view>& log) : log_(&log) { log.emplace_back("start"); }
+    Reading(Reading&& other) noexcept : log_(std::exchange(other.log_, nullptr)) {}
+    Reading& operator=(Reading&&) = delete;
+    ~Reading() {
+      if (log_ != nullptr) { log_->emplace_back("end"); }
+    }
+    void wait() const { log_->emplace_back("wait"); }
+
+   private:
+    std::vector<std::string_view>* log_;
+  };
+
+  [[nodiscard]] std::span<const double> values() const { return std::span(memory).subspan(2, 5); }
+  [[nodiscard]] std::span<const ansatz::core::LocalIndex> ghost_places() const { return places; }
+  [[nodiscard]] Reading start_reading() const { return Reading(log); }
+  // Passes prefer the function above. Without a copy, this one would leave wrong values.
+  [[nodiscard]] Reading start_refresh_ghosts() const { return Reading(log); }
+};
+
 // Fails if a value is negative in any lane, and otherwise passes the values on.
 struct CopyPositive {
   ansatz::core::EvaluationError operator()(const auto& /*batch*/, const auto& in, auto& out) const {
@@ -95,6 +124,25 @@ void add_pass_tests() {
   using core::CellBatches;
   using core::Combine;
   using core::EvaluationError;
+
+  tag("fn:ansatz::core::run_pass") / "reads ghost values where their owners have them"_test = []<class B>() {
+    const core::Context context{B()};
+    const FieldInPlace u;
+    Numbers<double> out{std::vector<double>(5)};
+    const auto result = core::run_pass(
+        context, CellBatches<4>({.begin = 0, .end = 5}),
+        [log = &u.log](const auto& batch, const auto& in, auto& local) {
+          const auto& [first, second] = in;
+          local[0] = first[0] + 100 * second[0];
+          if (batch[0] == 0) { log->emplace_back("loop"); }
+          return EvaluationError::none;
+        },
+        std::tuple{core::gather_from(u, PerCell()), core::gather_from(u, PerCell())},
+        core::scatter_into<Combine::add>(out, PerCell()));
+    expect(static_cast<bool>(result));
+    expect(that % out.numbers == std::vector<double>{101, 202, 303, 1010, 3030});
+    expect(that % u.log == std::vector{"start"sv, "wait"sv, "loop"sv, "end"sv});
+  } | std::tuple<Backends...>{};
 
   tag("fn:ansatz::core::run_pass") / "adds what neighboring cells contribute"_test = []<class B>() {
     const core::Context context{B()};
