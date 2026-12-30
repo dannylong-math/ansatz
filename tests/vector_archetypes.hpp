@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <span>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -167,16 +166,9 @@ class SmallVector : public ansatz::core::VectorOperators<SmallVector<T>>,
 
   SmallVector() = default;
 
+  static constexpr std::size_t size() { return 4; }
   T& operator[](std::size_t i) { return this->numbers[i]; }
   const T& operator[](std::size_t i) const { return this->numbers[i]; }
 };
 
 }  // namespace archetype
-
-template <>
-struct std::tuple_size<archetype::SmallVector<double>> : std::integral_constant<std::size_t, 4> {};
-template <>
-struct std::tuple_size<archetype::SmallVector<float>> : std::integral_constant<std::size_t, 4> {};
-template <>
-struct std::tuple_size<archetype::SmallVector<ansatz::core::Simd<double, 2>>>
-    : std::integral_constant<std::size_t, 4> {};

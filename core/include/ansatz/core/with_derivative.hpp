@@ -35,11 +35,11 @@
 #include <ansatz/core/annotations.hpp>
 #include <ansatz/core/derivatives.hpp>
 #include <ansatz/core/enzyme.hpp>
+#include <ansatz/core/static_size.hpp>
 
 #include <cassert>
 #include <concepts>
 #include <cstddef>
-#include <tuple>
 #include <type_traits>
 
 namespace ansatz::core {
@@ -79,11 +79,12 @@ template <PointValue V> void mark_point(const V& v) {
 // Number i of a plain number, which has one, or of an array.
 template <Number V> V& number_at(V& v, std::size_t /*i*/) { return v; }
 template <NumberArray V> auto& number_at(V& v, std::size_t i) { return v[i]; }
+// TODO: a `NumberMatrix` is not supported yet, and gives a compile error in `gradient`.
 template <PointValue V> constexpr std::size_t number_count() {
   if constexpr (Number<V>) {
     return 1;
   } else {
-    return std::tuple_size_v<V>;
+    return static_size<V>;
   }
 }
 

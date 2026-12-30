@@ -306,6 +306,17 @@ private:
   Lanes lanes_{};
 };
 
+namespace detail {
+
+template <class T> inline constexpr bool is_simd = false;
+template <class T, int N> inline constexpr bool is_simd<Simd<T, N>> = true;
+
+} // namespace detail
+
+/// A number that kernels calculate with: `float`, `double` or a `Simd` of them.
+template <class T>
+concept Number = std::same_as<T, float> || std::same_as<T, double> || detail::is_simd<T>;
+
 /// Chooses between two values in each lane, where a kernel for plain numbers would branch.
 ///
 /// Both values are calculated in any case.
