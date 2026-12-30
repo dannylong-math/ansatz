@@ -29,8 +29,8 @@ static_assert(core::Vector<linalg::Vector<double>>);
 static_assert(core::Vector<linalg::Vector<float>>);
 static_assert(core::DistributedVector<linalg::Vector<double>>);
 static_assert(core::DistributedVector<linalg::Vector<float>>);
-static_assert(core::Vector<linalg::BlockVector<linalg::Vector<double>>>);
-static_assert(core::Vector<linalg::BlockVector<linalg::Vector<float>>>);
+static_assert(core::DistributedVector<linalg::BlockVector<linalg::Vector<double>>>);
+static_assert(core::DistributedVector<linalg::BlockVector<linalg::Vector<float>>>);
 
 static_assert(core::SmallVector<linalg::SmallVector<double, 3>>);
 static_assert(core::SmallVector<linalg::SmallVector<float, 1>>);
