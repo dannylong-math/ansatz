@@ -131,7 +131,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
   tag("fn:ansatz::nonlin::NewtonSolver::solve") /
       "succeeds if the largest entry of the residual is small"_test = [] {
     constexpr double tolerance = 1e-3;
-    Newton newton(std::vector(100, 1 + 0.9 * tolerance), {.residual_tolerance = tolerance});
+    Newton newton(std::vector(100, 1 + 0.9 * tolerance), {.residual_tolerance = tolerance, .guess_tolerance = 1});
     Ones equation;
     expect(bool(newton.solver.solve(equation, newton.u)));
     expect(that % newton.solver.last_statistics().step == 0) << "although the norm is 9 times as large";
@@ -143,6 +143,47 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(approx(newton.u.values()[70], 1.0, tolerance));
   };
 
+  tag("fn:ansatz::nonlin::NewtonSettings::guess_tolerance") / "is stricter than the tolerance by default"_test = [] {
+    Ones equation;
+    for (const auto [factor, steps] : {std::pair(0.02, 1), std::pair(0.005, 0)}) {
+      Newton newton({1 + factor * 1e-3}, {.residual_tolerance = 1e-3});
+      expect(bool(newton.solver.solve(equation, newton.u)));
+      expect(that % newton.solver.last_statistics().step == steps) << "factor=" << factor;
+    }
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::min_linear_tolerance") /
+      "keeps linear systems from being solved too accurately"_test = [] {
+    Newton newton({5.0, 2.0});
+    CircleAndHyperbola equation;
+    const auto last_tolerance = [&](double least) {
+      nonlin::NewtonSolver solver({.residual_tolerance = 1e-2, .forcing_constant = 1e-6, .min_linear_tolerance = least},
+                                  newton.layout);
+      newton.registry.connect(solver);
+      OwnSolver own{.gmres = newton.gmres};
+      solver.add_linear_solver(own);
+      newton.set(newton.u, {5, 2});
+      expect(bool(solver.solve(equation, newton.u)));
+      return own.tolerances.back();
+    };
+    expect(that % last_tolerance(0.5) == 0.5 * 1e-2);
+    expect(that % last_tolerance(0) < 1e-6);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") /
+      "a linear solve that reduces nothing is a failure"_test = [] {
+    NoSolution equation;  // whose Jacobian is replaced by 0
+    struct Singular : NoSolution {
+      Evaluation jvp(const linalg::Vector<double>& /*u*/, const linalg::Vector<double>& /*v*/,
+                     linalg::Vector<double>& out) {
+        out.zero();
+        return core::ok();
+      }
+    } singular{equation};
+    Newton newton({0.0});
+    expect_error(newton.solver.solve(singular, newton.u), SolveError::linear_solve_failed);
+  };
+
   tag("fn:ansatz::nonlin::NewtonSettings::residual_tolerance") / "can be 0 for an exact solution"_test = [] {
     Newton newton({2.0}, {.residual_tolerance = 0});
     Ones equation;
@@ -151,12 +192,14 @@ const suite<"newton solver"> newton_solver_suite = [] {
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "the unit of an equation does not matter"_test = [] {
+    // The scale decides in which order GMRES finds the parts of a step, so solve for all of them.
+    const nonlin::NewtonSettings settings{.forcing_constant = 1e-3};
     CircleAndHyperbola plain;
-    Newton expected({5.0, 2.0});
+    Newton expected({5.0, 2.0}, settings);
     expect(bool(expected.solver.solve(plain, expected.u))) << fatal;
 
     CircleAndHyperbola in_small_unit{.unit = 1024 * 1024};
-    Newton newton({5.0, 2.0});
+    Newton newton({5.0, 2.0}, settings);
     auto scale = newton.create();
     newton.set(scale, {1.0 / in_small_unit.unit, 1.0});
     expect(bool(newton.solver.solve(in_small_unit, newton.u, {.residual = &scale}))) << fatal;
@@ -239,7 +282,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "says why the linear solver failed"_test = [] {
     CircleAndHyperbola equation;
-    Newton newton({5.0, 2.0}, {.forcing_constant = 1e-6}, {.max_iterations = 1});
+    Newton newton({5.0, 2.0}, {.forcing_constant = 1e-6, .require_linear_tolerance = true}, {.max_iterations = 1});
     const auto result = newton.solver.solve(equation, newton.u);
     expect_error(result, SolveError::linear_solve_failed);
     expect(result.error().message.contains("GMRES used all iterations")) << result.error().message;
@@ -249,6 +292,14 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(that % newton.solver.last_statistics().linear_iterations == 1);
     expect(that % newton.solver.last_statistics().jvp_evaluations ==
            newton.gmres.last_statistics().operator_applications);
+  };
+
+  tag("fn:ansatz::nonlin::NewtonSettings::require_linear_tolerance") /
+      "is off, so that a rough linear solution is used"_test = [] {
+    CircleAndHyperbola equation;
+    Newton newton({5.0, 2.0}, {.forcing_constant = 1e-6}, {.max_iterations = 1});
+    expect(bool(newton.solver.solve(equation, newton.u)));
+    expect(that % largest_residual(newton.u) < 1e-5);
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") /
@@ -380,7 +431,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::last_statistics") / "belong to the last solve"_test = [] {
-    Newton newton({5.0, 2.0});
+    Newton newton({5.0, 2.0}, {.guess_tolerance = 1});
     CircleAndHyperbola equation;
     expect(bool(newton.solver.solve(equation, newton.u)));
     expect(that % newton.solver.last_statistics().step > 0);
@@ -461,6 +512,8 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(throws<core::FatalError>([&] { create({.forcing_constant = 0}); }));
     expect(throws<core::FatalError>([&] { create({.forcing_constant = 1}); }));
     expect(throws<core::FatalError>([&] { create({.forcing_constant = nan}); }));
+    expect(throws<core::FatalError>([&] { create({.min_linear_tolerance = nan}); }));
+    expect(throws<core::FatalError>([&] { create({.guess_tolerance = -1}); }));
 
     Newton newton({2.0});
     Ones equation;

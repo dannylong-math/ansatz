@@ -123,7 +123,9 @@ enum class [[nodiscard]] SolveError : std::uint8_t {
   max_iterations, ///< The largest number of iterations was not enough.
   /// The last step was tiny, but the residual is still too large. The iteration makes no progress.
   step_too_small,
-  linear_solve_failed, ///< The linear solver did not reach its tolerance.
+  /// The linear solver did not reduce the linear residual at all, or missed its tolerance although
+  /// the settings require it.
+  linear_solve_failed,
   /// A function of the equation reported a failure, or the residual is not finite.
   evaluation_failed,
 };
