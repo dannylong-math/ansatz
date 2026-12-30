@@ -11,6 +11,8 @@
 #include <ansatz/linalg/ghosts.hpp>
 #include <ansatz/linalg/vector.hpp>
 
+#include "../pretended_nodes.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <vector>
@@ -18,7 +20,7 @@
 class Ring {
  public:
   using Serial = ansatz::core::backend::Serial;
-  using Mpi = ansatz::core::comm::Mpi;
+  using Mpi = PretendedNodes;
   using Layout = ansatz::linalg::Layout<Serial, Mpi>;
   template <class T>
   using Vector = ansatz::linalg::Vector<T, Serial, Mpi>;
@@ -26,9 +28,12 @@ class Ring {
   static constexpr int entries = 12;
   static constexpr int components = 2;
 
-  // `some_ranks_empty` leaves every rank with an odd number without entries.
-  explicit Ring(bool some_ranks_empty)
-      : step_(some_ranks_empty ? 2 : 1), parts_((size() + step_ - 1) / step_) {
+  // `some_ranks_empty` leaves every rank with an odd number without entries. `nodes` is on how many
+  // computers the ranks seem to be.
+  explicit Ring(bool some_ranks_empty,
+                ansatz::core::Sharing sharing = ansatz::core::Sharing::messages, int nodes = 1)
+      : context_(Serial(), Mpi(nodes)), sharing_(sharing), step_(some_ranks_empty ? 2 : 1),
+        parts_((size() + step_ - 1) / step_) {
     registry_.allocate();
   }
 
@@ -87,13 +92,15 @@ class Ring {
     return result;
   }
 
-  ansatz::core::Context<Serial, Mpi> context_{Serial(), Mpi()};
+  ansatz::core::Context<Serial, Mpi> context_;
+  ansatz::core::Sharing sharing_;
   int step_;   // from one rank with entries to the next one
   int parts_;  // how many ranks have entries
   ansatz::core::MemoryRegistry<Serial, Mpi> registry_{context_};
   Layout layout_{registry_.create_layout(
                      {.owned = static_cast<ansatz::core::LocalIndex>(owned(rank()).size()),
                       .ghost = static_cast<ansatz::core::LocalIndex>(ghosts(rank()).size()),
-                      .components = components}),
+                      .components = components},
+                     {.sharing = sharing_}),
                  neighbors()};
 };
