@@ -1,11 +1,19 @@
-// Systems of nonlinear equations for tests of solvers.
+// Systems of nonlinear equations for tests of solvers, and what they need to run on one rank.
 #pragma once
 
+#include <ansatz/core/context.hpp>
 #include <ansatz/core/error.hpp>
+#include <ansatz/core/index.hpp>
+#include <ansatz/core/memory.hpp>
 #include <ansatz/core/result.hpp>
+#include <ansatz/linalg/gmres.hpp>
+#include <ansatz/linalg/vector.hpp>
+#include <ansatz/nonlin/newton_solver.hpp>
 #include <ansatz/nonlin/nonlinear_solver.hpp>
 
+#include <cstddef>
 #include <ostream>
+#include <vector>
 
 namespace ansatz::nonlin {
 inline std::ostream& operator<<(std::ostream& out, SolveError error) {
@@ -50,4 +58,36 @@ struct CircleAndHyperbola {
 
   double unit = 1;
   Pair setup{};  // the state of the last jvp_setup, which jvp uses
+};
+
+// A state on one rank, a Newton solver for it, and GMRES for its linear systems.
+template <class T = double>
+struct Newton {
+  using Vector = ansatz::linalg::Vector<T>;
+
+  explicit Newton(const std::vector<T>& guess, const ansatz::nonlin::NewtonSettings& settings = {},
+                  const ansatz::linalg::GmresSettings& linear_settings = {.start_from_zero = true})
+      : layout(registry.create_layout(
+            {.owned = static_cast<ansatz::core::LocalIndex>(guess.size())})),
+        gmres(linear_settings, layout), solver(settings, layout) {
+    registry.connect(gmres);
+    registry.connect(solver);
+    solver.add_linear_solver(gmres);
+    registry.allocate();
+    set(u, guess);
+  }
+
+  static void set(Vector& vector, const std::vector<T>& numbers) {
+    for (std::size_t i = 0; i < numbers.size(); ++i) { vector.values()[i] = numbers[i]; }
+  }
+  [[nodiscard]] Vector create() const {
+    return layout.template create_vector<T>(ansatz::core::Lifetime::persistent);
+  }
+
+  ansatz::core::Context<> context;
+  ansatz::core::MemoryRegistry<> registry{context};
+  ansatz::linalg::Layout<> layout;
+  Vector u = create();
+  ansatz::linalg::Gmres<Vector> gmres;
+  ansatz::nonlin::NewtonSolver<Vector> solver;
 };
