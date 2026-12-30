@@ -31,6 +31,16 @@
 ///
 /// With `Simd`, each lane is a point of its own.
 ///
+/// In a loop over many points, take the derivative at each point, inside the body. The derivative of
+/// a function that runs a loop or a pass itself does not compile:
+///
+/// ```cpp
+/// return core::for_each(context, {0, points}, [=](core::LocalIndex i) {
+///   pressure_slope[i] = core::gradient([&](double T) { return pressure(rho[i], T); }, T[i]);
+///   return core::EvaluationError::none;
+/// });
+/// ```
+///
 /// Where a derivative is infinite, limit the argument with `max`. Choosing the result with
 /// `select` is not enough, and gives NaN, because the unused side is differentiated too:
 ///
