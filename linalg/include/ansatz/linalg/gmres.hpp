@@ -6,7 +6,8 @@
 /// registry.connect(solver); // the solver creates its vectors
 /// registry.allocate();
 ///
-/// auto result = solver.solve(a, b, x, 1e-8 * b.norm()); // a x = b
+/// auto result = solver.solve(a, b, x, 1e-8 * b.norm());                // a x = b
+/// result = solver.solve(a, preconditioner, b, x, 1e-8 * b.norm());
 /// ```
 #pragma once
 
@@ -46,6 +47,10 @@ struct GmresSettings {
   /// Whether `x` is set to 0 first. Otherwise it is the initial guess, whose residual takes one
   /// more application of the operator.
   bool start_from_zero = false;
+  /// Whether the preconditioner may change from one iteration to the next, as it does if it is an
+  /// iterative method itself. It takes one more vector for each iteration before a restart, but the
+  /// preconditioner is applied once less in each cycle.
+  bool flexible = true;
 };
 
 /// Solves \f$A x = b\f$ with the generalized minimal residual method (GMRES).
@@ -54,8 +59,14 @@ struct GmresSettings {
 /// each iteration, the method finds the solution with the smallest residual \f$\|b - A x\|\f$ among
 /// all combinations of the vectors that it has so far.
 ///
-/// Apart from those of the operator, each iteration sends two messages, whatever the number of
-/// vectors.
+/// A *preconditioner* \f$P^{-1}\f$ is an operator that roughly solves \f$P z = r\f$ for a \f$P\f$
+/// close to \f$A\f$. It is applied from the right, so the residual stays that of the system itself.
+/// By default, it can be a different one in each iteration, for example another iterative method.
+/// This form is called *flexible* GMRES. Set `GmresSettings::flexible` to `false` to save memory if
+/// the preconditioner is always the same linear operator.
+///
+/// Apart from those of the operator and the preconditioner, each iteration sends two messages,
+/// whatever the number of vectors.
 ///
 /// Norms are sums of squares. One below about 1e-162 counts as 0, and one above 1e154 as infinite.
 ///
@@ -93,12 +104,13 @@ public:
     };
     storage_ = std::make_unique<Storage>(
         Storage{.basis = layout_.template create_basis<T>(settings_.restart + 1),
+                .directions = create_directions(),
                 .w = create(),
                 .input = create(),
                 .correction = create()});
   }
 
-  /// Solves \f$A x = b\f$. All ranks call it together.
+  /// Solves \f$A x = b\f$ without a preconditioner. All ranks call it together.
   ///
   /// @param a The operator \f$A\f$.
   /// @param b The right-hand side.
@@ -115,7 +127,27 @@ public:
   ///   `ansatz::core::MemoryRegistry::allocate` was called.
   template <LinearOperator<V> A>
   core::Result<void, LinearSolveError> solve(A&& a, const V& b, V& x, double tolerance) {
-    return run(Problem<A>{a, b}, x, tolerance);
+    detail::NoPreconditioner none;
+    return run(Problem<A, detail::NoPreconditioner>{a, none, b}, x, tolerance);
+  }
+
+  /// Solves \f$A x = b\f$ with a preconditioner. All ranks call it together.
+  ///
+  /// @param a The operator \f$A\f$.
+  /// @param p The preconditioner. `p.apply(r, z)` sets `z` to \f$P^{-1} r\f$.
+  /// @param b The right-hand side.
+  /// @param[in,out] x The initial guess, which becomes the solution, or after a failure the best
+  ///   one that was found.
+  /// @param tolerance Largest norm of the residual \f$b - A x\f$ that counts as solved. The
+  ///   preconditioner does not change this norm.
+  /// @return A success if the residual of `x` is within the tolerance.
+  /// @throws core::FatalError if the tolerance is negative or NaN, or if the solver was not
+  ///   connected to the registry.
+  /// @pre `b` and `x` are different vectors with the layout of the solver, and
+  ///   `ansatz::core::MemoryRegistry::allocate` was called.
+  template <LinearOperator<V> A, LinearOperator<V> P>
+  core::Result<void, LinearSolveError> solve(A&& a, P&& p, const V& b, V& x, double tolerance) {
+    return run(Problem<A, P>{a, p, b}, x, tolerance);
   }
 
   /// What happened in the last solve, also if it failed.
@@ -131,17 +163,20 @@ private:
   using Basis = decltype(std::declval<const layout_type&>().template create_basis<T>(1));
 
   /// What to solve.
-  template <class A> struct Problem {
+  template <class A, class P> struct Problem {
     std::remove_reference_t<A>& a; ///< The operator.
+    std::remove_reference_t<P>& p; ///< The preconditioner, or `detail::NoPreconditioner`.
     const V& b;                    ///< The right-hand side.
   };
 
   /// Vectors to work with.
   struct Storage {
-    Basis basis;  ///< Orthogonal vectors of length 1.
+    Basis basis; ///< Orthogonal vectors of length 1.
+    /// What the preconditioner made of each, if it may change.
+    std::unique_ptr<Basis> directions;
     V w;          ///< The residual at the start of a cycle, then the next vector for the basis.
-    V input;      ///< A vector of the basis in the precision of the others.
-    V correction; ///< After a cycle, the new solution.
+    V input;      ///< What the preconditioner is applied to.
+    V correction; ///< What the operator is applied to. After a cycle, the new solution.
   };
 
   /// How far the iterations up to a restart are.
@@ -156,6 +191,14 @@ private:
       100 * std::max<double>(std::numeric_limits<T>::epsilon(),
                              std::numeric_limits<typename V::value_type>::epsilon());
 
+  /// Creates the vectors that only a changing preconditioner needs.
+  ///
+  /// @return The vectors, or null.
+  [[nodiscard]] std::unique_ptr<Basis> create_directions() const {
+    if (!settings_.flexible) return nullptr;
+    return std::make_unique<Basis>(layout_.template create_basis<T>(settings_.restart));
+  }
+
   /// Checks the settings before anything is created with them.
   ///
   /// @param settings The options.
@@ -167,14 +210,14 @@ private:
     return settings;
   }
 
-  /// Solves the system.
+  /// Solves the system with or without a preconditioner.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner and the right-hand side.
   /// @param x The initial guess, and the solution.
   /// @param tolerance Largest norm of the residual.
   /// @return Whether it was reached.
-  template <class A>
-  core::Result<void, LinearSolveError> run(const Problem<A>& problem, V& x, double tolerance) {
+  template <class A, class P>
+  core::Result<void, LinearSolveError> run(const Problem<A, P>& problem, V& x, double tolerance) {
     if (!storage_) core::fatal("GMRES has no memory: connect it to the registry before solve");
     if (!(tolerance >= 0)) core::fatal("the tolerance of GMRES has to be 0 or positive");
     statistics_ = {};
@@ -191,9 +234,9 @@ private:
       statistics_.residual_norm = norm; // that of x, which has not changed yet
       if (!cycle) return core::Failure(cycle.error());
       V& next = storage_->correction;
-      compute_correction();
+      Evaluation corrected = compute_correction(problem);
       next += x;
-      const auto next_norm = residual(problem, next);
+      const auto next_norm = residual(problem, next, std::move(corrected));
       if (!next_norm) return core::Failure(next_norm.error());
 
       // Less than this in a whole cycle would take forever. It may also be only rounding.
@@ -224,12 +267,12 @@ private:
 
   /// Iterates until the tolerance is reached or the basis is full.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner and the right-hand side.
   /// @param norm Norm of the residual, which is in `storage_->w`.
   /// @param tolerance Largest norm of the residual.
   /// @return How it ended.
-  template <class A>
-  core::Result<CycleState, LinearSolveError> run_cycle(const Problem<A>& problem, double norm,
+  template <class A, class P>
+  core::Result<CycleState, LinearSolveError> run_cycle(const Problem<A, P>& problem, double norm,
                                                      double tolerance) {
     V& w = storage_->w;
     Basis& basis = storage_->basis;
@@ -239,7 +282,7 @@ private:
     is_cut_short_ = remaining < settings_.restart;
     const auto columns = static_cast<std::size_t>(std::min(settings_.restart, remaining));
     for (std::size_t k = 0; k < columns; ++k) {
-      Evaluation evaluated = apply(problem, std::as_const(basis)[static_cast<int>(k)], w);
+      Evaluation evaluated = apply(problem, k, std::as_const(basis)[static_cast<int>(k)], w);
       const auto length = orthogonalize(k + 1, std::move(evaluated));
       if (!length) return core::Failure(length.error());
       const CycleState state = finish_step(k, tolerance);
@@ -273,15 +316,29 @@ private:
     return std::span(columns_).subspan(k * rows, k + 2);
   }
 
-  /// Computes \f$A v\f$.
+  /// Computes \f$A P^{-1} v\f$.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner and the right-hand side.
+  /// @param k The number of the direction to store, if the preconditioner may change.
   /// @param v The vector, which may have the precision of the basis.
   /// @param[out] w The result.
-  /// @return Whether the operator succeeded on this rank.
-  template <class A> Evaluation apply(const Problem<A>& problem, const auto& v, V& w) {
-    ++statistics_.operator_applications;
-    return problem.a.apply(*in_precision_of_vectors(&v), w);
+  /// @return Whether the operator and the preconditioner succeeded on this rank.
+  template <class A, class P>
+  Evaluation apply(const Problem<A, P>& problem, std::size_t k, const auto& v, V& w) {
+    V& direction = storage_->correction;
+    const V& input = *in_precision_of_vectors(&v);
+    const auto apply_operator = [&](const V& to) {
+      ++statistics_.operator_applications;
+      return problem.a.apply(to, w);
+    };
+    if constexpr (detail::is_preconditioner<P>) {
+      ++statistics_.preconditioner_applications;
+      Evaluation evaluated = problem.p.apply(input, direction);
+      if (settings_.flexible) storage_->directions->set(static_cast<int>(k), 1, direction);
+      return std::move(evaluated).and_also([&] { return apply_operator(direction); });
+    } else {
+      return apply_operator(input);
+    }
   }
 
   /// Converts a vector of the basis, if it has another precision than the others.
@@ -339,33 +396,52 @@ private:
   }
 
   /// Computes what the last cycle adds to the solution, in `storage_->correction`.
-  void compute_correction() {
+  ///
+  /// @param problem The operator, the preconditioner and the right-hand side.
+  /// @return Whether it succeeded on this rank.
+  template <class A, class P> Evaluation compute_correction(const Problem<A, P>& problem) {
     const std::span factors = std::span(numbers_).first(least_squares_.size());
     least_squares_.solve(factors);
-    storage_->correction.zero();
-    storage_->correction.add_scaled_basis(factors, std::as_const(storage_->basis));
+    V& correction = storage_->correction;
+    correction.zero();
+    if constexpr (detail::is_preconditioner<P>) {
+      if (settings_.flexible) {
+        correction.add_scaled_basis(factors, std::as_const(*storage_->directions));
+        return core::ok();
+      }
+      V& input = storage_->input;
+      input.zero();
+      input.add_scaled_basis(factors, std::as_const(storage_->basis));
+      ++statistics_.preconditioner_applications;
+      return problem.p.apply(std::as_const(input), correction);
+    } else {
+      correction.add_scaled_basis(factors, std::as_const(storage_->basis));
+      return core::ok();
+    }
   }
 
   /// Computes the residual \f$b - A x\f$, in `storage_->w`.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner and the right-hand side.
   /// @param x The solution.
+  /// @param before Whether this rank could compute `x`.
   /// @return The norm of the residual.
-  template <class A>
-  core::Result<double, LinearSolveError> residual(const Problem<A>& problem, const V& x) {
+  template <class A, class P>
+  core::Result<double, LinearSolveError> residual(const Problem<A, P>& problem, const V& x,
+                                                  Evaluation before = core::ok()) {
     ++statistics_.operator_applications;
     V& w = storage_->w;
-    Evaluation evaluated = problem.a.apply(x, w);
+    Evaluation evaluated = std::move(before).and_also([&] { return problem.a.apply(x, w); });
     w = problem.b - w;
     return norm_of_residual(std::move(evaluated));
   }
 
   /// Computes the residual for \f$x = 0\f$, in `storage_->w`.
   ///
-  /// @param problem The operator and the right-hand side.
+  /// @param problem The operator, the preconditioner and the right-hand side.
   /// @return The norm of the residual.
-  template <class A>
-  core::Result<double, LinearSolveError> residual_of_zero(const Problem<A>& problem) {
+  template <class A, class P>
+  core::Result<double, LinearSolveError> residual_of_zero(const Problem<A, P>& problem) {
     V& w = storage_->w;
     w = problem.b;
     return norm_of_residual(core::ok());

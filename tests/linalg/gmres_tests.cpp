@@ -331,6 +331,126 @@ const suite<"gmres"> gmres_suite = [] {
     expect(that % second.matrix.applications == 2) << "it stops at once";
   };
 
+  tag("fn:ansatz::linalg::Gmres::solve") / "a preconditioner acts from the right"_test = [] {
+    System system(4);
+    linalg::Gmres solver({}, system.layout);
+    system.connect(solver);
+    system.set(system.b, {1, 2, 3, 4});
+    Matrix a = diagonal({1, 10, 100, 1000});
+    Matrix inverse = diagonal({1, 0.1, 0.01, 0.001});
+    constexpr double tolerance = 1e-13;
+    expect(bool(solver.solve(a, inverse, system.b, system.x, tolerance)));
+    expect(that % solver.last_statistics().step == 1);
+    expect(that % solver.last_statistics().preconditioner_applications == inverse.applications);
+    expect(approx(system.x.values()[3], 0.004, tolerance));
+
+    // Half of the inverse changes nothing, but would change the residual from the left.
+    Matrix halves = diagonal({0.5, 0.05, 0.005, 0.0005});
+    system.x.zero();
+    expect(bool(solver.solve(a, halves, system.b, system.x, tolerance)));
+    expect(approx(solver.last_statistics().initial_residual_norm, std::sqrt(30.0), tolerance));
+    expect(that % a.residual(system.b, system.x) <= tolerance);
+  };
+
+  tag("fn:ansatz::linalg::Gmres::solve") / "a failure of the preconditioner ends the solve"_test = [] {
+    System system(4);
+    linalg::Gmres solver({.max_iterations = 2, .flexible = false}, system.layout);
+    system.connect(solver);
+    system.set(system.b, {1, 2, 3, 4});
+    for (const int failing : {1, 2, 3}) {
+      Matrix a = transport(4);
+      FailsAt p{.matrix = diagonal({1, 2, 1, 2}), .failing = failing};
+      expect_error(solver.solve(a, p, system.b, system.x, 1e-10), LinearSolveError::evaluation_failed);
+      expect(that % system.solution() == std::vector<double>(4)) << "failing=" << failing;
+    }
+  };
+
+  tag("fn:ansatz::linalg::GmresSettings::flexible") / "allows a preconditioner that changes"_test = [] {
+    // Good for one half of the unknowns, then for the other.
+    struct Alternating {
+      Matrix matrix;
+      Evaluation apply(const Vector& x, Vector& y) {
+        const int turn = matrix.applications++ % 2;
+        for (std::size_t i = 0; i < x.values().size(); ++i) {
+          const bool is_good = static_cast<int>(i) % 2 == turn;
+          y.values()[i] = x.values()[i] * (is_good ? matrix.rows[i][i] : 0.1);
+        }
+        return core::ok();
+      }
+    };
+    std::vector<double> eigenvalues(20);
+    std::vector<double> inverses(20);
+    for (std::size_t i = 0; i < 20; ++i) {
+      eigenvalues[i] = 1 + static_cast<double>(i);
+      inverses[i] = 1 / eigenvalues[i];
+    }
+    System system(20);
+    Matrix a = diagonal(eigenvalues);
+    std::ranges::fill(system.b.values(), 1.0);
+    constexpr double tolerance = 1e-9;
+    linalg::Gmres solver({}, system.layout);
+    system.connect(solver);
+    Alternating p{diagonal(inverses)};
+    expect(bool(solver.solve(a, p, system.b, system.x, tolerance))) << "flexible is the default";
+    expect(that % a.residual(system.b, system.x) <= tolerance);
+    expect(that % solver.last_statistics().restarts == 0) << "what it expected was true";
+    expect(that % p.matrix.applications == solver.last_statistics().step);
+
+    linalg::Gmres plain({.flexible = false}, system.layout);
+    system.connect(plain);
+    system.x.zero();
+    p.matrix.applications = 0;
+    const auto result = plain.solve(a, p, system.b, system.x, tolerance);
+    expect(not result or plain.last_statistics().restarts > 0) << "the other form needs the same one";
+    expect(approx(plain.last_statistics().residual_norm, a.residual(system.b, system.x), 1e-12))
+        << "it does not claim more than it has";
+  };
+
+  tag("fn:ansatz::linalg::Gmres::solve") / "x never gets worse"_test = [] {
+    // The last call, which computes the correction, does something else than those before.
+    struct Unreliable {
+      int applications = 0;
+      Evaluation apply(const Vector& x, Vector& y) {
+        y = (++applications == 3 ? -100.0 : 1.0) * x;
+        return core::ok();
+      }
+    };
+    System system(5);
+    linalg::Gmres solver({.restart = 2, .flexible = false}, system.layout);
+    system.connect(solver);
+    system.set(system.b, {1, 2, 3, 4, 5});
+    system.set(system.x, {1, 1, 1, 1, 1});
+    Matrix a = transport(5);
+    expect_error(solver.solve(a, Unreliable(), system.b, system.x, 1e-10), LinearSolveError::stagnation);
+    expect(that % system.solution() == std::vector(5, 1.0));
+    expect(that % solver.last_statistics().residual_norm ==
+           solver.last_statistics().initial_residual_norm);
+  };
+
+  tag("fn:ansatz::linalg::GmresSettings::flexible") /
+      "changes nothing if the preconditioner stays the same"_test = [] {
+    System system(20);
+    Matrix a = transport(20);
+    std::vector<double> numbers(20);
+    for (std::size_t i = 0; i < 20; ++i) { numbers[i] = 1 / (2 + static_cast<double>(i % 3)); }
+    std::ranges::fill(system.b.values(), 1.0);
+    std::vector<std::vector<double>> solutions;
+    std::vector<int> steps;
+    for (const bool flexible : {false, true}) {
+      Matrix p = diagonal(numbers);
+      linalg::Gmres solver({.flexible = flexible}, system.layout);
+      system.connect(solver);
+      system.x.zero();
+      expect(bool(solver.solve(a, p, system.b, system.x, 1e-8)));
+      solutions.push_back(system.solution());
+      steps.push_back(solver.last_statistics().step);
+      expect(that % p.applications == steps.back() + (flexible ? 0 : 1));
+      expect(that % solver.last_statistics().preconditioner_applications == p.applications);
+    }
+    expect(that % steps[0] == steps[1]);
+    for (std::size_t i = 0; i < 20; ++i) { expect(approx(solutions[0][i], solutions[1][i], 1e-12)); }
+  };
+
   tag("fn:ansatz::linalg::Gmres") / "vectors of float"_test = [] {
     System<float> system(20);
     linalg::Gmres<linalg::Vector<float>> solver({}, system.layout);
@@ -400,6 +520,8 @@ const suite<"gmres"> gmres_suite = [] {
     solver.create_storage(layout);
     constexpr double tolerance = 1e-14;
     expect(bool(solver.solve(Doubles(), b, x, tolerance)));
+    x.zero();
+    expect(bool(solver.solve(Doubles(), Doubles(), b, x, tolerance)));
     expect(approx(x.numbers[3], 4.0, tolerance));
   };
 
@@ -409,8 +531,9 @@ const suite<"gmres"> gmres_suite = [] {
     system.connect(solver);
     std::ranges::fill(system.b.values(), 1.0);
     Matrix a = transport(50);
+    Matrix p = diagonal(std::vector(50, 0.5));
     expect(that % count_allocations([&] {
-      expect(bool(solver.solve(a, system.b, system.x, 1e-10)));
+      expect(bool(solver.solve(a, p, system.b, system.x, 1e-10)));
     }) == 0);
   };
 

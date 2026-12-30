@@ -88,6 +88,21 @@ struct Row {
   int applications = 0;
 };
 
+// A preconditioner without messages. It fails on the last rank only.
+struct Halves {
+  Evaluation apply(const Vector& x, Vector& y) {
+    y = 0.5 * x;
+    if (++applications == failing && is_last_rank) {
+      return core::recoverable(core::EvaluationError::invalid_state, "no density");
+    }
+    return core::ok();
+  }
+
+  bool is_last_rank;
+  int failing;
+  int applications = 0;
+};
+
 struct Problem {
   Problem() {
     registry.allocate();
@@ -188,6 +203,23 @@ const suite<"gmres on several ranks"> gmres_ranks_suite = [] {
       expect(message.contains(has_failed ? "no density" : "on rank")) << message;
     }
   };
+
+  tag("fn:ansatz::linalg::Gmres::solve") /
+      "a preconditioner that fails on one rank stops all of them"_test = [](bool flexible) {
+    // Without `flexible`, the last call computes the solution from the basis of 5 vectors.
+    for (const int failing : {1, 3, flexible ? 5 : 6}) {
+      Problem problem;
+      linalg::Gmres solver({.restart = 5, .flexible = flexible}, problem.layout);
+      problem.registry.connect(solver);
+      Halves p{.is_last_rank = problem.row.rank + 1 == problem.row.size, .failing = failing};
+      const auto result = solver.solve(problem.row, p, problem.b, problem.x, 1e-10);
+      expect(not result) << fatal;
+      expect(that % result.error().error_code == LinearSolveError::evaluation_failed);
+      expect(that % p.applications == failing);
+      // The other ranks wait for the messages of the operator, so this one sends them as well.
+      expect(that % problem.row.applications == failing + 1) << "failing=" << failing;
+    }
+  } | std::vector{false, true};
 
   tag("fn:ansatz::linalg::Gmres::solve") / "NaN on one rank is a breakdown on all"_test = [] {
     Problem problem;

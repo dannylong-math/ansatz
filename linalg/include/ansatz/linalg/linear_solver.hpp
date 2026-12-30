@@ -119,4 +119,13 @@ struct LinearSolveStatistics {
   double residual_norm = 0;
 };
 
+namespace detail {
+
+// Stands for the preconditioner in a solve without one.
+struct NoPreconditioner {};
+
+template <class P>
+inline constexpr bool is_preconditioner = !std::same_as<std::remove_cvref_t<P>, NoPreconditioner>;
+
+} // namespace detail
 } // namespace ansatz::linalg
