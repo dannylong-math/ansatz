@@ -52,7 +52,7 @@ public:
   explicit Simulation(core::GlobalIndex cells_per_side)
       : cells_(context_.communication(), {.cells = {cells_per_side, cells_per_side}}) {}
 
-  // Where node i of a cell is, or any point given on the line from 0 to 1 in each direction.
+  // Where a point is that is given on the line from 0 to 1 in each direction.
   [[nodiscard]] Point position(core::LocalIndex cell, const Point& in_cell) const {
     Point x = cells_.lower_corner(cell);
     for (std::size_t d = 0; d < 2; ++d) { x[d] += in_cell[d] * cells_.cell_size()[d]; }
@@ -60,9 +60,7 @@ public:
   }
 
   void set(const auto& function) {
-    for_each_node([&](core::LocalIndex cell, int i, const Point& in_cell, double /*mass*/) {
-      value(cell, i) = function(position(cell, in_cell));
-    });
+    for_each_node([&](double& u, const Point& x) { u = function(x); });
   }
 
   void run(double end_time, double time_step) {
@@ -76,10 +74,20 @@ public:
   // The integral of the state with the rule of the nodes, which is exact for order 1 and 2: the
   // trapezoidal rule and that of Simpson.
   [[nodiscard]] double total() {
+    constexpr auto line_weights = [] {
+      if constexpr (M::order == 1) {
+        return std::array{1. / 2, 1. / 2};
+      } else {
+        return std::array{1. / 6, 4. / 6, 1. / 6};
+      }
+    }();
     double sum = 0;
-    for_each_node([&](core::LocalIndex cell, int i, const Point& /*in_cell*/, double mass) {
-      sum += mass * value(cell, i);
-    });
+    for (core::LocalIndex cell = 0; cell < cells_.owned_cells().end; ++cell) {
+      for (std::size_t i = 0; i < M::line_nodes * M::line_nodes; ++i) {
+        const double weight = line_weights[i % M::line_nodes] * line_weights[i / M::line_nodes];
+        sum += weight * cell_volume() * value(cell, static_cast<int>(i));
+      }
+    }
     return sum;
   }
 
@@ -110,9 +118,8 @@ public:
   // The largest error at a node.
   [[nodiscard]] double largest_error(const auto& exact) {
     double largest = 0;
-    for_each_node([&](core::LocalIndex cell, int i, const Point& in_cell, double /*mass*/) {
-      largest = std::max(largest, std::abs(value(cell, i) - exact(position(cell, in_cell))));
-    });
+    for_each_node(
+        [&](double u, const Point& x) { largest = std::max(largest, std::abs(u - exact(x))); });
     return largest;
   }
 
@@ -135,21 +142,11 @@ private:
     return u_.values()[static_cast<std::size_t>(space_.index_map()(cell, i))];
   }
 
-  void for_each_node(const auto& function) const {
-    constexpr auto line_weights = [] {
-      if constexpr (M::order == 1) {
-        return std::array{1. / 2, 1. / 2};
-      } else {
-        return std::array{1. / 6, 4. / 6, 1. / 6};
-      }
-    }();
-    for (core::LocalIndex cell = 0; cell < cells_.owned_cells().end; ++cell) {
-      for (std::size_t i = 0; i < M::line_nodes * M::line_nodes; ++i) {
-        const std::size_t x = i % M::line_nodes;
-        const std::size_t y = i / M::line_nodes;
-        const Point in_cell{static_cast<double>(x) / M::order, static_cast<double>(y) / M::order};
-        function(cell, static_cast<int>(i), in_cell, line_weights[x] * line_weights[y] * cell_volume());
-      }
+  // Calls function(value, position) for each node.
+  void for_each_node(const auto& function) {
+    const auto coordinates = space_.node_coordinates(cells_, M::Basis::nodes());
+    for (core::LocalIndex node = 0; node < space_.shape().owned; ++node) {
+      function(u_.values()[static_cast<std::size_t>(node)], coordinates(node));
     }
   }
 

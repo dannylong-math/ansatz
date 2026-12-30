@@ -90,9 +90,9 @@ class CellNodes {
     if (Nodes::end_nodes > 0) groups[next] = {.nodes = Nodes::end_nodes, .offset = 1};
     return groups;
   }();
-  static constexpr int line_nodes = 2 * Nodes::end_nodes + Nodes::inner_nodes;
 
 public:
+  static constexpr int line_nodes = 2 * Nodes::end_nodes + Nodes::inner_nodes;
   static constexpr int node_count = power(line_nodes, Dimension);
   static constexpr int group_count = power(line_group_count, Dimension);
   // Each cell numbers the nodes inside and at its lower ends. The others belong to its neighbors.
@@ -147,6 +147,23 @@ public:
         all[i].place += place_stride * place;
         group_stride *= line_group_count;
         place_stride *= line_groups[line].nodes;
+      }
+    }
+    return all;
+  }();
+
+  // Where the nodes that a cell numbers are on the line in each direction, in the order of their
+  // unknowns.
+  static constexpr auto numbered_nodes = [] {
+    std::array<PerDirection<int, Dimension>, static_cast<std::size_t>(numbered_by_cell)> all{};
+    for (std::size_t i = 0; i != nodes.size(); ++i) {
+      const auto g = static_cast<std::size_t>(nodes[i].group);
+      if (groups[g].there != nodes[i].group) continue; // numbered by a neighbor
+      const int number = groups[g].first + nodes[i].place;
+      int rest = static_cast<int>(i);
+      for (int& place : all[static_cast<std::size_t>(number)]) {
+        place = rest % line_nodes;
+        rest /= line_nodes;
       }
     }
     return all;
@@ -282,6 +299,62 @@ public:
     std::span<const core::LocalIndex> first_; ///< The first value of each group of each cell.
   };
 
+  /// Tells where the nodes of this rank are. A loop on a backend can copy and call it.
+  ///
+  /// It does not refer to the space or the mesh, so it can live longer than both.
+  class NodeCoordinates {
+  public:
+    /// The place of a node.
+    ///
+    /// @param unknown Number of an unknown that this rank owns. In a field with several components,
+    ///   its first value is number `unknown * Components`.
+    /// @return The coordinates. Nodes at the upper end of the periodic box are those at its lower
+    ///   end, and have the coordinates of the latter. They do not depend on the number of ranks.
+    /// @pre This rank owns the unknown.
+    [[nodiscard]] ANSATZ_FUNCTION PerDirection<double, Dimension>
+    operator()(core::LocalIndex unknown) const {
+      assert(unknown >= 0 && unknown < owned_ && "only owned unknowns have coordinates");
+      core::LocalIndex cell = unknown / Cell::numbered_by_cell;
+      const auto& places =
+          Cell::numbered_nodes[static_cast<std::size_t>(unknown % Cell::numbered_by_cell)];
+      PerDirection<double, Dimension> x{};
+      for (std::size_t d = 0; d < x.size(); ++d) {
+        const auto position = static_cast<double>(first_[d] + cell % extent_[d]);
+        cell /= extent_[d];
+        const double cells = position + line_[static_cast<std::size_t>(places[d])];
+        x[d] = box_.lower[d] +
+               cells / static_cast<double>(box_.cells[d]) * (box_.upper[d] - box_.lower[d]);
+      }
+      return x;
+    }
+
+  private:
+    friend class FunctionSpace;
+
+    /// Copies what it needs.
+    ///
+    /// @param mesh The cells.
+    /// @param nodes Where the nodes are on a line from 0 to 1.
+    NodeCoordinates(const CartesianMesh<Dimension>& mesh, const auto& nodes)
+        : box_(mesh.box()), owned_(mesh.owned_cells().end * Cell::numbered_by_cell) {
+      for (std::size_t i = 0; i < line_.size(); ++i) line_[i] = nodes[i];
+      extent_.fill(1);
+      if (owned_ == 0) return;
+      // The cells of a rank are a block, whose corners are its first and last cell.
+      first_ = mesh.position(0);
+      const auto last = mesh.position(mesh.owned_cells().end - 1);
+      for (std::size_t d = 0; d < first_.size(); ++d) {
+        extent_[d] = static_cast<core::LocalIndex>(last[d] - first_[d] + 1);
+      }
+    }
+
+    CartesianBox<Dimension> box_;                                ///< What the mesh covers.
+    core::LocalIndex owned_;                                     ///< Number of unknowns.
+    PerDirection<core::GlobalIndex, Dimension> first_{};         ///< The first cell of this rank.
+    PerDirection<core::LocalIndex, Dimension> extent_{};         ///< How many cells it has.
+    std::array<double, std::size_t{Cell::line_nodes}> line_{};   ///< The nodes on a line.
+  };
+
   /// Numbers the unknowns.
   ///
   /// All ranks create the space with the same mesh. They do not communicate for it.
@@ -344,6 +417,38 @@ public:
 
   /// Not possible for a space that ends at once, as the map refers to it.
   void index_map() const&& = delete;
+
+  /// Where the nodes are, for example to start with a function of the position.
+  ///
+  /// ```cpp
+  /// const auto coordinates = space.node_coordinates(mesh, std::array{0.0, 0.5, 1.0});
+  /// for (core::LocalIndex i = 0; i < space.shape().owned; ++i) {
+  ///   const auto [x, y] = coordinates(i);
+  ///   values[i] = std::sin(x) * y;
+  /// }
+  /// ```
+  ///
+  /// The space knows how many nodes there are, but not where, as this depends on the basis. The
+  /// bases of `ansatz::tensor` have a function `nodes()` for this.
+  ///
+  /// Each node appears once, on the rank that owns it. For ghosts, refresh the field afterwards.
+  ///
+  /// @param mesh The mesh with which this space was created.
+  /// @param nodes The nodes along one direction of a cell that goes from 0 to 1, in increasing
+  ///   order, those at the ends included. It has `size()` and `[]`, like a `std::array`.
+  /// @return A function object that takes the number of an unknown.
+  /// @throws FatalError if the number of nodes is wrong, or if the mesh has another number of cells
+  ///   on this rank.
+  [[nodiscard]] NodeCoordinates node_coordinates(const CartesianMesh<Dimension>& mesh,
+                                                 const auto& nodes) const {
+    if (nodes.size() != std::size_t{Cell::line_nodes}) {
+      core::fatal("the coordinates of nodes need as many nodes on a line as the space has");
+    }
+    if (mesh.owned_cells().end != cell_count_) {
+      core::fatal("the coordinates of nodes need the mesh with which the space was created");
+    }
+    return NodeCoordinates(mesh, nodes);
+  }
 
   /// Cells to compute at once, for `ansatz::core::run_pass`.
   ///
