@@ -53,6 +53,8 @@ template <core::Number Real, int Dimension> struct AdvectionDiffusionFlux {
   using Input = Fields::Input;
   /// The flux at a point.
   using Output = Fields::Output;
+  /// Products with the Jacobian do not need the state.
+  static constexpr bool is_linear = true;
 
   linalg::SmallVector<Real, static_cast<std::size_t>(Dimension)> velocity; ///< The velocity.
   Real diffusivity;                                                       ///< The diffusivity.
@@ -158,6 +160,12 @@ public:
         cell_pass<core::Combine::add>(ImplicitFluxKernel<Evaluator, Flux>{evaluator_, flux_},
                                       reads(field::state, field::time_derivative), field::output));
   }
+
+  /// The steps that multiply with the Jacobian of the implicit residual. A program that uses them
+  /// links to the CMake target `ansatz::derivatives`.
+  ///
+  /// @return One pass.
+  [[nodiscard]] auto jvp_steps() const { return std::tuple(flux_jvp_pass(evaluator_, flux_)); }
 
 private:
   using Real = core::Simd<T, Lanes>; ///< One number for each cell of a batch.
