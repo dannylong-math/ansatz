@@ -103,11 +103,13 @@ public:
   /// @param u The state, of which this object keeps a copy.
   /// @param u_dot Its time derivative, likewise.
   /// @return A success, or the first failure on this rank.
+  /// @throws core::FatalError if this object was not connected to the registry.
   /// @pre The registry has allocated the vectors.
   result_type update_state(double t, const vector_type& u, const vector_type& u_dot) {
+    Vectors& vectors = jacobian_.connected_vectors();
     jacobian_.time = t;
-    jacobian_.vectors->state = u;
-    jacobian_.vectors->time_derivative = u_dot;
+    vectors.state = u;
+    vectors.time_derivative = u_dot;
     return jacobian_.simpler->jvp_setup()(t, u, u_dot);
   }
 
@@ -143,15 +145,26 @@ private:
     double time = 0;                  ///< The time of the state.
     double shift = 0;                 ///< How the time derivative follows from the state.
 
+    /// Vectors of this object.
+    ///
+    /// @return The vectors.
+    /// @throws core::FatalError if there are none yet.
+    Vectors& connected_vectors() {
+      if (!vectors) {
+        core::fatal("a preconditioner has no memory: connect it to the registry before use");
+      }
+      return *vectors;
+    }
+
     /// Multiplies with a vector.
     ///
     /// @param v The vector.
     /// @param[out] out The product.
     /// @return What the product of the residual returns.
     result_type apply(const vector_type& v, vector_type& out) {
-      vectors->shifted = static_cast<value_type>(shift) * v;
-      return simpler->jvp()(time, vectors->state, vectors->time_derivative, v, vectors->shifted,
-                            out);
+      auto& [state, time_derivative, shifted] = connected_vectors();
+      shifted = static_cast<value_type>(shift) * v;
+      return simpler->jvp()(time, state, time_derivative, v, shifted, out);
     }
   };
 
