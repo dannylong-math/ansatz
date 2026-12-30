@@ -4,10 +4,34 @@
 
 #include <ansatz/core/error.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numbers>
+
 namespace ansatz::nonlin {
 
-/// The options of `NewtonSolver`. The defaults of both tolerances are meant for `double`, so set
-/// larger ones for vectors of `float`.
+/// How accurately Newton's method solves the linear system of each step.
+///
+/// The *forcing term* is the largest norm of the linear residual, as a fraction of the norm of the
+/// residual of the equation. Far from the solution, an accurate step is wasted work. The two choices
+/// that adapt are those of Eisenstat and Walker, "Choosing the forcing terms in an inexact Newton
+/// method", 1996.
+enum class Forcing : std::uint8_t {
+  /// How far the last residual was from what the linear system promised. It costs one more
+  /// application of the Jacobian in each step.
+  choice_1,
+  /// \f$\gamma (\lvert G_k \rvert / \lvert G_{k-1} \rvert)^\alpha\f$, which is small if the last step
+  /// reduced the residual a lot. See `NewtonSettings::forcing_gamma` and
+  /// `NewtonSettings::forcing_alpha`.
+  choice_2,
+  constant, ///< Always `NewtonSettings::forcing_constant`.
+};
+
+/// The options of `NewtonSolver`. The defaults are those of KINSOL, the nonlinear solver of
+/// SUNDIALS. Those of both tolerances are meant for `double`, so set larger ones for vectors of
+/// `float`.
 struct NewtonSettings {
   /// Largest entry of the scaled residual that counts as solved. The default is the cube root of
   /// the rounding error of `double`.
@@ -20,9 +44,15 @@ struct NewtonSettings {
   double step_tolerance = 3.666852862501022e-11;
   int max_iterations = 200; ///< Most steps in one solve.
 
-  /// How accurately the linear system of each step is solved: the largest norm of its residual, as
-  /// a fraction of the norm of the residual of the equation. Both norms are scaled 2-norms.
-  double forcing_constant = 0.1;
+  Forcing forcing = Forcing::choice_1; ///< How accurately the linear systems are solved.
+  double forcing_constant = 0.1;       ///< The forcing term. Only for `Forcing::constant`.
+  double forcing_gamma = 0.9;      ///< The factor \f$\gamma\f$. Only for `Forcing::choice_2`.
+  double forcing_alpha = 2;        ///< The exponent \f$\alpha\f$. Only for `Forcing::choice_2`.
+  double first_forcing_term = 0.5; ///< For the first step, unless the forcing term is constant.
+  /// Smallest forcing term, unless it is constant.
+  double min_forcing_term = 1e-4;
+  /// Largest forcing term, unless it is constant.
+  double max_forcing_term = 0.9;
   /// Linear systems are not solved more accurately than this fraction of `residual_tolerance`, as
   /// that would not help. 0 for no such limit.
   double min_linear_tolerance = 0.01;
@@ -43,10 +73,40 @@ inline NewtonSettings checked(const NewtonSettings& s) {
     core::fatal("the tolerances of Newton's method have to be 0 or positive");
   }
   if (s.max_iterations < 1) core::fatal("Newton's method needs at least one iteration");
-  if (!(s.forcing_constant > 0 && s.forcing_constant < 1)) {
+  const auto is_fraction = [](double x) { return x > 0 && x < 1; };
+  if (!is_fraction(s.forcing_constant)) {
     core::fatal("the forcing constant of Newton's method has to be between 0 and 1");
   }
+  if (!is_fraction(s.first_forcing_term) || !is_fraction(s.min_forcing_term) ||
+      !is_fraction(s.max_forcing_term) || !(s.min_forcing_term <= s.max_forcing_term)) {
+    core::fatal("the limits of the forcing term and its first value have to be between 0 and 1");
+  }
+  if (!(s.forcing_gamma > 0 && s.forcing_gamma <= 1) ||
+      !(s.forcing_alpha > 1 && s.forcing_alpha <= 2)) {
+    core::fatal("the forcing term needs a gamma above 0 and up to 1, and an alpha above 1 and up "
+                "to 2");
+  }
   return s;
+}
+
+[[nodiscard]] inline double first_forcing_term(const NewtonSettings& s) {
+  return s.forcing == Forcing::constant ? s.forcing_constant : s.first_forcing_term;
+}
+
+// The forcing term after a step. `ratio` is the norm of the new residual relative to the last one,
+// and `predicted_ratio` the same for the residual of the linear system.
+[[nodiscard]] inline double next_forcing_term(const NewtonSettings& s, double last, double ratio,
+                                              double predicted_ratio) {
+  if (s.forcing == Forcing::constant) return s.forcing_constant;
+  const bool is_first = s.forcing == Forcing::choice_1;
+  const double next = is_first ? std::abs(ratio - predicted_ratio)
+                               : s.forcing_gamma * std::pow(ratio, s.forcing_alpha);
+  // It must not fall too fast by accident, unless it is small already.
+  const double least = is_first ? std::pow(last, std::numbers::phi)
+                                : s.forcing_gamma * std::pow(last, s.forcing_alpha);
+  constexpr double small = 0.1;
+  return std::clamp(least < small ? next : std::max(next, least), s.min_forcing_term,
+                    s.max_forcing_term);
 }
 
 } // namespace detail

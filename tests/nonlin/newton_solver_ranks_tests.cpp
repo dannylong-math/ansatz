@@ -154,7 +154,7 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
     expect(approx(statistics.relative_step, alone.solver.last_statistics().relative_step, 1e-12));
   };
 
-  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "sends four messages for each step"_test = [] {
+  tag("fn:ansatz::nonlin::NewtonSolver::solve") / "sends five messages for each step"_test = [] {
     Problem<Recording> problem;
     const auto& log = *problem.context.communication().log;
     const std::size_t before = log.reductions.size();
@@ -164,18 +164,24 @@ const suite<"newton solver on several ranks"> newton_solver_ranks_suite = [] {
     const int of_gmres = 2 * statistics.linear_iterations + 2 * statistics.step;
     const int of_guess = 2;
     expect(that % (log.reductions.size() - before) ==
-           static_cast<std::size_t>(4 * statistics.step + of_guess + of_gmres));
+           static_cast<std::size_t>(5 * statistics.step + of_guess + of_gmres));
   };
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "a failure on one rank ends the solve on all"_test =
       [](Function function) {
-    for (const int call : {1, 2, 3}) {
+    // At each call in turn, until there are no more.
+    for (int call = 1;; ++call) {
       Problem<Recording> problem;
       const bool is_last = problem.chain.rank + 1 == problem.chain.size;
       FailsAt<Chain> equation{
           .equation = problem.chain, .function = function, .failing_call = call, .is_failing = is_last};
       const auto result = problem.solver.solve(equation, problem.u);
-      expect(not result) << fatal;
+      if (equation.calls < call) {
+        expect(bool(result));
+        expect(that % call > 3);
+        break;
+      }
+      expect(not result) << "call=" << call << fatal;
       expect(that % result.error().error_code == SolveError::evaluation_failed);
       const std::string& message = result.error().message;
       expect(message.contains(is_last ? "no density" : "on rank")) << message;

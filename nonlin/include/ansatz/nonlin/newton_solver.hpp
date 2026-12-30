@@ -82,6 +82,19 @@ template <class V> struct LinearSystem {
   bool has_progress = false; // whether x is better than 0
 };
 
+// What a step promises: the residual G - s J d of the linear system after a part s of it.
+struct LinearModel {
+  double squares = 0;       // |J d|^2
+  double product = 0;       // G . J d
+  double residual_norm = 0; // |G|
+
+  // The norm of that residual, relative to |G|.
+  [[nodiscard]] double ratio_after(double part) const {
+    const double left = residual_norm * residual_norm - 2 * part * product + part * part * squares;
+    return std::sqrt(std::max(left, 0.0)) / residual_norm;
+  }
+};
+
 } // namespace detail
 
 /// Solves \f$G(u) = 0\f$ for a large vector \f$u\f$ with Newton's method.
@@ -89,7 +102,7 @@ template <class V> struct LinearSystem {
 /// Each step solves the linear system \f$G'(u) d = G(u)\f$ and replaces \f$u\f$ by \f$u - d\f$. The
 /// Jacobian \f$G'\f$ is never stored, only its action on a vector is needed. A linear solver, such
 /// as `ansatz::linalg::Gmres`, solves the systems, and not more accurately than useful, as set by
-/// `NewtonSettings::forcing_constant`.
+/// `NewtonSettings::forcing`.
 ///
 /// Steps are always taken as they are, so the guess has to be close enough to the solution.
 ///
@@ -98,7 +111,8 @@ template <class V> struct LinearSystem {
 ///
 /// Norms are sums of squares, so a residual with a norm above 1e154 counts as not finite.
 ///
-/// Apart from those of the equation and the linear solver, each step sends four messages.
+/// Apart from those of the equation and the linear solver, each step sends four messages, and one
+/// more with `Forcing::choice_1`.
 ///
 /// Create it, add a linear solver, and connect both to the registry. It can solve any number of
 /// equations over its layout.
@@ -196,6 +210,7 @@ public:
     if (auto evaluated = evaluate(equation, u, scales); !evaluated) return evaluated;
     monitors_.notify(statistics_);
 
+    double forcing_term = detail::first_forcing_term(settings_);
     double tolerance = settings_.guess_tolerance * settings_.residual_tolerance;
     while (!(statistics_.residual_max <= tolerance)) {
       tolerance = settings_.residual_tolerance;
@@ -205,12 +220,16 @@ public:
       if (statistics_.step == settings_.max_iterations) {
         return failure(SolveError::max_iterations, "used all iterations");
       }
-      if (auto solved = compute_step(equation, u, scales.residual); !solved) return solved;
+      const auto model = compute_step(equation, u, scales.residual, forcing_term);
+      if (!model) return core::Failure(model.error());
       // TODO: shorten steps that do not reduce the residual, or lead to a state without one.
       V& trial = storage_->trial;
       trial = u - storage_->step;
       if (auto evaluated = evaluate(equation, trial, scales); !evaluated) return evaluated;
       u = trial;
+      const double ratio = statistics_.residual_norm / model.value().residual_norm;
+      forcing_term = detail::next_forcing_term(settings_, forcing_term, ratio,
+                                               model.value().ratio_after(1));
       statistics_.relative_step = relative_size(storage_->step, u, scales.unknowns);
       ++statistics_.step;
       monitors_.notify(statistics_);
@@ -266,10 +285,14 @@ private:
   /// @param equation The equation.
   /// @param u The state, whose residual is in `storage_->residual`.
   /// @param scale Scale of the residual, or null.
-  /// @return Whether there is a step, the same on all ranks.
+  /// @param forcing_term Largest norm of the linear residual, relative to that of the residual.
+  /// @return What the step promises, or the reason why there is none. The same on all ranks.
   template <class E>
-  core::Result<void, SolveError> compute_step(E& equation, const V& u, const V* scale) {
-    if (auto prepared = agree(equation.jvp_setup(u)); !prepared) return prepared;
+  core::Result<detail::LinearModel, SolveError> compute_step(E& equation, const V& u,
+                                                             const V* scale, double forcing_term) {
+    if (auto prepared = agree(equation.jvp_setup(u)); !prepared) {
+      return core::Failure(prepared.error());
+    }
     using Operator = detail::EquationOperator<V>;
     Operator jacobian{.function = [&equation, &u](const V& v, V& out) {
       return equation.jvp(u, v, out);
@@ -287,7 +310,7 @@ private:
         .preconditioner = preconditioner.function ? &preconditioner : nullptr,
         .b = storage_->residual,
         .x = storage_->step,
-        .tolerance = std::max((settings_.forcing_constant + rounding) * statistics_.residual_norm,
+        .tolerance = std::max((forcing_term + rounding) * statistics_.residual_norm,
                               settings_.min_linear_tolerance * settings_.residual_tolerance),
         .scale = scale};
     core::Result<void, SolveError> solved = solve_linear_(system);
@@ -307,7 +330,37 @@ private:
         return failure;
       }
     }
-    return core::ok();
+    return model_step(jacobian, scale);
+  }
+
+  /// Finds out what the step in `storage_->step` promises. It uses `storage_->trial`.
+  ///
+  /// @param jacobian The Jacobian.
+  /// @param scale Scale of the residual, or null.
+  /// @return The linear model, or a failure of the Jacobian. The same on all ranks.
+  core::Result<detail::LinearModel, SolveError>
+  model_step(detail::EquationOperator<V>& jacobian, const V* scale) {
+    const double norm = statistics_.residual_norm;
+    // Without the product, the linear system counts as solved: J d = G.
+    if (settings_.forcing != Forcing::choice_1) {
+      return detail::LinearModel{.squares = norm * norm, .product = norm * norm, .residual_norm = norm};
+    }
+    // TODO: GMRES computes the same product to check its solution.
+    V& change = storage_->trial;
+    ++statistics_.jvp_evaluations;
+    Evaluation evaluated = jacobian.apply(storage_->step, change);
+    const core::LocalNorm<double> length = local_norm(change, scale);
+    if (scale != nullptr) {
+      change.set_product(*scale, change);
+      change.set_product(*scale, change);
+    }
+    const auto [change_norm, product, failures] = core::sum_over_ranks(
+        layout_.context(), length,
+        core::LocalSum<double>{{storage_->residual.local_dot(change).numbers[0]}},
+        core::local_count(!evaluated));
+    if (failures > 0) return core::Failure(agree(std::move(evaluated)).error());
+    return detail::LinearModel{
+        .squares = change_norm * change_norm, .product = product, .residual_norm = norm};
   }
 
   /// The largest entry of a step relative to that of the state. It uses `storage_->trial`.

@@ -157,7 +157,8 @@ const suite<"newton solver"> newton_solver_suite = [] {
     Newton newton({5.0, 2.0});
     CircleAndHyperbola equation;
     const auto last_tolerance = [&](double least) {
-      nonlin::NewtonSolver solver({.residual_tolerance = 1e-2, .forcing_constant = 1e-6, .min_linear_tolerance = least},
+      nonlin::NewtonSolver solver({.residual_tolerance = 1e-2, .forcing = nonlin::Forcing::constant,
+                                   .forcing_constant = 1e-6, .min_linear_tolerance = least},
                                   newton.layout);
       newton.registry.connect(solver);
       OwnSolver own{.gmres = newton.gmres};
@@ -193,7 +194,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "the unit of an equation does not matter"_test = [] {
     // The scale decides in which order GMRES finds the parts of a step, so solve for all of them.
-    const nonlin::NewtonSettings settings{.forcing_constant = 1e-3};
+    const nonlin::NewtonSettings settings{.forcing = nonlin::Forcing::constant, .forcing_constant = 1e-3};
     CircleAndHyperbola plain;
     Newton expected({5.0, 2.0}, settings);
     expect(bool(expected.solver.solve(plain, expected.u))) << fatal;
@@ -217,7 +218,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
     Newton newton({5.0, 2.0});
     auto scale = newton.create();
     newton.set(scale, {0.5, 3.0});
-    nonlin::NewtonSolver solver({.forcing_constant = 0.25}, newton.layout);
+    nonlin::NewtonSolver solver({.forcing = nonlin::Forcing::constant, .forcing_constant = 0.25}, newton.layout);
     newton.registry.connect(solver);
     OwnSolver own{.gmres = newton.gmres};
     solver.add_linear_solver(own);
@@ -282,7 +283,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
 
   tag("fn:ansatz::nonlin::NewtonSolver::solve") / "says why the linear solver failed"_test = [] {
     CircleAndHyperbola equation;
-    Newton newton({5.0, 2.0}, {.forcing_constant = 1e-6, .require_linear_tolerance = true}, {.max_iterations = 1});
+    Newton newton({5.0, 2.0}, {.first_forcing_term = 1e-6, .require_linear_tolerance = true}, {.max_iterations = 1});
     const auto result = newton.solver.solve(equation, newton.u);
     expect_error(result, SolveError::linear_solve_failed);
     expect(result.error().message.contains("GMRES used all iterations")) << result.error().message;
@@ -297,7 +298,7 @@ const suite<"newton solver"> newton_solver_suite = [] {
   tag("fn:ansatz::nonlin::NewtonSettings::require_linear_tolerance") /
       "is off, so that a rough linear solution is used"_test = [] {
     CircleAndHyperbola equation;
-    Newton newton({5.0, 2.0}, {.forcing_constant = 1e-6}, {.max_iterations = 1});
+    Newton newton({5.0, 2.0}, {.first_forcing_term = 1e-6}, {.max_iterations = 1});
     expect(bool(newton.solver.solve(equation, newton.u)));
     expect(that % largest_residual(newton.u) < 1e-5);
   };
@@ -512,6 +513,14 @@ const suite<"newton solver"> newton_solver_suite = [] {
     expect(throws<core::FatalError>([&] { create({.forcing_constant = 0}); }));
     expect(throws<core::FatalError>([&] { create({.forcing_constant = 1}); }));
     expect(throws<core::FatalError>([&] { create({.forcing_constant = nan}); }));
+    expect(throws<core::FatalError>([&] { create({.forcing_gamma = 0}); }));
+    expect(throws<core::FatalError>([&] { create({.forcing_gamma = 1.1}); }));
+    expect(throws<core::FatalError>([&] { create({.forcing_alpha = 1}); }));
+    expect(throws<core::FatalError>([&] { create({.forcing_alpha = 2.1}); }));
+    expect(throws<core::FatalError>([&] { create({.first_forcing_term = 1}); }));
+    expect(throws<core::FatalError>([&] { create({.min_forcing_term = 0}); }));
+    expect(throws<core::FatalError>([&] { create({.min_forcing_term = 0.95}); })) << "above the largest";
+    expect(throws<core::FatalError>([&] { create({.max_forcing_term = 1}); }));
     expect(throws<core::FatalError>([&] { create({.min_linear_tolerance = nan}); }));
     expect(throws<core::FatalError>([&] { create({.guess_tolerance = -1}); }));
 
