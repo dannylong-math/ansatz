@@ -133,6 +133,18 @@ public:
     }
   }
 
+  /// The same equation with a velocity of 0.
+  ///
+  /// The Jacobian of its implicit residual is symmetric, which
+  /// `ConjugateGradientPreconditioner` needs.
+  ///
+  /// @return The physics.
+  [[nodiscard]] AdvectionDiffusion without_advection() const {
+    AdvectionDiffusion diffusion = *this;
+    diffusion.flux_.velocity = {};
+    return diffusion;
+  }
+
   /// The fields that the method needs.
   ///
   /// @return The mass matrix.
