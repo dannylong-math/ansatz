@@ -43,6 +43,30 @@ set_target_properties(app PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 network, set `FETCHCONTENT_SOURCE_DIR_ALPAKA` to the source code of alpaka or to the folder where
 it is installed.
 
+## Example
+
+`examples/flow.cpp` simulates a vortex in a gas that flows through a periodic box, in 3D and with
+explicit or implicit steps. Start a program of your own from it. It needs an optimized build:
+
+```bash
+cmake --preset release
+cmake --build --preset release --target flow
+build/release/examples/flow --help
+build/release/examples/flow --method radau_slab
+```
+
+On several processes, with MPI:
+
+```bash
+cmake --preset release -DANSATZ_MPI=ON
+cmake --build --preset release --target flow
+export OMPI_MCA_osc=^ucx # some builds of Open MPI print harmless errors about OSC UCX without it
+mpirun -n 4 build/release/examples/flow --sharing in_place
+```
+
+A program with MPI needs `mpirun -n 1` to run on one process, as it can hang on some computers when
+started without it.
+
 ## Presets
 
 | Preset | Build | Derivative tests | MPI | alpaka |
@@ -57,7 +81,7 @@ it is installed.
 
 Enzyme relies on the optimizer and can crash the compiler without it. Tests that use it are
 therefore not even built in the other presets, except for one with threads in `tsan`, which is
-compiled with `-O2`.
+compiled with `-O2`. The same holds for `examples/`.
 
 The presets with MPI need it installed, on Ubuntu with `sudo apt install openmpi-bin
 libopenmpi-dev`, and run some tests on up to 4 ranks. ThreadSanitizer looks for races between
@@ -73,6 +97,7 @@ Set these when configuring, for example `cmake --preset debug -DANSATZ_LOCAL_IND
 | `ANSATZ_LOCAL_INDEX_BITS` | 32 | Size of an index within a rank or node, 32 or 64. Not larger than the global one |
 | `ANSATZ_ALPAKA` | `OFF` | Provide `ansatz::core_alpaka`, which downloads alpaka |
 | `ANSATZ_MPI` | `OFF` | Provide `ansatz::core_mpi`, for runs on several processes |
+| `ANSATZ_LONG_TESTS` | `OFF` | Build the tests that take minutes, with the label `long`. Needs an optimized preset, such as `release`: `ctest --preset release -L long -V` |
 | `ANSATZ_BENCHMARKS` | `OFF` | Build the benchmarks. Needs `ANSATZ_ALPAKA`, and downloads the libraries they compare with |
 
 ## Benchmarks

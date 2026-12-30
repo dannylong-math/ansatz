@@ -323,7 +323,7 @@ ansatz_test(eos/valid_states_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(eos/van_der_waals_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(exchange_counters_tests.cpp LIBRARIES ansatz::core)
-ansatz_test(examples/settings_tests.cpp LIBRARIES ansatz::core)
+ansatz_test(examples/settings_tests.cpp LIBRARIES ansatz::ode)
 # Starts the program in examples/, which is only built with derivatives. With MPI, on 4 ranks.
 if(TARGET flow)
   ansatz_test(examples/flow_tests.cpp LIBRARIES ansatz::core)
