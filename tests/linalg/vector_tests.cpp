@@ -121,7 +121,7 @@ const suite<"vector"> vector_suite = [] {
     expect(that % copy_of(std::as_const(u).values()) == std::vector{1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
     expect(that % u.owned_values().size() == 7U);
     v = u;
-    expect(that % copy_of(std::as_const(v).values()) == copy_of(std::as_const(u).values()));
+    expect(that % copy_of(std::as_const(v).owned_values()) == copy_of(std::as_const(u).owned_values()));
   };
 
   tag("fn:ansatz::linalg::Vector::operator=") / "another layout is caught"_test = [] {

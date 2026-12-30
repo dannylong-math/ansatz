@@ -7,6 +7,7 @@
 #include "recording_backend.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -254,7 +255,7 @@ const suite<"resize"> resize_suite = [] {
     registry.resize(layout, {.owned = 13}, keep_first);
     expect(that % copy_of(u) == std::vector<double>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1});
     expect(that % copy_of(old) == std::vector<float>{100, 101, 102, 103, 104, 105, 106, 107, 108, 109, -1, -1, -1});
-    expect(that % copy_of(work) == std::vector<double>(13, 0.0)) << "scratch arrays lose their contents";
+    expect(that % work.values().size() == 13U);
     const auto& log = *context.backend().log;
     expect(that % log.live == 16U * (8 + 4 + 8 + 8 + 4)) << "13 numbers and room for 3 more, with spares";
     expect(that % registry.report().bytes() == log.live);
@@ -263,6 +264,32 @@ const suite<"resize"> resize_suite = [] {
     registry.resize(layout, {.owned = 16}, keep_first);
     expect(that % log.allocated.size() == allocations) << "the new room is used";
   };
+
+#ifndef NDEBUG
+  tag("fn:ansatz::core::MemoryRegistry::resize") / "sets scratch arrays to NaN in builds with assertions"_test = [] {
+    const core::Context context{RecordingBackend()};
+    Registry registry(context);
+    const core::Layout layout = registry.create_layout({.owned = 4, .ghost = 1}, {.headroom = 0.5});
+    const core::Layout other = registry.create_layout({.owned = 2});
+    const std::vector block = layout.create_block<double>(2);
+    const auto work = layout.create_array<float>(Lifetime::scratch);
+    const auto kept = layout.create_array<double>(Lifetime::persistent);
+    const auto unrelated = other.create_array<double>(Lifetime::scratch);
+    registry.allocate();
+    const auto is_nan = [](auto value) { return std::isnan(value); };
+    for (const LocalIndex owned : {4, 5, 9, 2}) {  // the same size, more, beyond the room to grow, and less
+      registry.resize(layout, {.owned = owned, .ghost = 1}, keep_first);
+      const auto size = static_cast<std::size_t>(owned) + 1;
+      for (const auto& array : block) {
+        expect(that % array.values().size() == size) << "owned=" << owned;
+        expect(std::ranges::all_of(array.values(), is_nan)) << "owned=" << owned;
+      }
+      expect(std::ranges::all_of(work.values(), is_nan)) << "owned=" << owned;
+      expect(std::ranges::none_of(kept.values(), is_nan)) << "owned=" << owned;
+      expect(std::ranges::none_of(unrelated.values(), is_nan)) << "owned=" << owned;
+    }
+  };
+#endif
 
   tag("fn:ansatz::core::MemoryRegistry::resize") / "the arrays of a block stay apart"_test = [] {
     const core::Context context{RecordingBackend()};
@@ -521,7 +548,7 @@ const suite<"resize"> resize_suite = [] {
     log.limit = 96;
     registry.resize(layout, {.owned = 10}, keep_first);
     expect(that % copy_of(u) == std::vector<double>{1, 2, -1, -1, -1, -1, -1, -1, -1, -1});
-    expect(that % copy_of(work) == std::vector<double>(10, 0.0));
+    expect(that % work.values().size() == 10U);
     expect(that % log.live == 288U);
   };
 

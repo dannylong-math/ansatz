@@ -165,10 +165,11 @@ const suite<"block basis"> block_basis_suite = [] {
     registry.resize(one, {.owned = 100}, []<class T>(std::span<const T>, std::span<T> to) {
       for (T& value : to) { value = 1; }
     });
+    basis.set(0, 2, x);
     basis.set(1, 3, x);
     std::array products{0.0, 0.0};
     basis.multi_dot(x, products);
-    expect(that % products == std::array{0.0, 600.0});
+    expect(that % products == std::array{400.0, 600.0});
   };
 
   tag("fn:ansatz::linalg::BlockBasis") / "checks the layouts and the numbers of vectors"_test = [] {
