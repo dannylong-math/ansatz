@@ -80,6 +80,9 @@ struct LayoutOptions {
   /// arrays are in shared memory, of which there is less than of other memory: on Linux half of it
   /// by default, and often only 64 MiB in a container. Each array fills whole pages.
   Sharing sharing = Sharing::messages;
+
+  /// Which ranks share memory, if any do.
+  SharingRanks sharing_ranks = SharingRanks::node;
 };
 
 template <Backend B, Communication C>
@@ -702,8 +705,10 @@ public:
     assert(shape.owned >= 0 && shape.ghost >= 0 && shape.components >= 1);
     assert(options.headroom >= 0 && std::isfinite(options.headroom));
     std::shared_ptr<const detail::NodeRanks> node;
-    if (options.sharing != Sharing::messages) node = node_ranks();
-    if (node != nullptr) check_in_step();
+    if (options.sharing != Sharing::messages) {
+      check_in_step();
+      node = node_ranks(options.sharing_ranks);
+    }
     const LocalIndex capacity = choose_capacity(shape, options.headroom, node != nullptr);
     std::string problem;
     auto parts = detail::divide_among_ranks(std::move(node), capacity, problem);
@@ -1114,7 +1119,7 @@ private:
         layouts(), [](const LayoutState* layout) { return layout->parts.node != nullptr; });
     if (any_shared) {
       check_in_step();
-      const std::shared_ptr<const detail::NodeRanks> node = node_ranks();
+      const std::shared_ptr<const detail::NodeRanks> node = node_ranks(SharingRanks::node);
       // Before any comparison, as these can have another result on each rank.
       const std::size_t needed_on_node = sum_over_node(*node, needed);
       const std::size_t shared_on_node = sum_over_node(*node, needed_shared);
@@ -1167,10 +1172,11 @@ private:
 
   /// The ranks that share memory with this one.
   ///
+  /// @param which The whole node, or only a socket.
   /// @return The ranks, or null if the communication does not know shared memory.
-  [[nodiscard]] std::shared_ptr<const detail::NodeRanks> node_ranks() const {
-    if constexpr (requires { context_->communication().node_ranks(); }) {
-      return context_->communication().node_ranks();
+  [[nodiscard]] std::shared_ptr<const detail::NodeRanks> node_ranks(SharingRanks which) const {
+    if constexpr (requires { context_->communication().node_ranks(which); }) {
+      return context_->communication().node_ranks(which);
     } else {
       return nullptr;
     }

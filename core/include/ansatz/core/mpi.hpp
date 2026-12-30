@@ -262,8 +262,14 @@ public:
   ///
   /// This is for the memory of vectors, and not needed in programs.
   ///
+  /// @param which The whole node, or only a socket. All ranks call it together for the second.
   /// @return The ranks, including this one.
-  [[nodiscard]] std::shared_ptr<const detail::NodeRanks> node_ranks() const {
+  /// @throws FatalError on all ranks if the MPI library cannot tell which ones are on a socket.
+  [[nodiscard]] std::shared_ptr<const detail::NodeRanks>
+  node_ranks(SharingRanks which = SharingRanks::node) const {
+    if (which == SharingRanks::socket) {
+      return detail::find_socket_ranks(session_->communicator(), session_);
+    }
     return {session_, &session_->node()}; // keeps the session alive
   }
 
