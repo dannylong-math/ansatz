@@ -28,6 +28,7 @@ namespace ansatz::phys {
 /// | --- | --- | --- | --- | --- | --- |
 /// | `explicit_residual_steps` | \f$u\f$ | | | | \f$\dot u\f$ |
 /// | `implicit_residual_steps` | \f$u\f$ | \f$\dot u\f$ | | | \f$F(t, u, \dot u)\f$ |
+/// | `jvp_setup_steps` | \f$u\f$ | \f$\dot u\f$ | | | |
 /// | `jvp_steps` | \f$u\f$ | \f$\dot u\f$ | \f$v\f$ | \f$\dot v\f$ | \f$\frac{\partial F}{\partial u} v + \frac{\partial F}{\partial \dot u} \dot v\f$ |
 namespace field {
 
