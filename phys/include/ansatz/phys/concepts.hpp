@@ -3,7 +3,11 @@
 /// be used without a change to `ansatz::phys`.
 #pragma once
 
+#include <ansatz/core/cell_batches.hpp>
 #include <ansatz/core/index.hpp>
+#include <ansatz/core/memory.hpp>
+#include <ansatz/core/run_pass.hpp>
+#include <ansatz/phys/steps.hpp>
 
 #include <concepts>
 #include <type_traits>
@@ -39,6 +43,41 @@ concept Topology = requires(const M& mesh) {
   typename std::bool_constant<M::has_hanging_nodes>;
   { mesh.owned_cells() } -> std::same_as<core::IndexRange>;
   { mesh.ghost_cells() } -> std::same_as<core::IndexRange>;
+};
+
+/// The unknowns of a field on a mesh, and which of them belong to each cell.
+///
+/// - `shape()` tells how much of a field this rank holds.
+/// - `index_map()` tells where the values of a cell are in a field. It is valid as long as
+///   the space.
+/// - `batches<Lanes>()` gives the cells of this rank, that many at once.
+///
+/// Spaces on the same mesh number the cells in the same way.
+///
+/// @tparam S Type of the space.
+template <class S>
+concept FunctionSpace = requires(const S& space) {
+  { space.shape() } -> std::same_as<core::Shape>;
+  { space.index_map() } -> core::CellMap;
+  { space.template batches<4>() } -> core::CellBatchList;
+};
+
+/// Governing equations together with the numerical method that solves them, as
+/// `ansatz::phys::CellResidual` needs them.
+///
+/// It knows what happens in a cell, but no mesh and no vectors.
+///
+/// - `value_type` is the type of the numbers in its fields.
+/// - `component_count` is the number of components of the state.
+/// - `lanes` is how many cells its kernels compute at once.
+/// - `explicit_residual_steps()` returns the steps that compute the time derivative of the state.
+///   They are created anew for each residual.
+///
+/// @tparam P Type of the physics.
+template <class P>
+concept CellPhysics = core::RealNumber<typename P::value_type> && requires(const P& physics) {
+  typename std::bool_constant<(P::component_count >= 1 && P::lanes >= 1)>;
+  { physics.explicit_residual_steps() } -> StepList;
 };
 
 } // namespace ansatz::phys

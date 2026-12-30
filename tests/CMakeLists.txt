@@ -360,6 +360,7 @@ ansatz_test(ode/time_step_limit_mpi_tests.cpp RANKS 1 2 4
 ansatz_test(ode/time_step_limit_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)
 ansatz_test(ode/time_stepper_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::ode)
 ansatz_test(ode/time_stepper_tests.cpp LIBRARIES ansatz::linalg ansatz::ode)
+ansatz_test(phys/cell_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(nonlin/point_newton_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::nonlin misaligned_malloc)
 ansatz_test(nonlin/point_newton_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::nonlin)
