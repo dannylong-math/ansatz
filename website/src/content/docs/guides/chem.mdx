@@ -30,6 +30,37 @@ The compiler rejects an equation with `M` on one side only, and `1.5 * O2`: numb
 integers. It does not know the atoms of a species, so an equation can still be wrong. The next
 example shows how to notice that.
 
+## Rates that depend on the pressure
+
+Some reactions need collisions, but at high pressure there are more than enough of them. Their rate
+constants are classes like `ansatz::chem::Arrhenius`:
+
+<CppSnippet file="guides/chem_tests.cpp" tag="pressure" />
+
+| Class | In tables | Rate constant |
+| --- | --- | --- |
+| `ansatz::chem::Lindemann` | `(+M)` with `LOW` | Between a limit at low and one at high pressure |
+| `ansatz::chem::Troe` | `(+M)` with `LOW` and `TROE` | The same, but smaller between the limits |
+| `ansatz::chem::ChemicallyActivated` | `(+M)` with `HIGH` | Falls with the pressure. It contains one of the two above |
+| `ansatz::chem::Plog` | `PLOG` | From rows with one pressure each, and between them by interpolation |
+
+- Write the equation as the table does. `(+M)` belongs to the first three classes, and `+ M` or no
+  `M` to all others: anything else does not compile. `PLOG` has no `M`. If a table names one species,
+  as in `(+H2O)`, give all others the efficiency 0.
+- Copy the efficiencies, too. A program cannot notice that they are missing: they are then 1.
+- `low` and `high` have different units, as `M` counts as a molecule only for `low`. For
+  `H + OH (+M)` in a table with cm^3, mol and s, multiply `A` of `low` by 1e-12, and that of `high`
+  by 1e-6. In a `ChemicallyActivated` with two molecules on the left side, `low` has the factor 1e-6,
+  and `high` 1. In all of them, an `Ea` in cal/mol has the factor 4.184.
+- The first three classes depend on the concentration of `M`, and not on the pressure itself. `Plog`
+  takes the pressure from the equation of state, so it is that of the real gas. Outside of its rows,
+  the nearest one counts.
+- Without any `M`, the rate after `Lindemann` and `Troe` is 0. After `ChemicallyActivated`, it is that
+  of the limit at low pressure. The derivatives are finite in both cases.
+
+The rates back still follow from the chemical potentials. What the next sections say about
+equilibrium and entropy is true for these reactions too.
+
 ## Calculate the rates
 
 `ansatz::chem::Kinetics` calculates the rates of a mechanism:
