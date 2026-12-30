@@ -68,6 +68,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -184,9 +185,10 @@ struct StepStatistics {
   std::size_t rejected_steps = 0;
   std::size_t explicit_residual_evaluations = 0; ///< How often the explicit residual was called.
   std::size_t time_step_limit_evaluations = 0;   ///< How often the time step limit was called.
-  std::size_t implicit_residual_evaluations = 0; ///< How often the implicit residual was called.
-  std::size_t jvp_setup_evaluations = 0;         ///< How often the setup for products was called.
-  std::size_t jvp_evaluations = 0;      ///< How often the Jacobian was applied to a vector.
+  /// How often the implicit residual was called, for one node or for all nodes of a slab.
+  std::size_t implicit_residual_evaluations = 0;
+  std::size_t jvp_setup_evaluations = 0; ///< How often the setup for products was called, likewise.
+  std::size_t jvp_evaluations = 0; ///< How often the function for products was called, likewise.
   std::size_t nonlinear_iterations = 0; ///< Iterations of the nonlinear solver in all steps.
   std::size_t linear_iterations = 0;    ///< Iterations of its linear solver in all steps.
   /// Iterations of the nonlinear solver in its last solve. At the start of a step, that is the one
@@ -345,6 +347,8 @@ public:
 
   /// Sets the function that computes the residual of the equation for an implicit method.
   ///
+  /// If it is also a `SlabImplicitResidual`, a slab gets all its nodes in one call.
+  ///
   /// If it is not of the form \f$\dot u - R(t, u)\f$, call `add_residual_scale` too. Otherwise a
   /// step can end too early, with a wrong state and no error.
   ///
@@ -359,12 +363,17 @@ public:
   TimeStepper& add_implicit_residual(F residual) {
     if (implicit_.residual) core::fatal("the time stepper has an implicit residual already");
     reject_empty(residual, "implicit residual");
+    add_slab_form<Output>(implicit_.slab_residual, residual, []<std::size_t Extent> {
+      return SlabImplicitResidual<F, V, double, Extent>;
+    });
     implicit_.residual = with_output<Output>(std::move(residual));
     return *this;
   }
 
   /// Sets the function that computes products of a vector with the Jacobian of the implicit
   /// residual.
+  ///
+  /// If it is also a `SlabJacobianVectorProduct`, a slab gets all its nodes in one call.
   ///
   /// @tparam Output Whether the function adds to its output, which is then set to 0 before each
   ///   call, or sets every entry of it.
@@ -377,6 +386,9 @@ public:
   TimeStepper& add_jvp(F jvp) {
     if (implicit_.jvp) core::fatal("the time stepper has a Jacobian-vector product already");
     reject_empty(jvp, "Jacobian-vector product");
+    add_slab_form<Output>(implicit_.slab_jvp, jvp, []<std::size_t Extent> {
+      return SlabJacobianVectorProduct<F, V, double, Extent>;
+    });
     implicit_.jvp = with_output<Output>(std::move(jvp));
     return *this;
   }
@@ -384,9 +396,9 @@ public:
   /// Sets a function that prepares for the products with the Jacobian at a new state. It can be
   /// left out.
   ///
-  /// It can keep data for one state only. A slab with several nodes has as many states, so it is
-  /// then called again before each product. This helps only if it is cheap, so leave it out if the
-  /// product can compute the data itself.
+  /// The form for one node can keep data for one state only. A slab with several nodes has as many
+  /// states, so it is then called again before each product, which is expensive. To call it once for
+  /// all products, give both functions the form for all nodes, see `SlabJacobianVectorProduct`.
   ///
   /// @param setup The function, of which the stepper keeps a copy. To share data with the function
   ///   for the products, let both refer to the same object.
@@ -400,6 +412,9 @@ public:
       core::fatal("the time stepper has a setup for Jacobian-vector products already");
     }
     reject_empty(setup, "setup for Jacobian-vector products");
+    add_slab_form<Overwrite>(implicit_.slab_jvp_setup, setup, []<std::size_t Extent> {
+      return SlabJacobianVectorProductSetup<F, V, double, Extent>;
+    });
     implicit_.jvp_setup = std::move(setup);
     return *this;
   }
@@ -802,6 +817,44 @@ private:
     }
   }
 
+  /// Sets the entries of an output that this rank owns to 0.
+  ///
+  /// @param out A vector, or one for each node of a slab.
+  static void set_to_zero(auto& out) {
+    if constexpr (requires { out.zero(); }) {
+      out.zero();
+    } else {
+      for (V& node : out) node.zero();
+    }
+  }
+
+  /// Stores the form of a function that takes all nodes of a slab, if there is one for as many
+  /// nodes as the slabs have. A single node has nothing to share, so it does not count.
+  ///
+  /// @tparam Output What the function does with its output.
+  /// @param[out] target Receives it.
+  /// @param function The function.
+  /// @param takes Tells whether the function takes spans with an extent, its template argument.
+  template <class Output, class Target, class F, class Takes>
+  void add_slab_form(Target& target, const F& function, [[maybe_unused]] Takes takes) const {
+    const std::size_t nodes = scheme_.nodes.size();
+    if (nodes < 2) return;
+    const auto add = [&]<std::size_t Extent> {
+      if constexpr (Takes().template operator()<Extent>()) {
+        target = with_output<Output>([function](auto... spans) mutable -> EvaluationResult {
+          return function(spans.template first<Extent>()...);
+        });
+      }
+    };
+    if constexpr (Takes().template operator()<std::dynamic_extent>()) {
+      target = with_output<Output>(function);
+    } else {
+      [&]<std::size_t... I>(std::index_sequence<I...>) {
+        ((nodes == I + 1 ? add.template operator()<I + 1>() : void()), ...);
+      }(std::make_index_sequence<detail::max_slab_nodes>());
+    }
+  }
+
   /// Prepares a function for storage.
   ///
   /// @tparam Output What it does with its output, which is its last argument.
@@ -812,7 +865,7 @@ private:
       return function;
     } else {
       return [function = std::move(function)](auto&&... arguments) mutable -> EvaluationResult {
-        std::get<sizeof...(arguments) - 1>(std::tie(arguments...)).zero();
+        set_to_zero(std::get<sizeof...(arguments) - 1>(std::tie(arguments...)));
         return function(arguments...);
       };
     }
