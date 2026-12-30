@@ -21,6 +21,8 @@ struct RecordingBackend {
     std::size_t limit = std::numeric_limits<std::size_t>::max();       // of one array in bytes
     int loops = 0;                                                     // how many were started
     int finished_loops = 0;                                            // how many were waited for
+    int reductions = 0;                                                // how many were started
+    ansatz::core::LocalIndex last_reduction_size = 0;                  // how many indices it had
     int copies = 0;                                                    // how many were started
     int finished_copies = 0;                                           // how many were waited for
     bool released_in_use = false;                                      // while loops may still run
@@ -66,6 +68,8 @@ struct RecordingBackend {
   template <class T, class Combine, class Transform>
   [[nodiscard]] T reduce(ansatz::core::IndexRange range, T identity, const Combine& combine,
                          const Transform& transform) const {
+    ++log->reductions;
+    log->last_reduction_size = range.end - range.begin;
     return serial.reduce(range, identity, combine, transform);
   }
   void wait() const {
