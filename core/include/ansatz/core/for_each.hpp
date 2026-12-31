@@ -11,9 +11,11 @@
 
 #include <cassert>
 #include <concepts>
+#include <ranges>
 #include <source_location>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace ansatz::core {
 
@@ -78,6 +80,51 @@ for_each(const Context<B, C>& context, IndexRange range, Body body,
   if (error == EvaluationError::none) return ok(where);
   return recoverable(error, std::string(to_string(error)) + " at index " + std::to_string(index),
                      where);
+}
+
+/// Runs a function for each element of a container, on the backend of the context.
+///
+/// ```cpp
+/// std::vector<double> temperatures = read_temperatures();
+/// return core::for_each(context, temperatures, [](double& T) {
+///   if (T < 0) return core::EvaluationError::invalid_state;
+///   T -= 273.15;
+///   return core::EvaluationError::none;
+/// });
+/// ```
+///
+/// This is the loop over an `IndexRange` for functions that only need the element and not its
+/// index. A failure is reported in the same way, with the position of the element as the index.
+///
+/// The container itself is not copied. On a backend with memory of its own, its elements have to
+/// be in that memory.
+///
+/// @param context Where to run.
+/// @param elements A container whose elements are next to each other in memory, such as a
+///   `std::vector`, a `std::array` or a `std::span`.
+/// @param body Called once with a reference to each element, in any order. Returns
+///   `EvaluationError::none` or what went wrong. It is copied and called as `const`.
+/// @param where Where the result was created. Leave it out to use the place of the call.
+/// @return A success, or a failure with the code of the first failing element and a message that
+///   names the code and the index of the element.
+/// @pre The number of elements fits into a `LocalIndex`.
+/// @pre `body` does not throw.
+template <Backend B, Communication C, std::ranges::contiguous_range Elements,
+          std::copy_constructible Body>
+  requires std::ranges::sized_range<Elements> &&
+           std::is_invocable_v<const Body&, std::ranges::range_reference_t<Elements>> &&
+           std::same_as<
+               std::invoke_result_t<const Body&, std::ranges::range_reference_t<Elements>>,
+               EvaluationError>
+Result<void, EvaluationError>
+for_each(const Context<B, C>& context, Elements&& elements, Body body,
+         std::source_location where = std::source_location::current()) {
+  const auto size = std::ranges::size(elements);
+  assert(std::in_range<LocalIndex>(size));
+  auto* const first = std::ranges::data(elements);
+  return for_each(
+      context, IndexRange{.begin = 0, .end = static_cast<LocalIndex>(size)},
+      [first, body] ANSATZ_FUNCTION(LocalIndex i) { return body(first[i]); }, where);
 }
 
 } // namespace ansatz::core

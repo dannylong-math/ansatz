@@ -12,6 +12,7 @@
 #include <ansatz/core/error.hpp>
 #include <ansatz/core/for_each.hpp>
 #include <ansatz/core/index.hpp>
+#include <ansatz/core/reduce.hpp>
 
 #include <algorithm>
 #include <array>
@@ -212,5 +213,45 @@ void add_loop_tests() {
       return fail_at_3_and_7(i);
     }).ignore();
     expect(that % visits == std::vector<int>(10, 1));
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::for_each") /
+      "runs the body once for each element of a container"_test = []<class B>() {
+    const core::Context context{B()};
+    std::vector<int> numbers{1, 2, 3};
+    const auto result = core::for_each(context, numbers, [](int& number) {
+      number *= 10;
+      return EvaluationError::none;
+    });
+    expect(static_cast<bool>(result));
+    expect(that % numbers == std::vector{10, 20, 30});
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::for_each") /
+      "reports the index of the first failing element"_test = []<class B>() {
+    const core::Context context{B()};
+    const std::array numbers{4, -1, 6, -2};
+    const auto result = core::for_each(context, numbers, [](const int& number) {
+      return number < 0 ? EvaluationError::invalid_state : EvaluationError::none;
+    });
+    expect(not result) << fatal;
+    expect(result.error().error_code == EvaluationError::invalid_state);
+    expect(that % result.error().message == "invalid_state at index 1"sv);
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::reduce") / "combines the values of all indices"_test = []<class B>() {
+    const core::Context context{B()};
+    const auto square = [](LocalIndex i) { return i * i; };
+    const auto larger = [](LocalIndex a, LocalIndex b) { return a > b ? a : b; };
+    const LocalIndex zero = 0;
+    expect(that % core::reduce(context, {.begin = 1, .end = 4}, zero, std::plus<>(), square) == 14);
+    expect(that % core::reduce(context, {.begin = -3, .end = 2}, zero, larger, square) == 9);
+  } | std::tuple<Backends...>{};
+
+  tag("fn:ansatz::core::reduce") / "gives the identity on an empty range"_test = []<class B>() {
+    const core::Context context{B()};
+    const auto value = [](LocalIndex) { return 5.0; };
+    const double got = core::reduce(context, {.begin = 2, .end = 2}, -1.0, std::plus<>(), value);
+    expect(that % got == -1.0);
   } | std::tuple<Backends...>{};
 }
