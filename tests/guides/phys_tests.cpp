@@ -1,5 +1,4 @@
-// The code shown in website/src/content/docs/guides/phys.mdx, between the markers //! [tag]. The rest
-// of the code there comes from examples/flow.cpp.
+// The code shown in website/src/content/docs/guides/phys.mdx, between the markers //! [tag].
 
 #include <boost/ut.hpp>
 #include <ansatz/core/context.hpp>
@@ -104,7 +103,7 @@ const suite<"guide of phys"> phys_guide_suite = [] {
         using Basis = sbp::PolynomialOperator<sbp::Lobatto, 4>;
         const Burgers<Basis> physics{.evaluator = Burgers<Basis>::Evaluator(cells.cell_size()),
                                      .flux = {.viscosity = viscosity}};
-        phys::CellResidual residual(physics, space, layout); // as before
+        phys::CellResidual residual(physics, space, layout);
         //! [use]
         ode::TimeStepper stepper({.end_time = end_time, .time_step = 5e-4}, layout);
         stepper.add_explicit_residual<ode::Overwrite>(std::ref(residual));

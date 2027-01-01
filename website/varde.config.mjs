@@ -28,7 +28,7 @@ export default defineConfig({
     ],
   },
   // Guides show parts of tests/guides/ and of a whole program, so that their code is compiled and run.
-  examples: ["../tests", "../examples"],
+  examples: ["../tests"],
   repo: "https://github.com/dannylong-math/ansatz",
   lint: { undocumented: true },
   strict: "always", // the same result on every computer as in CI

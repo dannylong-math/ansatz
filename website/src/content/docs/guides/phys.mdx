@@ -1,170 +1,18 @@
 ---
 title: phys
-description: Equations of flow and transport, and a complete simulation of a gas in 3D.
+description: Equations of transport, and how to write your own.
 ---
 
 import { CppSnippet } from "varde/components";
 
-`ansatz::phys` holds equations: how fast a state changes, given the state in each cell of a mesh. This guide
-walks through a complete program that uses them, together with the other namespaces. A vortex in a gas is carried
-through a periodic box by a wind, and friction slows it down.
+`ansatz::phys` holds equations: how fast a state changes, given the state in each cell of a mesh. They use a continuous
+Galerkin method on a periodic box, and have no stabilization. So the solution has to be smooth, and the mesh fine enough
+for it: there are no shocks and no walls yet.
 
-The program is
-[`examples/flow.cpp`](https://github.com/dannylong-math/ansatz/blob/main/examples/flow.cpp). Copy it to start your
-own. The [README](https://github.com/dannylong-math/ansatz#example) says how to build it. Then try:
-
-```bash
-flow --cells 8 --degree 3                                        # explicit steps
-flow --method radau_slab                                         # implicit steps
-mpirun -n 4 flow --sharing in_place                              # on 4 processes
-```
-
-If the program was built with MPI, start it with `mpirun -n 1` for one process.
-
-## The equations
-
-| Class | Equations |
-| --- | --- |
-| `ansatz::phys::CompressibleFlow` | Navier-Stokes for a gas or a dense fluid, with constant viscosity and conductivity |
-| `ansatz::phys::AdvectionDiffusion` | One quantity that is carried along and spreads |
-
-Both use a continuous Galerkin method on a periodic box, and have no stabilization. So the solution has to be smooth, and
-the mesh fine enough for it: there are no shocks and no walls yet.
-
-## The gas
-
-A flow needs the pressure and the temperature for each density and energy. `ansatz::phys::PureFluid` gets them from
-an equation of state of [`eos`](/ansatz/guides/eos/):
-
-<CppSnippet file="flow.cpp" tag="gas" />
-
-For other fluids, such as nitrogen at high temperatures or dense carbon dioxide, only these types and data change. A
-`PureFluid` needs SI units. A class of your own with one function works too, in any units, see `ansatz::phys::Fluid`.
-
-## Mesh and method
-
-`Order` is the degree of the polynomials in each cell. It is a template parameter, so that the compiler can
-unroll the loops:
-
-<CppSnippet file="flow.cpp" tag="physics" />
-
-- The *basis* says where the nodes and the quadrature points are in a cell. Here they are the same.
-- The *space* numbers the nodes of the [mesh](/ansatz/guides/mesh/). Neighboring cells share those between them.
-- The *physics* computes what one cell contributes. It knows no mesh and no other ranks.
-
-Odd degrees are the better choice for flows: the error falls with the power p + 1 of the size of the cells for an odd degree p, but
-only with p for an even one, as the density has no diffusion.
-
-## Memory and residual
-
-All large arrays come from one registry, see [`linalg`](/ansatz/guides/linalg/#all-memory-from-one-place):
-
-<CppSnippet file="flow.cpp" tag="memory" />
-
-`ansatz::phys::CellResidual` joins the physics and the mesh. It runs over all cells and exchanges values with other ranks.
-It is a function that a time stepper can call.
-
-## The start
-
-The state has the density, three momenta and the total energy, all per volume. Here, the energy counts from 0 K. Each node gets the values at its
-position:
-
-<CppSnippet file="flow.cpp" tag="start" />
-
-## Steps in time
-
-<CppSnippet file="flow.cpp" tag="stepper" />
-
-`ansatz::phys::RequireValidStates` rejects a step that ends with an impossible state, such as a negative density. The
-[stepper](/ansatz/guides/ode/) then repeats it with a smaller size.
-
-Explicit steps only need the residual. Implicit ones also need its derivative, which Enzyme calculates, and two
-solvers:
-
-<CppSnippet file="flow.cpp" tag="solvers" />
-
-- `ansatz::phys::FlowErrorWeights` tells the solver which errors matter. In SI units, the energy of air is about
-  100,000 times its density, so one tolerance for all numbers would not work.
-- `residual_tolerance` is a fraction of these errors, so 0.1 is accurate enough. The default, 6e-6, is meant for
-  equations without such weights. With `--tolerance 1e-6`, it would ask for errors of 6e-12, which takes about
-  1.6 times as long and changes nothing that matters.
-- `slab_layout()` makes the solvers fit every implicit method, so a setting can choose it.
-- `template` in `stepper.template add_...` is only there because `run` is a template itself.
-
-The preconditioner is an object with a function `apply`. This one only needs what `CellResidual` can do already:
-
-<CppSnippet file="flow.cpp" tag="preconditioner" />
-
-GMRES then needs 4 to 7 times fewer iterations here. For `AdvectionDiffusion` with strong diffusion, there is also
-`ansatz::phys::ConjugateGradientPreconditioner`.
-
-### Which method, and how large a step
-
-`--courant` is the size of a step, as the number of nodes that the fastest wave passes in it.
-
-- **`ssprk3`** is the best choice here. It is stable up to about 0.6, so stay below that.
-- **`radau_slab`** is always stable, and accurate with steps of 2 or 3.
-- **`backward_euler`** is always stable too, but only of order 1. So it needs small steps for an accurate result.
-
-**An explicit step that is too large can give a wrong result without an error.** With `--courant 3`, the program ends as
-usual with a state that is 20 percent wrong. Mass, momentum and energy are still constant, and the only sign is one step
-that was repeated. With 1 or 1.5, there is no sign at all. If you are not sure, compare with a run with half the step.
-
-These are the times for `--cells 8 --degree 3` until 1 ms, on one core of a laptop. They vary, but the
-proportions stay about the same:
-
-| Method | `--courant` | Steps | GMRES iterations | Time | Loss of kinetic energy |
-| --- | --- | --- | --- | --- | --- |
-| `ssprk3` | 0.4 | 33 | | 0.4 s | 104.6 J |
-| `backward_euler` | 2 | 7 | 344 | 7 s | 137.3 J |
-| `radau_slab`, 2 nodes | 2 | 7 | 241 | 6 s | 104.6 J |
-
-Implicit steps pay off when something limits explicit steps much more than accuracy does, such as strong friction on
-small cells.
-
-## Run and report
-
-A postprocessor sees the state after each step that was accepted. This one prints every tenth step and the last one:
-
-<CppSnippet file="flow.cpp" tag="output" />
-
-Write files there too, and not in a step postprocessor, which can run again for an earlier time.
-
-<CppSnippet file="flow.cpp" tag="solve" />
-
-A step that fails is repeated with a smaller size, down to a millionth of `time_step`. If it still fails, `solve` does not return:
-it throws a `core::FatalError` that says why, which ends the program with an error on all processes. `result` is for
-other failures, such as a state that was accepted but that a function cannot use.
-
-Without sources, mass, momentum and energy stay constant: up to rounding with explicit steps, and as far as the solver
-goes with implicit ones. It is the first thing to check in a program of your own. The program adds them up over all nodes and
-ranks:
-
-<CppSnippet file="flow.cpp" tag="mass" />
-
-At the end it prints this, after the memory of each part and the history. The numbers are from the default settings:
-
-```text
-steps: 33, repeated after a failure: 0
-residuals: 99
-
-                total [SI units]   relative change
-mass                1.161230e+00          -1.1e-14
-x-momentum          5.806148e+01           1.5e-14
-y-momentum          3.483689e+01          -1.4e-14
-z-momentum          2.322459e+01           3.1e-15
-energy              2.536579e+05           2.1e-15
-kinetic energy      3.657873e+03          -2.9e-02
-```
-
-## Many processes
-
-Only the context at the start of `main` depends on MPI:
-
-<CppSnippet file="flow.cpp" tag="context" />
-
-The mesh gives each rank a block of cells. `--sharing` chooses how ranks on the same computer
-[exchange values](/ansatz/guides/core/#ways-to-share-memory), which changes the time but not the result.
+- `ansatz::phys::AdvectionDiffusion` is one quantity that is carried along and spreads.
+- `ansatz::phys::CellResidual` joins an equation and a [mesh](/ansatz/guides/mesh/). It runs over all cells and exchanges
+  values with other ranks. It is a function that a [time stepper](/ansatz/guides/ode/) can call.
+- `ansatz::phys::ConjugateGradientPreconditioner` speeds up implicit steps with strong diffusion.
 
 ## Your own equations
 
@@ -173,8 +21,8 @@ velocity u carries itself along with the flux u²/2, and a viscosity ν adds the
 
 <CppSnippet file="guides/phys_tests.cpp" tag="flux" />
 
-A class says which steps make a residual: here one pass over the cells, and the division by the mass matrix. It takes
-the place of `CompressibleFlow`:
+A class says which steps make a residual: here one pass over the cells, and the division by the mass matrix. `CellResidual` takes it
+like an equation of the library:
 
 <CppSnippet file="guides/phys_tests.cpp" tag="physics" />
 

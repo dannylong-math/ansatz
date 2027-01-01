@@ -225,10 +225,7 @@ ansatz_test(guides/core_tests.cpp LIBRARIES ansatz::core ansatz::linalg)
 ansatz_test(guides/core_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(guides/linalg_tests.cpp LIBRARIES ansatz::linalg ansatz::sbp)
 ansatz_test(guides/linalg_mpi_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::linalg ansatz::core_mpi)
-ansatz_test(guides/chem_files_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-ansatz_test(guides/chem_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
 ansatz_test(guides/core_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
-ansatz_test(guides/eos_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
 ansatz_test(guides/linalg_small_tests.cpp DERIVATIVES LIBRARIES ansatz::linalg)
 ansatz_test(guides/mesh_tests.cpp LIBRARIES ansatz::linalg ansatz::mesh)
 ansatz_test(guides/mesh_mpi_tests.cpp RANKS 1 2 4
@@ -263,31 +260,8 @@ ansatz_test(backend_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(benchmark_ranks_tests.cpp RANKS 1 2 4 LIBRARIES ansatz::core_mpi)
 ansatz_test(benchmark_results_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(benchmark_timing_tests.cpp LIBRARIES ansatz::core)
-ansatz_test(chem/arrhenius_tests.cpp LIBRARIES ansatz::chem)
-ansatz_test(chem/check_masses_tests.cpp LIBRARIES ansatz::chem)
-ansatz_test(chem/equation_tests.cpp LIBRARIES ansatz::chem)
-ansatz_test(chem/equilibrium_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-ansatz_test(chem/falloff_tests.cpp LIBRARIES ansatz::chem)
-ansatz_test(chem/implicit_step_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-ansatz_test(chem/kinetics_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-ansatz_test(chem/mechanism_tests.cpp LIBRARIES ansatz::chem)
-ansatz_test(chem/one_way_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-ansatz_test(chem/plog_tests.cpp LIBRARIES ansatz::chem)
-ansatz_test(chem/pressure_dependent_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-ansatz_test(chem/rate_derivatives_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::chem misaligned_malloc)
-set_source_files_properties(chem/rate_derivatives_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
-# With the least optimization that is supported, see linalg/small_derivatives_tests.cpp.
-ansatz_test(chem/rate_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-set_source_files_properties(chem/rate_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(chem/rate_jacobian_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-ansatz_test(chem/rate_jacobian_tests.cpp DERIVATIVES FLAGS -O1 LIBRARIES ansatz::chem)
-ansatz_test(chem/mechanism_files_tests.cpp DERIVATIVES LIBRARIES ansatz::chem)
-add_subdirectory(chem/mechanism_tool)
 ansatz_test(communication_tests.cpp LIBRARIES ansatz::core)
-ansatz_test(conformance_tests.cpp
-            LIBRARIES ansatz::chem ansatz::eos ansatz::linalg ansatz::mesh ansatz::phys)
+ansatz_test(conformance_tests.cpp LIBRARIES ansatz::linalg ansatz::mesh ansatz::phys)
 ansatz_test(cell_batches_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(context_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(derivatives_in_loops_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
@@ -317,82 +291,8 @@ set_source_files_properties(derivatives_in_loops_native_tests.cpp
                             derivatives_native_tests.cpp ideal_gas_derivatives_native_tests.cpp
                             stated_derivatives_enzyme_native_tests.cpp
                             PROPERTIES COMPILE_OPTIONS -march=native)
-ansatz_test(eos/consistency_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-ansatz_test(eos/constant_heat_capacity_tests.cpp LIBRARIES ansatz::eos)
-ansatz_test(eos/cubic_properties_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos misaligned_malloc)
-set_source_files_properties(eos/cubic_properties_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
-ansatz_test(eos/cubic_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-set_source_files_properties(eos/cubic_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(eos/ideal_gas_properties_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos misaligned_malloc)
-set_source_files_properties(eos/ideal_gas_properties_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
-# With the least optimization that is supported, see linalg/small_derivatives_tests.cpp.
-ansatz_test(eos/ideal_gas_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-set_source_files_properties(eos/ideal_gas_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(eos/ideal_gas_tests.cpp LIBRARIES ansatz::eos)
-ansatz_test(eos/nasa_7_tests.cpp LIBRARIES ansatz::eos)
-ansatz_test(eos/nasa_9_tests.cpp LIBRARIES ansatz::eos)
-ansatz_test(eos/nasa_properties_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos misaligned_malloc)
-set_source_files_properties(eos/nasa_properties_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
-ansatz_test(eos/nasa_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-set_source_files_properties(eos/nasa_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(eos/nasa_temperature_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-ansatz_test(eos/needed_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-ansatz_test(eos/peng_robinson_tests.cpp LIBRARIES ansatz::eos)
-ansatz_test(eos/potentials_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-ansatz_test(eos/properties_tests.cpp LIBRARIES ansatz::eos)
-# With counters for coverage, Enzyme fails on this file. The next one runs the same code.
-if(NOT CPP_CHECKS STREQUAL "coverage")
-  ansatz_test(eos/real_gas_properties_native_tests.cpp DERIVATIVES
-              LIBRARIES ansatz::eos misaligned_malloc)
-  set_source_files_properties(eos/real_gas_properties_native_tests.cpp
-                              PROPERTIES COMPILE_OPTIONS -march=native)
-else()
-  set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests eos/real_gas_properties_native_tests.cpp)
-endif()
-ansatz_test(eos/real_gas_properties_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-set_source_files_properties(eos/real_gas_properties_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(eos/temperature_derivatives_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos misaligned_malloc)
-set_source_files_properties(eos/temperature_derivatives_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
-ansatz_test(eos/temperature_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-set_source_files_properties(eos/temperature_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(eos/temperature_from_energy_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos misaligned_malloc)
-set_source_files_properties(eos/temperature_from_energy_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
-ansatz_test(eos/temperature_from_energy_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-set_source_files_properties(eos/temperature_from_energy_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(eos/valid_states_derivatives_native_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos misaligned_malloc)
-set_source_files_properties(eos/valid_states_derivatives_native_tests.cpp
-                            PROPERTIES COMPILE_OPTIONS -march=native)
-ansatz_test(eos/valid_states_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::eos)
-set_source_files_properties(eos/valid_states_derivatives_tests.cpp PROPERTIES COMPILE_OPTIONS -O1)
-ansatz_test(eos/valid_states_tests.cpp LIBRARIES ansatz::eos)
-ansatz_test(eos/van_der_waals_tests.cpp LIBRARIES ansatz::eos)
 ansatz_test(error_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(exchange_counters_tests.cpp LIBRARIES ansatz::core)
-ansatz_test(examples/settings_tests.cpp LIBRARIES ansatz::ode)
-# Starts the program in examples/, which is only built with derivatives. With MPI, on 4 ranks.
-if(TARGET flow)
-  ansatz_test(examples/flow_tests.cpp LIBRARIES ansatz::core)
-  set(flow_command $<TARGET_FILE:flow>)
-  if(ANSATZ_MPI)
-    set_mpi_properties(examples_flow_tests 4)
-    list(JOIN MPIEXEC_PREFLAGS " " flags)
-    string(PREPEND flow_command "${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 ${flags} ")
-  endif()
-  set_property(TEST examples_flow_tests APPEND PROPERTY ENVIRONMENT "FLOW_COMMAND=${flow_command}")
-else()
-  set_property(DIRECTORY APPEND PROPERTY ansatz_declared_tests examples/flow_tests.cpp)
-endif()
 ansatz_test(for_each_tests.cpp LIBRARIES ansatz::core)
 ansatz_test(ideal_gas_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::core)
 ansatz_test(if_any_tests.cpp LIBRARIES ansatz::core)
@@ -553,26 +453,11 @@ ansatz_test(phys/cell_residual_mpi_tests.cpp NDEBUG RANKS 2 4
 ansatz_test(phys/cell_residual_mpi_tests.cpp ALPAKA RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/cell_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
-ansatz_test(phys/compressible_flow_runs_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
-ansatz_test(phys/compressible_flow_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
-ansatz_test(phys/compressible_flux_tests.cpp LIBRARIES ansatz::phys)
 ansatz_test(phys/conjugate_gradient_preconditioner_tests.cpp DERIVATIVES
             LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys)
 ansatz_test(phys/failures_mpi_tests.cpp RANKS 1 2 3 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::phys)
 ansatz_test(phys/field_operations_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
-ansatz_test(phys/flow_3d_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
-            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
-                      ansatz::phys ansatz::tensor)
-ansatz_test(phys/flow_3d_mpi_tests.cpp DERIVATIVES NDEBUG RANKS 2 4
-            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
-                      ansatz::phys ansatz::tensor)
-ansatz_test(phys/flow_error_weights_tests.cpp LIBRARIES ansatz::linalg ansatz::ode ansatz::phys)
-ansatz_test(phys/flow_jacobian_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos ansatz::linalg ansatz::mesh ansatz::phys ansatz::tensor)
-ansatz_test(phys/flow_orders_3d_tests.cpp DERIVATIVES LONG
-            LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
-                      ansatz::tensor)
 ansatz_test(phys/flux_jacobian_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/flux_jacobian_tests.cpp DERIVATIVES
@@ -580,15 +465,6 @@ ansatz_test(phys/flux_jacobian_tests.cpp DERIVATIVES
 ansatz_test(phys/implicit_advection_diffusion_runs_tests.cpp DERIVATIVES FAST_COVERAGE
             LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
                       ansatz::tensor)
-ansatz_test(phys/implicit_flow_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
-            LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
-                      ansatz::phys ansatz::tensor)
-ansatz_test(phys/implicit_flow_runs_tests.cpp DERIVATIVES FAST_COVERAGE
-            LIBRARIES ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode ansatz::phys
-                      ansatz::tensor)
-ansatz_test(phys/implicit_real_gas_runs_tests.cpp DERIVATIVES FAST_COVERAGE
-            LIBRARIES ansatz::eos ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
-                      ansatz::phys ansatz::tensor)
 ansatz_test(phys/implicit_steps_mpi_tests.cpp DERIVATIVES RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
                       ansatz::phys)
@@ -598,16 +474,11 @@ ansatz_test(phys/implicit_steps_mpi_tests.cpp DERIVATIVES NDEBUG RANKS 2 4
 ansatz_test(phys/implicit_residual_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/jacobian_products_tests.cpp LIBRARIES ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/lumped_mass_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
-ansatz_test(phys/pure_fluid_tests.cpp DERIVATIVES LIBRARIES ansatz::eos ansatz::phys)
-ansatz_test(phys/real_gas_flux_tests.cpp DERIVATIVES LIBRARIES ansatz::eos ansatz::phys)
-ansatz_test(phys/real_gas_runs_tests.cpp DERIVATIVES
-            LIBRARIES ansatz::eos ansatz::mesh ansatz::ode ansatz::phys)
 ansatz_test(phys/resize_mpi_tests.cpp RANKS 1 2 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/resize_mpi_tests.cpp NDEBUG RANKS 2 4
             LIBRARIES ansatz::core_mpi ansatz::mesh ansatz::phys ansatz::tensor)
 ansatz_test(phys/resize_tests.cpp LIBRARIES ansatz::mesh ansatz::phys)
-ansatz_test(phys/valid_states_tests.cpp LIBRARIES ansatz::linalg ansatz::ode ansatz::phys)
 ansatz_test(nonlin/point_newton_derivatives_native_tests.cpp DERIVATIVES
             LIBRARIES ansatz::nonlin misaligned_malloc)
 ansatz_test(nonlin/point_newton_derivatives_tests.cpp DERIVATIVES LIBRARIES ansatz::nonlin)

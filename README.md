@@ -24,12 +24,13 @@ To use ansatz in a CMake project, add it with `add_subdirectory` or `FetchConten
 link to `ansatz::ansatz`. That also loads the Enzyme plugin, so build with `-O1` or higher,
 but not `-Os`, with which second derivatives do not compile. Without derivatives, link to
 `ansatz::core` instead, which works in any build. The options for Enzyme apply to every
-file of a target that links to `ansatz::ansatz` or `ansatz::derivatives`, or to `ansatz::eos` or
-`ansatz::chem`, which need derivatives for the properties of gases and the rates of reactions.
-Configure your project with the same two variables set.
+file of a target that links to `ansatz::ansatz` or `ansatz::derivatives`. Configure your project with
+the same two variables set.
 
 MPI is optional. To run on many processes, install any library with MPI 3.0 or newer, set
-`ANSATZ_MPI`, and link to `ansatz::core_mpi` as well.
+`ANSATZ_MPI`, and link to `ansatz::core_mpi` as well. A program with MPI needs `mpirun -n 1` to run on
+one process, as it can hang on some computers when started without it. Some builds of Open MPI print
+harmless errors about OSC UCX, which `export OMPI_MCA_osc=^ucx` avoids.
 
 alpaka 3 is optional too. To run loops through it, set `ANSATZ_ALPAKA`, and link to
 `ansatz::core_alpaka` as well. CMake's search for C++20 modules fails on alpaka's headers, so
@@ -43,30 +44,6 @@ set_target_properties(app PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 `ANSATZ_ALPAKA` downloads the headers of alpaka 3.0.0. To use others, for example without a
 network, set `FETCHCONTENT_SOURCE_DIR_ALPAKA` to the source code of alpaka or to the folder where
 it is installed.
-
-## Example
-
-`examples/flow.cpp` simulates a vortex in a gas that flows through a periodic box, in 3D and with
-explicit or implicit steps. Start a program of your own from it. It needs an optimized build:
-
-```bash
-cmake --preset release
-cmake --build --preset release --target flow
-build/release/examples/flow --help
-build/release/examples/flow --method radau_slab
-```
-
-On several processes, with MPI:
-
-```bash
-cmake --preset release -DANSATZ_MPI=ON
-cmake --build --preset release --target flow
-export OMPI_MCA_osc=^ucx # some builds of Open MPI print harmless errors about OSC UCX without it
-mpirun -n 4 build/release/examples/flow --sharing in_place
-```
-
-A program with MPI needs `mpirun -n 1` to run on one process, as it can hang on some computers when
-started without it.
 
 ## Presets
 
@@ -82,7 +59,7 @@ started without it.
 
 Enzyme relies on the optimizer and can crash the compiler without it. Tests that use it are
 therefore not even built in the other presets, except for one with threads in `tsan`, which is
-compiled with `-O2`. The same holds for `examples/`.
+compiled with `-O2`.
 
 The presets with MPI need it installed, on Ubuntu with `sudo apt install openmpi-bin
 libopenmpi-dev`, and run some tests on up to 4 ranks. ThreadSanitizer looks for races between
@@ -120,9 +97,7 @@ taskset -c 2 build/benchmarks/benchmarks/simd_O3_native  # on one core of Linux
 ```
 
 `simd` compares the libraries. `reaction` shows what faster versions of `exp` and `log` would gain
-in the rate of a chemical reaction and its derivatives. `temperature` solves for the temperatures of
-many points, in batches of `core::Simd` and one after the other. A batch takes as many iterations as
-its slowest lane, so the program also prints how many each point needs.
+in the rate of a chemical reaction and its derivatives.
 
 There is one program for each of `-O2` and `-O3`, with and without `-march=native`. It prints the
 time for each value and the largest error. Other programs on the machine disturb the times, so run
@@ -177,7 +152,7 @@ them. Opening `dist/index.html` as a file does not work: its styles and links st
 which only a server resolves.
 
 Guides are in `website/src/content/docs/guides/`, one per namespace. The code they show comes
-from `tests/guides/` or `examples/`, where it is compiled and run as a test.
+from `tests/guides/`, where it is compiled and run as a test.
 
 ## Reference data from KINSOL
 
