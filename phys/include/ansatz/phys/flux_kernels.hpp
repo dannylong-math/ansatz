@@ -6,7 +6,7 @@
 /// parts of a residual, for explicit and for implicit time stepping, so both solve the same
 /// equations.
 ///
-/// The flux is an object like `AdvectionDiffusionFlux` or `CompressibleFlux`:
+/// The flux is an object like `AdvectionDiffusionFlux`:
 ///
 /// - `flux(in)` takes a `Flux::Input` with the state and its gradient at a point, and returns the
 ///   flux as a `Flux::Output`. These are the types of `ansatz::tensor::PointFields` for values and

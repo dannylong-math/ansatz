@@ -70,8 +70,6 @@ add_subdirectory(core)
 add_subdirectory(linalg)
 add_subdirectory(mesh)
 add_subdirectory(nonlin)
-add_subdirectory(eos)
-add_subdirectory(chem) # uses eos
 add_subdirectory(ode)
 add_subdirectory(phys)
 add_subdirectory(sbp)
@@ -81,17 +79,14 @@ add_subdirectory(tensor) # uses sbp
 add_library(ansatz INTERFACE)
 add_library(ansatz::ansatz ALIAS ansatz)
 target_link_libraries(ansatz INTERFACE
-  ansatz::chem ansatz::core ansatz::derivatives ansatz::eos ansatz::linalg ansatz::mesh
-  ansatz::nonlin ansatz::ode ansatz::phys ansatz::sbp ansatz::tensor)
+  ansatz::core ansatz::derivatives ansatz::linalg ansatz::mesh ansatz::nonlin ansatz::ode
+  ansatz::phys ansatz::sbp ansatz::tensor)
 
 if(PROJECT_IS_TOP_LEVEL)
   option(ANSATZ_BENCHMARKS "Build benchmarks, which downloads the libraries they compare with" OFF)
   option(ANSATZ_DERIVATIVE_TESTS
-    "Build the examples and the tests that use Enzyme; needs an optimized build" OFF)
+    "Build the tests that use Enzyme; needs an optimized build" OFF)
   enable_testing()
-  if(ANSATZ_DERIVATIVE_TESTS)
-    add_subdirectory(examples)
-  endif()
   add_subdirectory(tests)
   if(ANSATZ_BENCHMARKS)
     add_subdirectory(benchmarks)

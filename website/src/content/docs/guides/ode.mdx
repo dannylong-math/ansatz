@@ -77,7 +77,6 @@ The headers are `<ansatz/linalg/gmres.hpp>`, `<ansatz/linalg/block_basis.hpp>` a
 
 - `.relative_tolerance` and `.absolute_tolerance` say which errors in the unknowns the solver may leave.
   They do not change the size of the steps. If unknowns have different units, use `add_error_weights`.
-  For a compressible flow, give it `ansatz::phys::FlowErrorWeights`.
 - If the residual is not of the form `u_dot - f(t, u)`, for example with a mass matrix, the solver needs
   its scale. Otherwise the result can be wrong without an error. An object with a member function
   `residual_scale()`, such as `ansatz::phys::CellResidual`, brings its own, also through `std::ref`.
